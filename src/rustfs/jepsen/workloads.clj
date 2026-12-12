@@ -24,6 +24,7 @@
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.replacement-timeout :as replacement-timeout]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
 (defn- make-node-client
@@ -865,6 +866,7 @@
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
    :unmounted-drive-restart unmounted-drive/workload
+   :replacement-timeout replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload})

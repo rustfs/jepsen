@@ -263,6 +263,7 @@
    :data-usage              "/rustfs/admin/v3/datausageinfo"
    :heal                    "/rustfs/admin/v3/heal/"
    :background-heal-status  "/rustfs/admin/v3/background-heal/status"
+   :replacement-recovery    "/rustfs/admin/v4/heal/replacement-recovery"
    :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
    :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
    :delete-recovery         "/rustfs/admin/v3/scanner/status"
