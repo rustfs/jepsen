@@ -14,6 +14,7 @@
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
+            [rustfs.jepsen.delete-marker-recovery :as delete-markers]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
@@ -865,6 +866,7 @@
   {:expansion-gate expansion/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
+   :delete-marker-recovery delete-markers/workload
    :unmounted-drive-restart unmounted-drive/workload
    :replacement-timeout replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
