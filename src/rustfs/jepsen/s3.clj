@@ -18,7 +18,7 @@
            [java.time Duration Instant]
            [java.util Base64]
            [java.util.zip CRC32]
-           [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
+           [software.amazon.awssdk.auth.credentials AwsBasicCredentials AwsSessionCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
            [software.amazon.awssdk.core ResponseBytes]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
@@ -47,6 +47,9 @@
             CreateMultipartUploadRequest
             CreateMultipartUploadRequest$Builder
             CreateMultipartUploadResponse
+            CreateSessionRequest
+            CreateSessionRequest$Builder
+            CreateSessionResponse
             Delete
             DeleteBucketLifecycleRequest
             DeleteBucketReplicationRequest
@@ -54,6 +57,7 @@
             DeleteMarkerReplication
             DeleteMarkerReplicationStatus
             DeleteObjectRequest
+            DeleteObjectRequest$Builder
             DeleteObjectTaggingRequest
             DeleteObjectsRequest
             DeletedObject
@@ -121,6 +125,8 @@
             S3Exception
             S3KeyFilter
             S3Object
+            SessionCredentials
+            SessionMode
             SourceSelectionCriteria
             Tag
             Tagging
@@ -313,6 +319,78 @@
     (.httpClientBuilder builder http-client)
     (.build builder)))
 
+(defn make-express-sdk-client
+  "Build an AWS SDK v2 S3 client configured for S3 Express One Zone virtual-host
+  or custom endpoints while strictly preserving the single-attempt retry policy
+  (`maxAttempts = 1`) so `:info` indeterminate mutations are never masked by
+  automatic client retries."
+  [{:keys [endpoint access-key secret-key session-token region timeout-ms
+           path-style? disable-session-auth?]
+    :or {region "us-east-1"
+         timeout-ms 5000
+         path-style? false
+         disable-session-auth? false}}]
+  (let [timeout (Duration/ofMillis timeout-ms)
+        http-client (-> (ApacheHttpClient/builder)
+                        (.connectionTimeout timeout)
+                        (.socketTimeout timeout)
+                        (.connectionAcquisitionTimeout timeout))
+        retry-strategy (-> (StandardRetryStrategy/builder) (.maxAttempts 1) (.build))
+        client-config (-> (ClientOverrideConfiguration/builder)
+                          (.retryStrategy ^RetryStrategy retry-strategy)
+                          (.apiCallTimeout timeout)
+                          (.build))
+        creds (StaticCredentialsProvider/create
+               (if (and (string? session-token) (not (str/blank? session-token)))
+                 (AwsSessionCredentials/create access-key secret-key session-token)
+                 (AwsBasicCredentials/create access-key secret-key)))
+        s3-cfg (-> (S3Configuration/builder)
+                   (.pathStyleAccessEnabled (boolean path-style?))
+                   (.chunkedEncodingEnabled false)
+                   (.build))
+        ^S3ClientBuilder builder (S3Client/builder)]
+    (when (and (string? endpoint) (not (str/blank? endpoint)))
+      (.endpointOverride builder (URI/create endpoint)))
+    (.region builder (Region/of region))
+    (.credentialsProvider builder creds)
+    (.serviceConfiguration builder ^S3Configuration s3-cfg)
+    (.overrideConfiguration builder ^ClientOverrideConfiguration client-config)
+    (.httpClientBuilder builder http-client)
+    (when disable-session-auth?
+      (.disableS3ExpressSessionAuth builder Boolean/TRUE))
+    (.build builder)))
+
+(defn create-session-sdk!
+  "Issue S3 Express `CreateSession` via AWS SDK v2 (`ReadWrite` or `ReadOnly`),
+  returning all 4 credential fields (`:access-key-id`, `:secret-access-key`,
+  `:session-token`, `:expiration` / `:expiration-ms`). Callers MUST NEVER log
+  or write the returned credential fields into Jepsen history."
+  [^S3Client client bucket & {:keys [session-mode encryption kms-key-id bucket-key-enabled?]}]
+  (let [^CreateSessionRequest$Builder b (-> (CreateSessionRequest/builder)
+                                            (.bucket ^String bucket))
+        _ (when session-mode
+            (let [m (case (keyword (str/lower-case (name session-mode)))
+                      (:read-only :readonly) SessionMode/READ_ONLY
+                      (:read-write :readwrite) SessionMode/READ_WRITE
+                      (throw (ex-info "Unsupported CreateSession mode; expected :read-write or :read-only."
+                                      {:session-mode session-mode})))]
+              (.sessionMode b m)))
+        _ (when encryption (.serverSideEncryption b ^String encryption))
+        _ (when kms-key-id (.ssekmsKeyId b ^String kms-key-id))
+        _ (when (some? bucket-key-enabled?)
+            (.bucketKeyEnabled b (Boolean/valueOf (boolean bucket-key-enabled?))))
+        ^CreateSessionResponse resp (.createSession client (.build b))
+        ^SessionCredentials creds (.credentials resp)
+        exp (when creds (.expiration creds))]
+    {:access-key-id (when creds (.accessKeyId creds))
+     :secret-access-key (when creds (.secretAccessKey creds))
+     :session-token (when creds (.sessionToken creds))
+     :expiration exp
+     :expiration-ms (when exp (.toEpochMilli exp))
+     :encryption (.serverSideEncryptionAsString resp)
+     :kms-key-id (.ssekmsKeyId resp)
+     :bucket-key-enabled? (.bucketKeyEnabled resp)}))
+
 (defn close-client!
   [^S3Client client]
   (when client
@@ -448,9 +526,10 @@
 
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
-  `if-match`, `if-none-match`, SSE-KMS/SSE-S3, SSE-C (`:ssec-key`), or
-  checksum headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match encryption kms-key-id
+  `if-match`, `if-none-match`, `write-offset-bytes` (S3 Express append),
+  SSE-KMS/SSE-S3, SSE-C (`:ssec-key`), or checksum headers."
+  [^S3Client client bucket key body & {:keys [if-match if-none-match write-offset-bytes
+                                              encryption kms-key-id
                                               ssec-key ssec-algorithm ssec-key-md5
                                               checksum-algorithm checksum-sha256 checksum-crc32]}]
   (let [^bytes bytes (if (bytes? body)
@@ -476,6 +555,8 @@
         _ (when crc-b64 (.checksumCRC32 b ^String crc-b64))
         _ (when if-match (.ifMatch b ^String if-match))
         _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
+        _ (when (some? write-offset-bytes)
+            (.writeOffsetBytes b (Long/valueOf (long write-offset-bytes))))
         ^PutObjectRequest req (.build b)
         ^PutObjectResponse resp (.putObject client req (RequestBody/fromBytes bytes))]
     (cond-> {:etag (normalize-etag (.eTag resp))
@@ -485,6 +566,8 @@
              :ssec-algorithm (.sseCustomerAlgorithm resp)
              :ssec-key-md5 (.sseCustomerKeyMD5 resp)
              :sha256 (sha256-hex bytes)}
+      (.eTag resp) (assoc :raw-etag (.eTag resp))
+      (.size resp) (assoc :object-size (long (.size resp)))
       (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp))
       (.checksumCRC32 resp) (assoc :checksum-crc32 (.checksumCRC32 resp)))))
 
@@ -539,12 +622,17 @@
      :sha256 (sha256-hex raw)}))
 
 (defn delete-object!
-  "Delete `bucket`/`key` (optionally specific `version-id`)."
-  [^S3Client client bucket key & {:keys [version-id]}]
-  (let [b (-> (DeleteObjectRequest/builder)
-              (.bucket bucket)
-              (.key key))
-        _ (when version-id (.versionId b version-id))
+  "Delete `bucket`/`key` (optionally specific `version-id` or S3 conditional
+  headers `:if-match`, `:if-match-size`, `:if-match-last-modified-time`)."
+  [^S3Client client bucket key & {:keys [version-id if-match if-match-size if-match-last-modified-time]}]
+  (let [^DeleteObjectRequest$Builder b (-> (DeleteObjectRequest/builder)
+                                           (.bucket ^String bucket)
+                                           (.key ^String key))
+        _ (when version-id (.versionId b ^String version-id))
+        _ (when if-match (.ifMatch b ^String if-match))
+        _ (when (some? if-match-size) (.ifMatchSize b (Long/valueOf (long if-match-size))))
+        _ (when (some? if-match-last-modified-time)
+            (.ifMatchLastModifiedTime b (parse-instant if-match-last-modified-time)))
         resp (.deleteObject client (.build b))]
     {:version-id (.versionId resp)
      :delete-marker? (boolean (.deleteMarker resp))}))

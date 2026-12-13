@@ -116,11 +116,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, s3-express, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :ephyra :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :ephyra :s3-express :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, s3-express, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -266,6 +266,18 @@
 
    [nil "--bucket NAME" "Target S3 bucket name for this test."
     :default "jepsen"]
+
+   [nil "--express-zone-id ZONE" "Primary Availability Zone ID for S3 Express One Zone directory buckets (e.g. use1-az4)."
+    :default "use1-az4"]
+
+   [nil "--express-foreign-zone-id ZONE" "Foreign Availability Zone ID for cross-zone rejection probes (e.g. use1-az5)."
+    :default "use1-az5"]
+
+   [nil "--express-region REGION" "AWS region for S3 Express SigV4 signing and virtual-host endpoints."
+    :default "us-east-1"]
+
+   [nil "--express-domain DOMAIN" "Domain suffix for S3 Express virtual-host and regional control endpoints."
+    :default "amazonaws.com"]
 
    [nil "--site-peer-endpoint URL" "S3 endpoint of a preconfigured site-replication peer, using the test credentials."
     :validate [s3-endpoint? "Use an HTTP or HTTPS endpoint without credentials, query parameters or a path."]]
@@ -438,6 +450,12 @@
     :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
     :cert [:register :append :conditional-cas :repl-delete-marker-chaos :rolling-upgrade-cas]
     :ephyra (sort (keys rwork/ephyra-workloads))
+    :s3-express [:express-append
+                 :express-rename
+                 :express-session-expiry
+                 :express-zone
+                 :express-rolling
+                 :express-mixed]
     :all (sort (keys rwork/workloads))))
 
 (defn all-tests

@@ -19,6 +19,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.express-workloads :as exwork]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
@@ -858,17 +859,20 @@
 
 (def ephyra-workloads ephyra-work/ephyra-workloads)
 
+(def express-workloads exwork/express-workloads)
+
 (def workloads
   (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
-         identity-and-encryption-workloads ephyra-workloads))
+         identity-and-encryption-workloads ephyra-workloads express-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload
-   :sse-s3-without-kms-default (partial enc/workload false)
-   :degraded-put-register degraded-put-register-workload
-   :delete-marker-recovery delete-markers/workload
-   :unmounted-drive-restart unmounted-drive/workload
-   :replacement-timeout replacement-timeout/workload
-   :partition-delete-storm expansion/partition-delete-storm-workload
-   :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-   :http1-expect-continue expansion/http1-expect-continue-workload})
+  (merge {:expansion-gate expansion/workload
+          :sse-s3-without-kms-default (partial enc/workload false)
+          :degraded-put-register degraded-put-register-workload
+          :delete-marker-recovery delete-markers/workload
+          :unmounted-drive-restart unmounted-drive/workload
+          :replacement-timeout replacement-timeout/workload
+          :partition-delete-storm expansion/partition-delete-storm-workload
+          :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
+          :http1-expect-continue expansion/http1-expect-continue-workload}
+         express-workloads))
