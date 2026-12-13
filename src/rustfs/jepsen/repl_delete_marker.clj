@@ -16,11 +16,15 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as c]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.s3 :as s3]
-            [rustfs.jepsen.topology :as topo]))
+            [rustfs.jepsen.topology :as topo])
+  (:import (java.time Instant)
+           (java.time.format DateTimeFormatter)))
 
 (defn- node-client
   [test endpoint]
@@ -69,6 +73,64 @@
           {:found? false :status 404}
           (throw e))))))
 
+(def ^:private expired-key "rdm/expired-retention")
+(def ^:private recovery-key "rdm/retention-recovery-control")
+(def ^:private recovery-payload "ordinary replication after retention rejection")
+
+(defn- count-retention-rejections [lines bucket version-id]
+  (count
+    (filter
+      (fn [line]
+        (when-let [entry (admin/parse-json-body line)]
+          (and (= "replication_object_failed" (get entry "event"))
+               (= bucket (get entry "bucket"))
+               (= expired-key (get entry "object"))
+               (= version-id (get entry "version_id"))
+               (str/includes? (str/lower-case (str (get entry "error")))
+                              "retain until date must be in the future"))))
+      lines)))
+
+(defn- retention-rejection-count [test bucket version-id]
+  (let [source-nodes (or (seq (topo/site-a-nodes test)) (:nodes test))]
+    (reduce + (vals
+                (c/on-nodes test source-nodes
+                            (fn [_ _]
+                              (c/su
+                                (let [lines (c/exec :bash :-c
+                                                    "if [ -e \"$1\" ]; then grep -F -- \"$2\" \"$1\" || [ \"$?\" -eq 1 ]; fi"
+                                                    "retention-log" rdb/log-file version-id)]
+                                  (count-retention-rejections (str/split-lines lines) bucket version-id)))))))))
+
+(defn- await-observation [deadline ready? observe]
+  (loop []
+    (let [value (observe)]
+      (if (or (ready? value) (>= (System/nanoTime) deadline))
+        value
+        (do (Thread/sleep 250) (recur))))))
+
+(defn- endpoint-time [http endpoint]
+  (let [response (admin/health-cluster! {:http http :endpoint endpoint})
+        date (first (get-in response [:headers "date"]))]
+    (when-not (and (= 200 (:status response)) date)
+      (throw (ex-info "Replication endpoint did not report a healthy server time"
+                      {:endpoint endpoint :status (:status response)})))
+    (Instant/from (.parse DateTimeFormatter/RFC_1123_DATE_TIME date))))
+
+(defn- await-retention-expiry! [http source target ^Instant retain-until]
+  (let [deadline (+ (System/nanoTime) 60000000000)
+        observe-expiry
+        (fn [endpoint]
+          (let [^Instant observed (await-observation deadline
+                                                     #(not (.isBefore ^Instant % retain-until))
+                                                     #(endpoint-time http endpoint))]
+            (when (.isBefore observed retain-until)
+              (throw (ex-info "Retention did not expire on the replication endpoint"
+                              {:endpoint endpoint :retain-until retain-until})))
+            (.toEpochMilli observed)))]
+    {:retain-until-ms (.toEpochMilli retain-until)
+     :source-observed-ms (observe-expiry source)
+     :target-observed-ms (observe-expiry target)}))
+
 (defrecord ReplDeleteMarkerClient [conn http node endpoint bucket state]
   client/Client
   (open! [this test node]
@@ -89,8 +151,17 @@
               tgt-c (node-client test target-endpoint)
               h (admin/make-http-client 10000)]
           (try
-            (s3/ensure-bucket! src-c bucket :versioned? true)
-            (s3/ensure-bucket! tgt-c target-bucket :versioned? true)
+            (let [expiring? (:expired-retention? @state)]
+              (s3/ensure-bucket! src-c bucket :versioned? true :object-lock? expiring?)
+              (s3/ensure-bucket! tgt-c target-bucket :versioned? true :object-lock? expiring?)
+              (when expiring?
+                (let [{:keys [version-id]} (s3/put-object! src-c bucket expired-key "retained")
+                      retain-until (.plusSeconds (endpoint-time h source-endpoint) 10)]
+                  (s3/put-object-retention! src-c bucket expired-key :compliance retain-until
+                                            :version-id version-id)
+                  (swap! state assoc
+                         :expired-version version-id
+                         :expiry (await-retention-expiry! h source-endpoint target-endpoint retain-until)))))
             (let [resp (admin/set-remote-replication-target!
                         {:http h
                          :endpoint source-endpoint
@@ -119,6 +190,7 @@
               (s3/put-bucket-replication! src-c bucket raw-arn
                                           :rule-id "jepsen-rdm"
                                           :prefix "rdm/"
+                                          :existing-object-replication? (:expired-retention? @state)
                                           :delete-marker-replication? true)
               (swap! state assoc
                      :replication-configured? true
@@ -212,6 +284,38 @@
                 (read-err op e))
               (finally
                 (s3/close-client! tc))))))
+
+      :rdm-observe-expired-retention
+      (try
+        (let [version-id (:expired-version @state)
+              deadline (+ (System/nanoTime) 30000000000)
+              status (await-observation deadline #(= "FAILED" %)
+                                        #(:replication-status
+                                          (s3/head-object! conn bucket expired-key :version-id version-id)))
+              rejections (if (= "FAILED" status)
+                           (await-observation deadline pos? #(retention-rejection-count test bucket version-id))
+                           0)]
+          (assoc op :type :ok :value (cond-> {:phase (get-in op [:value :phase])
+                                             :status status
+                                             :rejections rejections}
+                                       (= :before (get-in op [:value :phase]))
+                                       (assoc :expiry (:expiry @state)))))
+        (catch Exception e (read-err op e)))
+
+      :rdm-verify-retention-recovery
+      (try
+        (let [{:keys [target-endpoint target-bucket]} @state
+              {:keys [version-id]} (s3/put-object! conn bucket recovery-key recovery-payload)
+              deadline (+ (System/nanoTime) 30000000000)
+              status (await-observation deadline #(= "COMPLETED" %)
+                                        #(:replication-status
+                                          (s3/head-object! conn bucket recovery-key :version-id version-id)))]
+          (with-open [target (node-client test target-endpoint)]
+            (assoc op :type :ok :value
+                   {:status status
+                    :replica-sha (when (= "COMPLETED" status)
+                                   (:sha256 (s3/get-object! target target-bucket recovery-key)))})))
+        (catch Exception e (read-err op e)))
 
       :rdm-final-verify
       (let [{:keys [replication-configured? target-endpoint target-bucket keys]} @state]
@@ -595,7 +699,7 @@
   (let [key-count (max 2 (long (:key-count opts 4)))
         keys (mapv #(str "rdm/k-" %) (range key-count))
         seq-n (atom 0)
-        state (atom {:keys (set keys) :known-versions {}})
+        state (atom {:keys (set keys) :known-versions {} :expired-retention? (:expired-retention? opts)})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)
                         k (nth keys (mod i key-count))]
@@ -623,3 +727,44 @@
      :generator (gen/mix [put-gen put-gen dm-gen dm-gen proxy-get-gen proxy-get-gen proxy-get-gen target-get-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :rdm-final-verify}))
      :checker (repl-delete-marker-checker)}))
+
+
+(defn expired-retention-checker []
+  (reify checker/Checker
+    (check [_ _ history _]
+      (let [observations (into {} (for [{:keys [f type value]} history
+                                         :when (and (= f :rdm-observe-expired-retention) (= type :ok))]
+                                     [(:phase value) value]))
+            before (:before observations)
+            after (:after observations)
+            recovery (some (fn [{:keys [f type value]}]
+                             (when (and (= f :rdm-verify-retention-recovery) (= type :ok))
+                               value))
+                           history)
+            {:keys [retain-until-ms source-observed-ms target-observed-ms]} (:expiry before)]
+        {:valid? (cond
+                   (or (nil? before) (nil? after)) :unknown
+                   (not (and (every? number? [retain-until-ms source-observed-ms target-observed-ms])
+                             (<= retain-until-ms source-observed-ms)
+                             (<= retain-until-ms target-observed-ms)
+                             (= "FAILED" (:status before) (:status after))
+                             (= 1 (:rejections before) (:rejections after)))) false
+                   (nil? recovery) :unknown
+                   :else (and (= "COMPLETED" (:status recovery))
+                              (= (s3/sha256-hex recovery-payload) (:replica-sha recovery))))
+         :observations observations
+         :recovery recovery}))))
+
+(defn expired-retention-chaos-workload [opts]
+  (let [{:keys [warmup-generator final-generator checker] :as workload}
+        (repl-delete-marker-chaos-workload (assoc opts :expired-retention? true))
+        observe (fn [phase]
+                  (gen/once {:type :invoke :f :rdm-observe-expired-retention :value {:phase phase}}))]
+    (assoc workload
+           :db-env {:RUSTFS_SCANNER_CYCLE "1" :RUSTFS_SCANNER_START_DELAY_SECS "1"}
+           :warmup-generator (gen/phases (observe :before) warmup-generator)
+           :final-generator (gen/phases final-generator
+                                        (gen/sleep 8)
+                                        (observe :after)
+                                        (gen/once {:type :invoke :f :rdm-verify-retention-recovery}))
+           :checker (jepsen.checker/compose {:replication checker :expired-retention (expired-retention-checker)}))))

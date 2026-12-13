@@ -192,3 +192,69 @@
     (is (= "rustfs-4x4-repl-delete-marker-chaos" (:name t1)))
     (is (= "rustfs-dual-3x2-repl-delete-marker-chaos" (:name t2)))
     (is (= 6 (count (:nodes t2))))))
+
+(deftest expired-retention-checker-requires-expiry-one-rejection-and-recovery
+  (let [audit (rdm/expired-retention-checker)
+        observe (fn [phase status rejections]
+                  {:type :ok :f :rdm-observe-expired-retention
+                   :value {:phase phase :status status :rejections rejections}})
+        before (assoc-in (observe :before "FAILED" 1) [:value :expiry]
+                         {:retain-until-ms 2000 :source-observed-ms 2000 :target-observed-ms 2100})
+        after (observe :after "FAILED" 1)
+        recovery {:type :ok :f :rdm-verify-retention-recovery
+                  :value {:status "COMPLETED"
+                          :replica-sha (s3/sha256-hex "ordinary replication after retention rejection")}}
+        check (fn [& observations]
+                (:valid? (checker/check audit {} (mk-history observations) {})))]
+    (is (true? (check before after recovery)))
+    (is (false? (check before (observe :after "FAILED" 2) recovery)))
+    (is (false? (check before (observe :after "COMPLETED" 1) recovery)))
+    (is (false? (check (assoc-in before [:value :rejections] 0) after recovery)))
+    (is (false? (check (assoc-in before [:value :expiry :target-observed-ms] 1999) after recovery)))
+    (is (false? (check before after (assoc-in recovery [:value :replica-sha] "wrong bytes"))))
+    (is (= :unknown (check before after)))
+    (is (= :unknown (check before)))))
+
+(deftest expired-retention-workload-is-opt-in
+  (is (contains? core/cli-workloads :expired-retention-chaos))
+  (is (not (some #{:expired-retention-chaos} (core/suite-workloads :all))))
+  (is (= "1" (get-in (rdm/expired-retention-chaos-workload {:bucket "retention-fixture"})
+                     [:db-env :RUSTFS_SCANNER_CYCLE]))))
+
+(deftest retention-rejection-matches-the-exact-source-version
+  (let [event (fn [bucket object version-id]
+                (format "{\"event\":\"replication_object_failed\",\"bucket\":\"%s\",\"object\":\"%s\",\"version_id\":\"%s\",\"error\":\"Retain Until Date must be in the future\"}"
+                        bucket object version-id))
+        count-rejections #'rdm/count-retention-rejections]
+    (is (= 1 (count-rejections [(event "test-bucket" "rdm/expired-retention" "v1")
+                               (event "test-bucket-extra" "rdm/expired-retention" "v1")
+                               (event "test-bucket" "rdm/expired-retention-other" "v1")
+                               (event "test-bucket" "rdm/expired-retention" "v10")
+                               "a partial json line {"]
+                              "test-bucket" "v1")))
+    (is (zero? (count-rejections [] "test-bucket" "v1")))))
+
+(deftest retention-observation-waits-for-delayed-log-publication
+  (let [counts (atom [0 0 2])
+        await-observation #'rdm/await-observation]
+    (is (= 2 (await-observation (+ (System/nanoTime) 5000000000)
+                                 pos? #(let [value (first @counts)]
+                                         (swap! counts subvec 1)
+                                         value))))
+    (is (empty? @counts))
+    (is (zero? (await-observation (System/nanoTime) pos? (constantly 0))))))
+
+(deftest retention-expiry-uses-both-endpoint-clocks
+  (let [target-times (atom ["Thu, 01 Jan 1970 00:00:01 GMT"
+                            "Thu, 01 Jan 1970 00:00:02 GMT"])]
+    (with-redefs [admin/health-cluster!
+                  (fn [{:keys [endpoint]}]
+                    {:status 200
+                     :headers {"date" [(if (= "source" endpoint)
+                                         "Thu, 01 Jan 1970 00:00:02 GMT"
+                                         (let [value (first @target-times)]
+                                           (swap! target-times subvec 1)
+                                           value))]}})]
+      (is (= {:retain-until-ms 2000 :source-observed-ms 2000 :target-observed-ms 2000}
+             (#'rdm/await-retention-expiry! nil "source" "target" (java.time.Instant/ofEpochSecond 2))))
+      (is (empty? @target-times)))))
