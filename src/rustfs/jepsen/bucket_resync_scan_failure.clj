@@ -49,6 +49,7 @@
         (when-not (and (string? arn) (str/starts-with? arn "arn:"))
           (throw (ex-info "Failed to register the replication target" {:status (:status response)})))
         (s3/put-bucket-replication! src bucket arn
+                                    :role ""
                                     :prefix "resync/"
                                     :existing-object-replication? true)
         arn))))

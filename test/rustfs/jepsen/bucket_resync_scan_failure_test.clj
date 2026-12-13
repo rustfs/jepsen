@@ -2,8 +2,24 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.generator.test :as gtest]
+            [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.bucket-resync-scan-failure :as resync]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]))
+
+(deftest seed-uses-the-registered-rule-destination
+  (let [arn "arn:rustfs:replication:us-east-1:target:source-replica"
+        config (atom nil)]
+    (with-redefs [s3/make-client (fn [_] (reify java.lang.AutoCloseable (close [_] nil)))
+                  s3/ensure-bucket! (constantly nil)
+                  s3/put-object! (constantly nil)
+                  admin/set-remote-replication-target! (constantly {:status 200 :body (pr-str arn)})
+                  s3/put-bucket-replication! (fn [_ bucket target & {:as opts}]
+                                              (reset! config {:bucket bucket :target target :options opts}))]
+      (is (= arn (#'resync/seed! {:bucket "source"} "src" "dst" nil)))
+      (is (= {:bucket "source" :target arn
+              :options {:role "" :prefix "resync/" :existing-object-replication? true}}
+             @config)))))
 
 (deftest requires-durable-scan-error-and-a-clean-retry
   (let [test (with-redefs [checker/compose :workload]
