@@ -23,7 +23,8 @@
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
-  (:import (java.time Instant)))
+  (:import (java.time Instant)
+           (java.time.format DateTimeFormatter)))
 
 (defn- node-client
   [test endpoint]
@@ -74,19 +75,53 @@
 
 (def ^:private expired-key "rdm/expired-retention")
 
-(defn- retention-rejection-count [test bucket]
+(defn- count-retention-rejections [lines bucket version-id]
+  (count
+    (filter
+      (fn [line]
+        (when-let [entry (admin/parse-json-body line)]
+          (and (= "replication_object_failed" (get entry "event"))
+               (= bucket (get entry "bucket"))
+               (= expired-key (get entry "object"))
+               (= version-id (get entry "version_id"))
+               (str/includes? (str/lower-case (str (get entry "error")))
+                              "retain until date must be in the future"))))
+      lines)))
+
+(defn- retention-rejection-count [test bucket version-id]
   (let [source-nodes (or (seq (topo/site-a-nodes test)) (:nodes test))]
-    (reduce +
-            (map (comp parse-long str/trim val)
-                 (c/on-nodes test source-nodes
-                             (fn [_ _]
-                               (c/su
-                                 (c/exec :awk :-v (str "bucket=" bucket) :-v (str "key=" expired-key)
-                                         (str "index($0, bucket) && index($0, key) && "
-                                              "index($0, \"replication_object_failed\") && "
-                                              "tolower($0) ~ /retain until date must be in the future/ { n++ } "
-                                              "END { print n+0 }")
-                                         rdb/log-file))))))))
+    (reduce + (vals
+                (c/on-nodes test source-nodes
+                            (fn [_ _]
+                              (c/su
+                                (let [lines (c/exec :bash :-c
+                                                    "if [ -e \"$1\" ]; then grep -F -- \"$2\" \"$1\" || [ \"$?\" -eq 1 ]; fi"
+                                                    "retention-log" rdb/log-file version-id)]
+                                  (count-retention-rejections (str/split-lines lines) bucket version-id)))))))))
+
+(defn- await-observation [deadline ready? observe]
+  (loop []
+    (let [value (observe)]
+      (if (or (ready? value) (>= (System/nanoTime) deadline))
+        value
+        (do (Thread/sleep 250) (recur))))))
+
+(defn- endpoint-time [http endpoint]
+  (let [response (admin/health-cluster! {:http http :endpoint endpoint})
+        date (first (get-in response [:headers "date"]))]
+    (when-not (and (= 200 (:status response)) date)
+      (throw (ex-info "Replication endpoint did not report a healthy server time"
+                      {:endpoint endpoint :status (:status response)})))
+    (Instant/from (.parse DateTimeFormatter/RFC_1123_DATE_TIME date))))
+
+(defn- await-retention-expiry! [http source target ^Instant retain-until]
+  (let [deadline (+ (System/nanoTime) 60000000000)]
+    (doseq [endpoint [source target]]
+      (let [expired? (await-observation deadline true?
+                                        #(not (.isBefore (endpoint-time http endpoint) retain-until)))]
+        (when-not expired?
+          (throw (ex-info "Retention did not expire on the replication endpoint"
+                          {:endpoint endpoint :retain-until retain-until})))))))
 
 (defrecord ReplDeleteMarkerClient [conn http node endpoint bucket state]
   client/Client
@@ -113,11 +148,11 @@
               (s3/ensure-bucket! tgt-c target-bucket :versioned? true :object-lock? expiring?)
               (when expiring?
                 (let [{:keys [version-id]} (s3/put-object! src-c bucket expired-key "retained")
-                      retain-until (.plusSeconds (Instant/now) 10)]
+                      retain-until (.plusSeconds (endpoint-time h source-endpoint) 10)]
                   (s3/put-object-retention! src-c bucket expired-key :compliance retain-until
                                             :version-id version-id)
                   (swap! state assoc :expired-version version-id)
-                  (Thread/sleep 11000))))
+                  (await-retention-expiry! h source-endpoint target-endpoint retain-until))))
             (let [resp (admin/set-remote-replication-target!
                         {:http h
                          :endpoint source-endpoint
@@ -244,16 +279,16 @@
       :rdm-observe-expired-retention
       (try
         (let [version-id (:expired-version @state)
-              deadline (+ (System/currentTimeMillis) 30000)
-              status (loop []
-                       (let [status (:replication-status
-                                     (s3/head-object! conn bucket expired-key :version-id version-id))]
-                         (if (or (= "FAILED" status) (>= (System/currentTimeMillis) deadline))
-                           status
-                           (do (Thread/sleep 250) (recur)))))]
+              deadline (+ (System/nanoTime) 30000000000)
+              status (await-observation deadline #(= "FAILED" %)
+                                        #(:replication-status
+                                          (s3/head-object! conn bucket expired-key :version-id version-id)))
+              rejections (if (= "FAILED" status)
+                           (await-observation deadline pos? #(retention-rejection-count test bucket version-id))
+                           0)]
           (assoc op :type :ok :value {:phase (get-in op [:value :phase])
                                       :status status
-                                      :rejections (retention-rejection-count test bucket)}))
+                                      :rejections rejections}))
         (catch Exception e (read-err op e)))
 
       :rdm-final-verify

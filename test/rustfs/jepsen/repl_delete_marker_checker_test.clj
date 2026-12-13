@@ -212,3 +212,40 @@
   (is (not (some #{:expired-retention-chaos} (core/suite-workloads :all))))
   (is (= "1" (get-in (rdm/expired-retention-chaos-workload {:bucket "retention-fixture"})
                      [:db-env :RUSTFS_SCANNER_CYCLE]))))
+
+(deftest retention-rejection-matches-the-exact-source-version
+  (let [event (fn [bucket object version-id]
+                (format "{\"event\":\"replication_object_failed\",\"bucket\":\"%s\",\"object\":\"%s\",\"version_id\":\"%s\",\"error\":\"Retain Until Date must be in the future\"}"
+                        bucket object version-id))
+        count-rejections #'rdm/count-retention-rejections]
+    (is (= 1 (count-rejections [(event "test-bucket" "rdm/expired-retention" "v1")
+                               (event "test-bucket-extra" "rdm/expired-retention" "v1")
+                               (event "test-bucket" "rdm/expired-retention-other" "v1")
+                               (event "test-bucket" "rdm/expired-retention" "v10")
+                               "a partial json line {"]
+                              "test-bucket" "v1")))
+    (is (zero? (count-rejections [] "test-bucket" "v1")))))
+
+(deftest retention-observation-waits-for-delayed-log-publication
+  (let [counts (atom [0 0 2])
+        await-observation #'rdm/await-observation]
+    (is (= 2 (await-observation (+ (System/nanoTime) 5000000000)
+                                 pos? #(let [value (first @counts)]
+                                         (swap! counts subvec 1)
+                                         value))))
+    (is (empty? @counts))
+    (is (zero? (await-observation (System/nanoTime) pos? (constantly 0))))))
+
+(deftest retention-expiry-uses-both-endpoint-clocks
+  (let [target-times (atom ["Thu, 01 Jan 1970 00:00:01 GMT"
+                            "Thu, 01 Jan 1970 00:00:02 GMT"])]
+    (with-redefs [admin/health-cluster!
+                  (fn [{:keys [endpoint]}]
+                    {:status 200
+                     :headers {"date" [(if (= "source" endpoint)
+                                         "Thu, 01 Jan 1970 00:00:02 GMT"
+                                         (let [value (first @target-times)]
+                                           (swap! target-times subvec 1)
+                                           value))]}})]
+      (#'rdm/await-retention-expiry! nil "source" "target" (java.time.Instant/ofEpochSecond 2))
+      (is (empty? @target-times)))))
