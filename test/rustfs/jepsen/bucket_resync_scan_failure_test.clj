@@ -1,6 +1,7 @@
 (ns rustfs.jepsen.bucket-resync-scan-failure-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.generator.test :as gtest]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.bucket-resync-scan-failure :as resync]
@@ -74,3 +75,28 @@
       (is (false? (check-workload (change-ok :retry-resync #(assoc-in % [:value :status "Error"]
                                                                      "Bucket resync scan incomplete")))))
       (is (false? (check-workload (change-ok :retry-resync #(assoc-in % [:value :replica-sha] "wrong bytes"))))))))
+
+(deftest retry-polls-the-source-that-started-the-reset
+  (let [calls (atom [])
+        conn (reify java.lang.AutoCloseable (close [_] nil))
+        instance (resync/->BucketResyncScanFailureClient ["source" "peer"] "target" (atom "arn:test"))
+        test {:bucket "source-bucket"}
+        op {:type :invoke :f :retry-resync :reset-id "new-run"}]
+    (with-redefs [admin/make-http-client (constantly nil)
+                  admin/close-http-client! (constantly nil)
+                  resync/start! (fn [_ node _ arn reset-id]
+                                  (swap! calls conj [:start node arn reset-id]))
+                  resync/await-status! (fn [_ node _ arn reset-id]
+                                         (swap! calls conj [:poll node arn reset-id])
+                                         {"resyncStatus" "Completed"})
+                  resync/node-client (fn [_ node] (swap! calls conj [:client node]) conn)
+                  s3/get-object! (fn [_ bucket key]
+                                   (swap! calls conj [:get bucket key])
+                                   {:sha256 "digest"})]
+      (is (= {:status {"resyncStatus" "Completed"} :replica-sha "digest"}
+             (:value (client/invoke! instance test op))))
+      (is (= [[:start "source" "arn:test" "new-run"]
+              [:poll "source" "arn:test" "new-run"]
+              [:client "target"]
+              [:get "source-bucket-replica" "resync/seed"]]
+             @calls)))))

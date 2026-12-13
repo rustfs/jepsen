@@ -149,7 +149,7 @@
                     (await-status! test source http @arn reset-id))
                 :retry-resync
                 (do (start! test source http @arn reset-id)
-                    (let [status (await-status! test peer http @arn reset-id)]
+                    (let [status (await-status! test source http @arn reset-id)]
                       (with-open [dst (node-client test target)]
                         {:status status
                          :replica-sha (:sha256 (s3/get-object! dst (str (:bucket test) "-replica") object-key))}))))]
