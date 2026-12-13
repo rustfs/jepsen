@@ -193,18 +193,26 @@
     (is (= "rustfs-dual-3x2-repl-delete-marker-chaos" (:name t2)))
     (is (= 6 (count (:nodes t2))))))
 
-(deftest expired-retention-checker-requires-stable-rejection-count
+(deftest expired-retention-checker-requires-expiry-one-rejection-and-recovery
   (let [audit (rdm/expired-retention-checker)
         observe (fn [phase status rejections]
                   {:type :ok :f :rdm-observe-expired-retention
                    :value {:phase phase :status status :rejections rejections}})
-        before (observe :before "FAILED" 1)
+        before (assoc-in (observe :before "FAILED" 1) [:value :expiry]
+                         {:retain-until-ms 2000 :source-observed-ms 2000 :target-observed-ms 2100})
+        after (observe :after "FAILED" 1)
+        recovery {:type :ok :f :rdm-verify-retention-recovery
+                  :value {:status "COMPLETED"
+                          :replica-sha (s3/sha256-hex "ordinary replication after retention rejection")}}
         check (fn [& observations]
                 (:valid? (checker/check audit {} (mk-history observations) {})))]
-    (is (true? (check before (observe :after "FAILED" 1))))
-    (is (false? (check before (observe :after "FAILED" 2))))
-    (is (false? (check before (observe :after "COMPLETED" 1))))
-    (is (false? (check (observe :before "FAILED" 0) (observe :after "FAILED" 0))))
+    (is (true? (check before after recovery)))
+    (is (false? (check before (observe :after "FAILED" 2) recovery)))
+    (is (false? (check before (observe :after "COMPLETED" 1) recovery)))
+    (is (false? (check (assoc-in before [:value :rejections] 0) after recovery)))
+    (is (false? (check (assoc-in before [:value :expiry :target-observed-ms] 1999) after recovery)))
+    (is (false? (check before after (assoc-in recovery [:value :replica-sha] "wrong bytes"))))
+    (is (= :unknown (check before after)))
     (is (= :unknown (check before)))))
 
 (deftest expired-retention-workload-is-opt-in
@@ -247,5 +255,6 @@
                                          (let [value (first @target-times)]
                                            (swap! target-times subvec 1)
                                            value))]}})]
-      (#'rdm/await-retention-expiry! nil "source" "target" (java.time.Instant/ofEpochSecond 2))
+      (is (= {:retain-until-ms 2000 :source-observed-ms 2000 :target-observed-ms 2000}
+             (#'rdm/await-retention-expiry! nil "source" "target" (java.time.Instant/ofEpochSecond 2))))
       (is (empty? @target-times)))))
