@@ -35,6 +35,8 @@ Plus Gate 3 Reliability Certification workloads (`--suite cert`, tracking `rustf
 - `repl-delete-marker-chaos`: Replication DeleteMarker read-proxy safety (`#3478`) & status write-back lock-wedge guard (`#3485`) — proves unversioned read-proxy GET never bypasses an acknowledged source DeleteMarker to serve a stale target version and prevents sustained HTTP 503 read wedges
 - `rolling-upgrade-cas`: Mixed-version 1-by-1 rolling upgrade (`--upgrade-from-binary` -> `--local-binary`) under continuous conditional CAS and versioned traffic — proves zero CAS regressions, zero mixed-version HTTP 500 `InternalError` spikes, full cluster target-version convergence, and post-upgrade scanner/usage health without deadlocked `Unknown` state (`#3489`)
 
+Run `--workload bucket-resync-scan-failure --topology dual-3x2 --pools 1 --faults none` for [RustFS #10283](https://github.com/rustfs/rustfs/issues/10283). The workload revokes source bucket enumeration during resync, checks that the incomplete-scan error survives a peer read and an origin restart, and verifies the replica digest after a new resync.
+
 ## Nemesis Fault Matrix
 
 Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):

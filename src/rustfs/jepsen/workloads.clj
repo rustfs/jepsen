@@ -12,6 +12,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
@@ -870,6 +871,7 @@
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload
    :unmounted-drive-restart unmounted-drive/workload
+   :bucket-resync-scan-failure bucket-resync-scan-failure/workload
    :replacement-timeout replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
