@@ -15,6 +15,7 @@
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
+            [rustfs.jepsen.delete-marker-recovery :as delete-markers]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
@@ -25,6 +26,7 @@
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.replacement-timeout :as replacement-timeout]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
 (defn- make-node-client
@@ -865,8 +867,10 @@
   {:expansion-gate expansion/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
+   :delete-marker-recovery delete-markers/workload
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+   :replacement-timeout replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload})
