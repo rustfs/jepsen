@@ -115,6 +115,17 @@
                  (db/start-node! test node))))
   (db/wait-ready! test node))
 
+(defn- observe-replica [test target]
+  (with-open [dst (node-client test target)]
+    (try
+      (s3/head-object! dst (str (:bucket test) "-replica") object-key)
+      {:present? true :status 200}
+      (catch Exception e
+        (let [{:keys [class status]} (s3/classify-exception e)]
+          (if (and (= :not-found class) (= 404 status))
+            {:present? false :status 404}
+            (throw e)))))))
+
 (defrecord BucketResyncScanFailureClient [source-nodes target arn]
   client/Client
   (open! [this _test _node] this)
@@ -126,6 +137,7 @@
         (let [evidence
               (case f
                 :seed-resync (reset! arn (seed! test source target http))
+                (:observe-replica-before-failure :observe-replica-before-retry) (observe-replica test target)
                 :resync-with-unreadable-source
                 (with-unreadable-source! test source-nodes
                   #(do (start! test source http @arn reset-id)
@@ -159,12 +171,13 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [observed (filterv #(= :ok (:type %)) history)
-            [seed failed on-peer after-restart retry] observed
+            [seed before-failure failed on-peer after-restart before-retry retry] observed
             arn (:value seed)
             failed-id (:reset-id failed)
             {:keys [status replica-sha]} (:value retry)]
         {:valid? (and (= operations (mapv #(select-keys % [:f :reset-id]) observed))
                       (every? #(incomplete? arn failed-id (:value %)) [failed on-peer after-restart])
+                      (= {:present? false :status 404} (:value before-failure) (:value before-retry))
                       (= arn (get status "arn"))
                       (= (:reset-id retry) (get status "resetid"))
                       (= "Completed" (get status "resyncStatus"))
@@ -180,11 +193,14 @@
                     {:topology topology :pools pools :faults faults})))
   (let [failed-id (str (UUID/randomUUID))
         operations [{:f :seed-resync}
+                    {:f :observe-replica-before-failure}
                     {:f :resync-with-unreadable-source :reset-id failed-id}
                     {:f :read-failed-resync-on-peer :reset-id failed-id}
                     {:f :read-failed-resync-after-restart :reset-id failed-id}
+                    {:f :observe-replica-before-retry}
                     {:f :retry-resync :reset-id (str (UUID/randomUUID))}]]
     {:client (->BucketResyncScanFailureClient (topo/site-a-nodes test) (first (topo/site-b-nodes test)) (atom nil))
+     :db-env {:RUSTFS_SCANNER_ENABLED "false"}
      :checker (resync-checker operations)
      :phased-generator-fn (fn [_test _nemesis _recovery]
                             (gen/clients

@@ -23,6 +23,8 @@
                    (assoc op :type :ok :time (inc (:time op))
                           :value (case f
                                    :seed-resync arn
+                                   (:observe-replica-before-failure :observe-replica-before-retry)
+                                   {:present? false :status 404}
                                    :retry-resync
                                    {:status (record "Completed" reset-id 1)
                                     :replica-sha (s3/sha256-hex "resync after an interrupted source walk")}
@@ -33,8 +35,9 @@
                          (:valid? (checker/check (:checker test) test history {})))
         change-ok (fn [phase f]
                     (mapv #(if (and (= :ok (:type %)) (= phase (:f %))) (f %) %) events))]
-    (is (= [:seed-resync :resync-with-unreadable-source :read-failed-resync-on-peer
-            :read-failed-resync-after-restart :retry-resync]
+    (is (= [:seed-resync :observe-replica-before-failure :resync-with-unreadable-source
+            :read-failed-resync-on-peer :read-failed-resync-after-restart
+            :observe-replica-before-retry :retry-resync]
            (mapv :f (gtest/invocations events))))
     (is (true? (check-workload events)))
     (testing "an empty history or an ordinary object failure does not pass"
@@ -46,6 +49,11 @@
     (testing "peer and post-restart status must identify the interrupted run"
       (is (false? (check-workload (change-ok :read-failed-resync-on-peer #(assoc-in % [:value "resetid"] "stale")))))
       (is (false? (check-workload (change-ok :read-failed-resync-after-restart #(update % :value dissoc "Error"))))))
+    (testing "absence must be observed on the destination before either reset"
+      (doseq [phase [:observe-replica-before-failure :observe-replica-before-retry]]
+        (is (false? (check-workload (change-ok phase #(assoc % :value {:present? true :status 200})))))
+        (is (false? (check-workload (change-ok phase #(assoc % :value {:present? false :status 403})))))
+        (is (false? (check-workload (remove #(and (= phase (:f %)) (= :ok (:type %))) events))))))
     (testing "a successful retry clears the error and delivers the seeded object"
       (is (false? (check-workload (change-ok :retry-resync #(assoc-in % [:value :status "Error"]
                                                                      "Bucket resync scan incomplete")))))
