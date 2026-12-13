@@ -197,24 +197,47 @@
         (str rpc-secret "-" (name site)))
       rpc-secret)))
 
+(def ^:private express-workload-keys
+  #{:express-append :express-rename :express-session-expiry
+    :express-zone :express-rolling :express-mixed})
+
 (defn build-node-env
   "Construct the complete environment map for `rustfs server` on `node`,
   layering in ascending precedence:
-    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
-    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
+    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, region,
+       plus S3 Express zone/domain/account env when configured for Express runs)
+    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`,
+       `RUSTFS_ILM_*`, `RUSTFS_ZONE_ID`, `RUSTFS_ZONES`, `RUSTFS_SERVER_DOMAINS`)
     3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
     4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
   [test node volumes bypass?]
   (let [rpc-secret (node-rpc-secret test node)
+        region (or (not-empty (:express-region test)) "us-east-1")
+        export-express? (or (contains? express-workload-keys (:workload test))
+                            (nil? (:workload test))
+                            (some? (:express-zones test))
+                            (some? (:express-server-domains test)))
+        express-domains (or (not-empty (:express-server-domains test))
+                            (when export-express? (not-empty (:express-domain test))))
+        express-zones (or (not-empty (:express-zones test))
+                          (when export-express? (not-empty (:express-zone-id test))))
         base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
                           :RUSTFS_SECRET_KEY_FILE secret-key-file
                           :RUSTFS_RPC_SECRET rpc-secret
                           :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
                           :RUSTFS_VOLUMES volumes
                           :RUSTFS_CONSOLE_ENABLE "false"
-                          :RUSTFS_REGION "us-east-1"
+                          :RUSTFS_REGION region
                           :RUST_LOG (:rust-log test "info")}
-                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true")
+                   (and export-express? (not-empty (:express-zone-id test)))
+                   (assoc :RUSTFS_ZONE_ID (:express-zone-id test))
+                   express-zones
+                   (assoc :RUSTFS_ZONES express-zones)
+                   (and export-express? (not-empty (:express-account-id test)))
+                   (assoc :RUSTFS_ACCOUNT_ID (:express-account-id test))
+                   express-domains
+                   (assoc :RUSTFS_SERVER_DOMAINS express-domains))]
     (-> base-env
         (apply-env-layer (:workload-db-env test))
         (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))

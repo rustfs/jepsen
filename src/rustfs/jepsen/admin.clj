@@ -270,7 +270,12 @@
    :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
    :top-locks               "/rustfs/admin/v3/top/locks"
    :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
-   :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
+   :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"
+   :runtime-capabilities    "/rustfs/admin/v4/runtime/capabilities"
+   :add-user                "/rustfs/admin/v3/add-user"
+   :set-user-status         "/rustfs/admin/v3/set-user-status"
+   :add-canned-policy       "/rustfs/admin/v3/add-canned-policy"
+   :set-user-or-group-policy "/rustfs/admin/v3/set-user-or-group-policy"})
 
 (defn- encode-segment [s]
   (URLEncoder/encode ^String (str s) StandardCharsets/UTF_8))
@@ -1494,3 +1499,118 @@
   (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables/" (encode-segment table))]
     (admin-request! {:http http :endpoint endpoint :method "GET" :path path
                      :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+;; ---------------------------------------------------------------------------
+;; S3 Express Runtime Capabilities, Pool Listing & IAM User / Policy Admin v3
+;; ---------------------------------------------------------------------------
+
+(defn runtime-capabilities!
+  "Fetch `GET /rustfs/admin/v4/runtime/capabilities`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:runtime-capabilities paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn parse-s3-express-capabilities
+  "Parse the `s3_express` capability block from a `/rustfs/admin/v4/runtime/capabilities`
+  response map or decoded JSON document. Returns `nil` if unavailable or malformed."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)
+        ex (when (map? doc) (get doc "s3_express"))]
+    (when (map? ex)
+      {:contract-version (when-let [v (get ex "contract_version")] (long v))
+       :directory-read-v1 (boolean (get ex "directory_read_v1"))
+       :directory-write-v1 (boolean (get ex "directory_write_v1"))
+       :available-zones (vec (or (get ex "available_zones") []))
+       :zones (vec (or (get ex "zones") []))
+       :status (get ex "status")})))
+
+(defn list-pools!
+  "Fetch `GET /rustfs/admin/v3/pools/list`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:pools-list paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn add-user!
+  "Create or update a non-root IAM user via `PUT /rustfs/admin/v3/add-user?accessKey=<ak>`
+  with plain JSON `{\"secretKey\":\"...\",\"status\":\"enabled\"}` (per RustFS Admin v3 contract)."
+  [{:keys [http endpoint user-access-key user-secret-key status access-key secret-key timeout-ms]
+    :or {status "enabled" timeout-ms 10000}}]
+  (let [path (str (:add-user paths) "?accessKey=" (encode-segment user-access-key))
+        body (format "{\"secretKey\":\"%s\",\"status\":\"%s\"}"
+                     (json-escape user-secret-key)
+                     (json-escape status))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn set-user-status!
+  "Enable or disable an IAM user via `PUT /rustfs/admin/v3/set-user-status?accessKey=<ak>&status=<status>`.
+  Disabling a user immediately triggers cluster-wide S3 Express session revocation in RustFS."
+  [{:keys [http endpoint user-access-key status access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [path (str (:set-user-status paths)
+                  "?accessKey=" (encode-segment user-access-key)
+                  "&status=" (encode-segment status))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body ""
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn add-canned-policy!
+  "Create or update a named IAM canned policy via `PUT /rustfs/admin/v3/add-canned-policy?name=<name>`."
+  [{:keys [http endpoint policy-name policy-json access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [path (str (:add-canned-policy paths) "?name=" (encode-segment policy-name))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body (str policy-json)
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn set-user-policy!
+  "Attach a named canned policy to an IAM user via
+  `PUT /rustfs/admin/v3/set-user-or-group-policy?policyName=<name>&userOrGroup=<ak>&isGroup=false`."
+  [{:keys [http endpoint policy-name user-access-key access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [path (str (:set-user-or-group-policy paths)
+                  "?policyName=" (encode-segment policy-name)
+                  "&userOrGroup=" (encode-segment user-access-key)
+                  "&isGroup=false")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body ""
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))

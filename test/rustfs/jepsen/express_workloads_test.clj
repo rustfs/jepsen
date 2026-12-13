@@ -6,10 +6,14 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.cert-verdict :as cv]
             [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.express-workloads :as exw]
+            [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.s3-express :as ex]
             [rustfs.jepsen.topology :as topo]
@@ -89,7 +93,10 @@
       (is (= "jepsen--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"
              (ex/zonal-host b "use1-az4" "us-east-1" "amazonaws.com")))
       (is (= "s3express-control.us-east-1.amazonaws.com"
-             (ex/regional-control-host "us-east-1" "amazonaws.com"))))))
+             (ex/regional-control-host "us-east-1" "amazonaws.com")))
+      (is (= "123456789012" ex/default-account-id))
+      (is (= "arn:aws:s3express:us-east-1:123456789012:bucket/jepsen--use1-az4--x-s3"
+             (ex/express-bucket-arn "us-east-1" ex/default-account-id b))))))
 
 (deftest express-wire-client-host-sigv4-session-append-rename-delete-test
   (let [bucket "jepsen--use1-az4--x-s3"
@@ -202,7 +209,8 @@
               (is (str/includes? (get-in r-append [:headers "authorization"]) "x-amz-write-offset-bytes"))
 
               (is (= "renameObject=" (:query r-rename)))
-              (is (= "app.log" (get-in r-rename [:headers "x-amz-rename-source"])))
+              (is (= "/app.log" (get-in r-rename [:headers "x-amz-rename-source"])))
+              (is (not (str/includes? (get-in r-rename [:headers "x-amz-rename-source"]) bucket)))
               (is (= "tok-valid-01" (get-in r-rename [:headers "x-amz-client-token"])))
               (is (= "\"dst-e\"" (get-in r-rename [:headers "if-match"])))
               (is (= "*" (get-in r-rename [:headers "if-none-match"])))
@@ -525,32 +533,49 @@
         t0 1700000000000
         exp (+ t0 300000)]
 
-    (testing "ACCEPTS valid lifecycle: pre-revoke stale ok, post-revoke/post-expiry/partitioned stale denied, recovery ok"
+    (testing "ACCEPTS valid lifecycle: non-root principals, separate post-revoke & post-TTL rejections, >=2 renewals, ReadOnly enforcement, recovery ok"
       (let [hist (mk-history
                   [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
-                   {:process 0 :type :ok :f :issue-session :value {:session-fingerprint "abc123def456" :has-all-4-fields? true :issued-at-ms t0 :expiration-ms exp :mode "ReadWrite"}}
+                   {:process 0 :type :ok :f :issue-session
+                    :value {:session-fingerprint "abc123def456" :has-all-4-fields? true
+                            :principal "jep03-stale-user" :principal-is-root? false
+                            :ttl-principal "jep03-refresh-user" :ttl-session-fingerprint "ttl111222333"
+                            :ttl-expiration-ms exp :issued-at-ms t0 :expiration-ms exp :mode "ReadWrite"}}
                    ;; Before revocation & expiry -> stale op succeeds
-                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 10000) :value {:session-fingerprint "abc123def456"}}
-                   {:process 1 :type :ok :f :stale-op :value {:session-fingerprint "abc123def456" :node "n1"}}
-                   ;; Revoke policy confirmed at t0+60s
+                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 10000) :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user"}}
+                   {:process 1 :type :ok :f :stale-op :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user" :principal-is-root? false :node "n1"}}
+                   ;; Active auto-refresh ops showing >= 2 renewals across distinct fingerprints
+                   {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ t0 15000) :value {:phase :active}}
+                   {:process 3 :type :ok :f :refresh-op :value {:phase :active :principal "jep03-refresh-user" :principal-is-root? false :refreshed? false :refresh-count 1 :session-fingerprint "rfp-1" :node "n1"}}
+                   {:process 4 :type :invoke :f :readonly-op :invoke-ms (+ t0 20000)}
+                   {:process 4 :type :ok :f :readonly-op :value {:principal "jep03-readonly-user" :principal-is-root? false :read-ok? true :write-denied? true :write-accepted? false :write-status 403}}
+                   ;; Revoke stale-user via IAM disable + deny policy at t0+60s (before TTL expiry!)
                    {:process 2 :type :invoke :f :revoke-policy :invoke-ms (+ t0 59000)}
-                   {:process 2 :type :ok :f :revoke-policy :value {:target-fingerprint "abc123def456" :revoke-start-ms (+ t0 59000) :revoke-confirmed-ms (+ t0 60000)}}
-                   ;; Post-revocation stale op rejected (403)
-                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 65000) :value {:session-fingerprint "abc123def456"}}
-                   {:process 1 :type :fail :f :stale-op :status 403 :code "AccessDenied" :value {:session-fingerprint "abc123def456" :node "n2"}}
+                   {:process 2 :type :ok :f :revoke-policy
+                    :value {:target-principal "jep03-stale-user" :target-fingerprint "abc123def456"
+                            :revoke-start-ms (+ t0 59000) :revoke-confirmed-ms (+ t0 60000)}}
+                   ;; Post-revocation stale op rejected (403) while still inside TTL
+                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 65000) :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user"}}
+                   {:process 1 :type :fail :f :stale-op :status 403 :code "AccessDenied" :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user" :node "n2"}}
+                   ;; Auto-refresh renewal #1
+                   {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ t0 280000) :value {:phase :active}}
+                   {:process 3 :type :ok :f :refresh-op :value {:phase :active :principal "jep03-refresh-user" :principal-is-root? false :refreshed? true :refresh-count 2 :session-fingerprint "rfp-2" :node "n2"}}
                    ;; Partitioned stale node also fails closed
                    {:process :nemesis :type :info :f :start-partition}
-                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 70000) :value {:session-fingerprint "abc123def456" :node-partitioned? true}}
-                   {:process 1 :type :fail :f :stale-op :status 403 :code "AccessDenied" :value {:session-fingerprint "abc123def456" :node-partitioned? true :node "n3"}}
+                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ t0 290000) :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user" :node-partitioned? true}}
+                   {:process 1 :type :fail :f :stale-op :status 403 :code "AccessDenied" :value {:session-fingerprint "abc123def456" :principal "jep03-stale-user" :node-partitioned? true :node "n3"}}
                    {:process :nemesis :type :info :f :stop-partition}
-                   ;; Post-TTL expiry stale op rejected
-                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ exp 5000) :value {:session-fingerprint "abc123def456"}}
-                   {:process 1 :type :fail :f :stale-op :status 403 :code "ExpiredToken" :value {:session-fingerprint "abc123def456"}}
-                   ;; Auto-refresh client succeeds in recovery
+                   ;; Post-TTL expiry stale op on UNREVOKED refresh-user pinned token rejected (ExpiredToken)
+                   {:process 1 :type :invoke :f :stale-op :invoke-ms (+ exp 5000) :value {:session-fingerprint "ttl111222333" :principal "jep03-refresh-user" :stale-kind :ttl}}
+                   {:process 1 :type :fail :f :stale-op :status 400 :code "ExpiredToken" :value {:session-fingerprint "ttl111222333" :principal "jep03-refresh-user" :stale-kind :ttl}}
+                   ;; Auto-refresh renewal #2 in recovery succeeds on all nodes
                    {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ exp 10000) :value {:phase :recovery}}
-                   {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :refreshed? true :session-fingerprint "999888777666" :node "n1"}}])
+                   {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :principal "jep03-refresh-user" :principal-is-root? false :refreshed? true :refresh-count 3 :session-fingerprint "rfp-3" :node "n1"}}])
             res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)) (pr-str res))))
+        (is (true? (:valid? res)) (pr-str res))
+        (is (>= (:post-revocation-stale-rejections res) 1))
+        (is (>= (:post-ttl-stale-rejections res) 1))
+        (is (>= (:auto-refresh-renewals res) 2))))
 
     (testing "REJECTS stale credential succeeding after revocation confirmation"
       (let [hist (mk-history
@@ -593,142 +618,222 @@
 ;; ===========================================================================
 
 (deftest jep04-express-zone-checker-positive-and-negative-test
-  (let [chk (exw/express-zone-checker)]
+  (let [chk (exw/express-zone-checker)
+        f1 (exw/encode-append-chunk 1 0)
+        l1 (count (.getBytes f1 StandardCharsets/UTF_8))
+        p1 (exw/parse-append-stream f1)]
 
-    (testing "ACCEPTS valid A1->A2 expansion, fenced generation commits (including :info), identical AZ-A reads, and AZ-B rejection"
+    (testing "ACCEPTS valid A1->A2 expansion, fenced put/append/rename (including :info), honest single-request AZ-A reads & single-page LIST, and HTTP 4xx AZ-B rejections"
       (let [hist (mk-history
-                  [{:process 0 :type :invoke :f :zone-put :value {:key "k1"}}
-                   {:process 0 :type :ok :f :zone-put :value {:key "k1" :object-gen 1 :topology-gen 1 :sha256 "sha1" :length 10 :raw-etag "\"e1\"" :az :az-a :pool :a1 :node "n1"}}
-                   {:process 1 :type :invoke :f :expand-zone-pool}
-                   {:process 1 :type :ok :f :expand-zone-pool :value {:topology-gen 2 :pools-active [:a1 :a2] :foreign-pools [:b1]}}
-                   ;; Write on A2 at topology-gen 2 returns :info and takes effect 1 time
-                   {:process 2 :type :invoke :f :zone-put :value {:key "k1" :object-gen 2 :topology-gen 2 :sha256 "sha2"}}
-                   {:process 2 :type :info :f :zone-put :value {:key "k1" :object-gen 2 :topology-gen 2 :sha256 "sha2" :az :az-a :pool :a2 :node "n3"}}
-                   ;; Stale topology write from rejoining node with topology-gen 1 is properly rejected
-                   {:process 3 :type :invoke :f :stale-topo-write :value {:key "k1" :object-gen 1 :topology-gen 1 :sha256 "stale"}}
-                   {:process 3 :type :fail :f :stale-topo-write :status 409 :code "StaleTopologyGeneration" :value {:key "k1" :topology-gen 1}}
-                   ;; Foreign AZ-B data endpoint rejects AZ-A bucket
-                   {:process 4 :type :invoke :f :foreign-zone-op :value {:key "k1" :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
-                   {:process 4 :type :fail :f :foreign-zone-op :status 400 :code "WrongZone" :value {:key "k1" :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
-                   ;; Final reads across authorized A1 & A2 nodes are identical; B1 rejects
-                   {:process 5 :type :invoke :f :zone-final-verify}
-                   {:process 5 :type :ok :f :zone-final-verify :value {:node "n1" :az :az-a :pool :a1 :objects {"k1" {:found? true :object-gen 2 :topology-gen 2 :sha256 "sha2" :length 12 :raw-etag "\"e2\""}}}}
-                   {:process 6 :type :invoke :f :zone-final-verify}
-                   {:process 6 :type :ok :f :zone-final-verify :value {:node "n3" :az :az-a :pool :a2 :objects {"k1" {:found? true :object-gen 2 :topology-gen 2 :sha256 "sha2" :length 12 :raw-etag "\"e2\""}}}}
-                   {:process 7 :type :invoke :f :zone-final-verify}
-                   {:process 7 :type :ok :f :zone-final-verify :value {:node "n4" :az :az-b :pool :b1 :foreign-rejected? true}}])
+                  [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-put-0"}}
+                   {:process 0 :type :ok :f :zone-put :value {:key "jep04-put-0" :object-gen 1 :topology-gen 1 :sha256 "sha1" :length 10 :raw-etag "\"e1\"" :az :az-a :pool :a1 :node "n1"}}
+                   {:process 0 :type :invoke :f :zone-put :value {:key "jep04-ren-a"}}
+                   {:process 0 :type :ok :f :zone-put :value {:key "jep04-ren-a" :object-gen 1 :topology-gen 1 :sha256 "rsha1" :length 10 :raw-etag "\"re1\"" :az :az-a :pool :a1 :node "n1"}}
+                   {:process 1 :type :invoke :f :expand-zone-pool :value {:target-pools 2}}
+                   {:process 1 :type :ok :f :expand-zone-pool :value {:expanded? true :topology-gen 2 :before-pools 1 :after-pools 2 :pools-active [:a1 :a2] :foreign-pools [:b1]}}
+                   ;; Fenced write on A2 at topology-gen 2 returns :info and takes effect 1 time
+                   {:process 2 :type :invoke :f :zone-put :value {:key "jep04-put-0" :object-gen 2 :topology-gen 2 :sha256 "sha2"}}
+                   {:process 2 :type :info :f :zone-put :value {:key "jep04-put-0" :object-gen 2 :topology-gen 2 :sha256 "sha2" :az :az-a :pool :a2 :node "n3"}}
+                   ;; Fenced :zone-append on A2
+                   {:process 2 :type :invoke :f :zone-append :value {:key "jep04-append-0" :chunk-id 1 :write-offset-bytes 0 :payload-len l1}}
+                   {:process 2 :type :ok :f :zone-append :value {:key "jep04-append-0" :chunk-id 1 :write-offset-bytes 0 :payload-len l1 :expected-new-size l1 :topology-gen 2 :az :az-a :pool :a2 :node "n3"}}
+                   ;; Atomic :zone-rename jep04-ren-a -> jep04-ren-b
+                   {:process 2 :type :invoke :f :zone-rename :value {:src "jep04-ren-a" :dst "jep04-ren-b" :client-token "ztok-1"}}
+                   {:process 2 :type :ok :f :zone-rename :value {:key "jep04-ren-b" :src "jep04-ren-a" :dst "jep04-ren-b" :client-token "ztok-1" :topology-gen 2 :az :az-a :pool :a2 :node "n3"}}
+                   ;; Stale topology write rejected
+                   {:process 3 :type :invoke :f :stale-topo-write :value {:key "jep04-put-0" :object-gen 1 :topology-gen 1 :sha256 "stale"}}
+                   {:process 3 :type :fail :f :stale-topo-write :status 412 :code "PreconditionFailed" :value {:key "jep04-put-0" :topology-gen 1}}
+                   ;; Foreign AZ-B probes (CreateSession + AZ-A token on AZ-B) rejected with HTTP 400
+                   {:process 4 :type :invoke :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :create-session-foreign-zone :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
+                   {:process 4 :type :fail :f :foreign-zone-op :status 400 :code "InvalidRequest" :value {:key "jep04-put-0" :probe-kind :create-session-foreign-zone :foreign-rejected? true :http-rejected? true}}
+                   {:process 4 :type :invoke :f :zone-final-foreign-probe :value {:key "jep04-put-0" :probe-kind :az-a-session-on-az-b :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
+                   {:process 4 :type :fail :f :zone-final-foreign-probe :status 400 :code "InvalidRequest" :value {:key "jep04-put-0" :probe-kind :az-a-session-on-az-b :foreign-rejected? true :http-rejected? true}}
+                   ;; Honest single-request per-key final reads across A1 & A2 nodes are identical
+                   {:process 5 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                   {:process 5 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :pool :a1 :key "jep04-put-0" :found? true :object-gen 2 :topology-gen 2 :sha256 "sha2" :length 12 :raw-etag "\"e2\""}}
+                   {:process 6 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                   {:process 6 :type :ok :f :zone-final-read :value {:node "n3" :az :az-a :pool :a2 :key "jep04-put-0" :found? true :object-gen 2 :topology-gen 2 :sha256 "sha2" :length 12 :raw-etag "\"e2\""}}
+                   {:process 5 :type :invoke :f :zone-final-read :value {:key "jep04-append-0"}}
+                   {:process 5 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :pool :a1 :key "jep04-append-0" :found? true :kind :append :length l1 :chunks (:chunks p1) :chunk-ids [1] :sha256 (s3/sha256-hex f1)}}
+                   {:process 6 :type :invoke :f :zone-final-read :value {:key "jep04-append-0"}}
+                   {:process 6 :type :ok :f :zone-final-read :value {:node "n3" :az :az-a :pool :a2 :key "jep04-append-0" :found? true :kind :append :length l1 :chunks (:chunks p1) :chunk-ids [1] :sha256 (s3/sha256-hex f1)}}
+                   ;; Honest single-page LIST across A1 & A2 sees strictly one rename key (jep04-ren-b)
+                   {:process 5 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                   {:process 5 :type :ok :f :zone-final-list :value {:node "n1" :az :az-a :pool :a1 :keys ["jep04-append-0" "jep04-put-0" "jep04-ren-b"] :truncated? false :single-page? true}}
+                   {:process 6 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                   {:process 6 :type :ok :f :zone-final-list :value {:node "n3" :az :az-a :pool :a2 :keys ["jep04-append-0" "jep04-put-0" "jep04-ren-b"] :truncated? false :single-page? true}}])
             res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)) (pr-str res))))
+        (is (true? (:valid? res)) (pr-str res))
+        (is (= 1 (:ok-zone-appends res)))
+        (is (= 1 (:ok-zone-renames res)))
+        (is (= 2 (:foreign-rejections res)))))
 
     (testing "REJECTS cross-zone write accepted on AZ-B endpoint"
       (let [hist (mk-history
-                  [{:process 0 :type :invoke :f :zone-put :value {:key "k1"}}
-                   {:process 0 :type :ok :f :zone-put :value {:key "k1" :object-gen 1 :topology-gen 1 :sha256 "sha1" :az :az-a :node "n1"}}
-                   {:process 1 :type :invoke :f :foreign-zone-op :value {:key "k1" :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
-                   {:process 1 :type :ok :f :foreign-zone-op :value {:key "k1" :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b :accepted? true}}
-                   {:process 2 :type :invoke :f :zone-final-verify}
-                   {:process 2 :type :ok :f :zone-final-verify :value {:node "n1" :az :az-a :objects {"k1" {:found? true :object-gen 1 :topology-gen 1 :sha256 "sha1"}}}}])
+                  [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-put-0"}}
+                   {:process 0 :type :ok :f :zone-put :value {:key "jep04-put-0" :object-gen 1 :topology-gen 1 :sha256 "sha1" :az :az-a :node "n1"}}
+                   {:process 1 :type :invoke :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :az-a-session-on-az-b :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b}}
+                   {:process 1 :type :ok :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :az-a-session-on-az-b :target-bucket "b--use1-az4--x-s3" :endpoint-az :az-b :accepted? true}}
+                   {:process 2 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                   {:process 2 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :key "jep04-put-0" :found? true :object-gen 1 :topology-gen 1 :sha256 "sha1"}}
+                   {:process 2 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                   {:process 2 :type :ok :f :zone-final-list :value {:node "n1" :az :az-a :keys ["jep04-put-0"] :truncated? false :single-page? true}}])
             res (checker/check chk {} hist {})]
         (is (false? (:valid? res)))
         (is (some #(= :cross-zone-data-accepted (:type %)) (:errors res)))))
 
-    (testing "REJECTS stale topology overwrite and AZ-A cross-node read divergence"
+    (testing "REJECTS stale topology overwrite, AZ-A cross-node read divergence, and split-brain rename LIST"
       (let [stale-hist (mk-history
-                        [{:process 0 :type :invoke :f :zone-put :value {:key "k1"}}
-                         {:process 0 :type :ok :f :zone-put :value {:key "k1" :object-gen 2 :topology-gen 2 :sha256 "sha2" :az :az-a}}
-                         {:process 1 :type :invoke :f :stale-topo-write :value {:key "k1"}}
-                         {:process 1 :type :ok :f :stale-topo-write :value {:key "k1" :object-gen 3 :topology-gen 1 :sha256 "stale-sha" :az :az-a}}
+                        [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-put-0"}}
+                         {:process 0 :type :ok :f :zone-put :value {:key "jep04-put-0" :object-gen 2 :topology-gen 2 :sha256 "sha2" :az :az-a}}
+                         {:process 1 :type :invoke :f :stale-topo-write :value {:key "jep04-put-0"}}
+                         {:process 1 :type :ok :f :stale-topo-write :value {:key "jep04-put-0" :object-gen 3 :topology-gen 1 :sha256 "stale-sha" :az :az-a}}
                          {:process 2 :type :invoke :f :foreign-zone-op}
-                         {:process 2 :type :fail :f :foreign-zone-op :status 403}
-                         {:process 3 :type :invoke :f :zone-final-verify}
-                         {:process 3 :type :ok :f :zone-final-verify :value {:node "n1" :az :az-a :objects {"k1" {:found? true :object-gen 3 :topology-gen 1 :sha256 "stale-sha"}}}}])
+                         {:process 2 :type :fail :f :foreign-zone-op :status 400}
+                         {:process 3 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                         {:process 3 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :key "jep04-put-0" :found? true :object-gen 3 :topology-gen 1 :sha256 "stale-sha"}}
+                         {:process 3 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                         {:process 3 :type :ok :f :zone-final-list :value {:node "n1" :az :az-a :keys ["jep04-put-0"] :truncated? false}}])
             div-hist (mk-history
-                      [{:process 0 :type :invoke :f :zone-put :value {:key "k1"}}
-                       {:process 0 :type :ok :f :zone-put :value {:key "k1" :object-gen 1 :topology-gen 1 :sha256 "sha1" :az :az-a}}
+                      [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-put-0"}}
+                       {:process 0 :type :ok :f :zone-put :value {:key "jep04-put-0" :object-gen 1 :topology-gen 1 :sha256 "sha1" :az :az-a}}
                        {:process 1 :type :invoke :f :foreign-zone-op}
-                       {:process 1 :type :fail :f :foreign-zone-op :status 403}
-                       {:process 2 :type :invoke :f :zone-final-verify}
-                       {:process 2 :type :ok :f :zone-final-verify :value {:node "n1" :az :az-a :objects {"k1" {:found? true :object-gen 1 :topology-gen 1 :sha256 "sha1"}}}}
-                       {:process 3 :type :invoke :f :zone-final-verify}
-                       {:process 3 :type :ok :f :zone-final-verify :value {:node "n2" :az :az-a :objects {"k1" {:found? true :object-gen 1 :topology-gen 1 :sha256 "DIFFERENT"}}}}])]
+                       {:process 1 :type :fail :f :foreign-zone-op :status 400}
+                       {:process 2 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                       {:process 2 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :key "jep04-put-0" :found? true :object-gen 1 :topology-gen 1 :sha256 "sha1"}}
+                       {:process 3 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                       {:process 3 :type :ok :f :zone-final-read :value {:node "n2" :az :az-a :key "jep04-put-0" :found? true :object-gen 1 :topology-gen 1 :sha256 "DIFFERENT"}}
+                       {:process 2 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                       {:process 2 :type :ok :f :zone-final-list :value {:node "n1" :az :az-a :keys ["jep04-put-0"] :truncated? false}}])
+            split-list-hist (mk-history
+                             [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-ren-a"}}
+                              {:process 0 :type :ok :f :zone-put :value {:key "jep04-ren-a" :object-gen 1 :topology-gen 1 :sha256 "rsha" :az :az-a}}
+                              {:process 1 :type :invoke :f :foreign-zone-op}
+                              {:process 1 :type :fail :f :foreign-zone-op :status 400}
+                              {:process 2 :type :invoke :f :zone-final-read :value {:key "jep04-ren-a"}}
+                              {:process 2 :type :ok :f :zone-final-read :value {:node "n1" :az :az-a :key "jep04-ren-a" :found? true :object-gen 1 :topology-gen 1 :sha256 "rsha"}}
+                              {:process 2 :type :invoke :f :zone-final-list :value {:prefix "jep04-"}}
+                              {:process 2 :type :ok :f :zone-final-list :value {:node "n1" :az :az-a :keys ["jep04-ren-a" "jep04-ren-b"] :truncated? false}}])]
         (is (some #(= :stale-topology-overwrite (:type %)) (:errors (checker/check chk {} stale-hist {}))))
-        (is (some #(= :az-a-read-divergence (:type %)) (:errors (checker/check chk {} div-hist {}))))))))
+        (is (some #(= :az-a-read-divergence (:type %)) (:errors (checker/check chk {} div-hist {}))))
+        (is (some #(= :zone-rename-list-split-brain (:type %)) (:errors (checker/check chk {} split-list-hist {}))))))))
 
 ;; ===========================================================================
 ;; 7. JEP-05 (`express-rolling-checker`) Positive & Negative Counterexamples
 ;; ===========================================================================
 
 (deftest jep05-express-rolling-checker-positive-and-negative-test
-  (let [chk (exw/express-rolling-checker)]
+  (let [chk (exw/express-rolling-checker)
+        df1 (exw/encode-append-chunk 1 0)
+        dl1 (count (.getBytes df1 StandardCharsets/UTF_8))
+        dp1 (exw/parse-append-stream df1)]
 
-    (testing "ACCEPTS valid rolling upgrade: mixed GP CAS, safe pre-activation rollback, activation, dir writes, refused downgrade, full durability"
+    (testing "ACCEPTS valid rolling upgrade: mixed GP CAS, real binary-swap rollback, capabilities activation, fenced dir writes, refused downgrade, single-request final reads"
       (let [hist (mk-history
-                  [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "gp0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0]}}
+                  [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0]}}
                    ;; Mixed-version dir-write rejected cleanly before activation
-                   {:process 1 :type :invoke :f :dir-write :value {:key "dir0" :cluster-phase :mixed}}
-                   {:process 1 :type :fail :f :dir-write :status 403 :code "FeatureNotActivated" :value {:key "dir0" :cluster-phase :mixed}}
-                   ;; Pre-activation rollback succeeds cleanly
+                   {:process 1 :type :invoke :f :dir-write :value {:key "jep05-dir-0" :cluster-phase :mixed}}
+                   {:process 1 :type :fail :f :dir-write :status 403 :code "FeatureNotActivated" :value {:key "jep05-dir-0" :cluster-phase :mixed}}
+                   ;; Pre-activation real two-binary rollback succeeds cleanly
                    {:process 2 :type :invoke :f :pre-activation-rollback}
-                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n1" :rolled-back? true :gp-intact? true}}
-                   ;; Activate Express capability across all nodes
+                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n1" :two-binary? true :rolled-back? true :restored-new? true :gp-intact? true}}
+                   ;; Activate Express capability via GET /rustfs/admin/v4/runtime/capabilities
                    {:process 2 :type :invoke :f :activate-express-capability}
-                   {:process 2 :type :ok :f :activate-express-capability :value {:all-nodes-upgraded? true :activated? true}}
-                   ;; Post-activation GP CAS + dir writes (including :info GP commit taking effect 1 time)
-                   {:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                   {:process 0 :type :info :f :gp-cas-commit :value {:key "gp0" :seq 1 :parent-seq 0 :sha256 "gp-sha-1" :lineage [0 1]}}
-                   {:process 3 :type :invoke :f :dir-write :value {:key "dir0"}}
-                   {:process 3 :type :ok :f :dir-write :value {:key "dir0" :seq 1 :sha256 "dir-sha-1" :cluster-phase :activated}}
-                   ;; Post-activation downgrade attempt refused
+                   {:process 2 :type :ok :f :activate-express-capability :value {:all-nodes-upgraded? true :activated? true :directory-read-v1 true :directory-write-v1 true}}
+                   ;; Post-activation GP CAS + fenced dir write (including :info GP commit taking effect 1 time)
+                   {:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                   {:process 0 :type :info :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 1 :parent-seq 0 :sha256 "gp-sha-1" :lineage [0 1]}}
+                   {:process 3 :type :invoke :f :dir-write :value {:key "jep05-dir-0" :chunk-id 1 :write-offset-bytes 0}}
+                   {:process 3 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :payload-len dl1 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
+                   ;; Post-activation real two-binary downgrade refused
                    {:process 4 :type :invoke :f :post-activation-downgrade}
-                   {:process 4 :type :fail :f :post-activation-downgrade :status 409 :code "DowngradeForbidden" :value {:node "n2" :downgrade-refused? true :old-node-accepted? false}}
-                   ;; Final verify across nodes
-                   {:process 5 :type :invoke :f :rolling-final-verify}
-                   {:process 5 :type :ok :f :rolling-final-verify :value {:node "n1" :binary-sha256 "newbin" :gp-objects {"gp0" {:found? true :seq 1 :sha256 "gp-sha-1"}} :dir-objects {"dir0" {:found? true :seq 1 :sha256 "dir-sha-1"}}}}
-                   {:process 6 :type :invoke :f :rolling-final-verify}
-                   {:process 6 :type :ok :f :rolling-final-verify :value {:node "n2" :binary-sha256 "newbin" :gp-objects {"gp0" {:found? true :seq 1 :sha256 "gp-sha-1"}} :dir-objects {"dir0" {:found? true :seq 1 :sha256 "dir-sha-1"}}}}])
+                   {:process 4 :type :fail :f :post-activation-downgrade :code "DowngradeRefusedOnStartup" :value {:node "n2" :two-binary? true :downgrade-refused? true :old-node-accepted? false}}
+                   ;; Honest single-request per-node capability check + GP read + Dir read
+                   {:process 5 :type :invoke :f :rolling-final-node-check}
+                   {:process 5 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                   {:process 6 :type :invoke :f :rolling-final-node-check}
+                   {:process 6 :type :ok :f :rolling-final-node-check :value {:node "n2" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                   {:process 5 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                   {:process 5 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 1 :sha256 "gp-sha-1" :etag "gp-e1"}}
+                   {:process 6 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                   {:process 6 :type :ok :f :rolling-final-gp-read :value {:node "n2" :key "jep05-gp-cas-0" :found? true :seq 1 :sha256 "gp-sha-1" :etag "gp-e1"}}
+                   {:process 5 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                   {:process 5 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}
+                   {:process 6 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                   {:process 6 :type :ok :f :rolling-final-dir-read :value {:node "n2" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}])
             res (checker/check chk {} hist {})]
         (is (true? (:valid? res)) (pr-str res))))
 
-    (testing "REJECTS post-activation downgrade accepted (downgrade regression)"
-      (let [hist (mk-history
-                  [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "gp0" :seq 0 :sha256 "gp-sha-0"}}
-                   {:process 1 :type :invoke :f :activate-express-capability}
-                   {:process 1 :type :ok :f :activate-express-capability :value {:activated? true}}
-                   {:process 2 :type :invoke :f :dir-write :value {:key "dir0"}}
-                   {:process 2 :type :ok :f :dir-write :value {:key "dir0" :seq 1 :sha256 "dir-sha-1" :cluster-phase :activated}}
-                   {:process 3 :type :invoke :f :post-activation-downgrade}
-                   {:process 3 :type :ok :f :post-activation-downgrade :value {:node "n2" :downgrade-refused? false :old-node-accepted? true}}
-                   {:process 4 :type :invoke :f :rolling-final-verify}
-                   {:process 4 :type :ok :f :rolling-final-verify :value {:node "n1" :binary-sha256 "newbin" :gp-objects {"gp0" {:found? true :seq 0 :sha256 "gp-sha-0"}} :dir-objects {"dir0" {:found? true :seq 1 :sha256 "dir-sha-1"}}}}])
-            res (checker/check chk {} hist {})]
-        (is (false? (:valid? res)))
-        (is (some #(= :post-activation-downgrade-accepted (:type %)) (:errors res)))))
+    (testing "REJECTS post-activation downgrade accepted and missing --upgrade-from-binary"
+      (let [accepted-hist (mk-history
+                           [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                            {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "gp-sha-0"}}
+                            {:process 1 :type :invoke :f :activate-express-capability}
+                            {:process 1 :type :ok :f :activate-express-capability :value {:activated? true}}
+                            {:process 2 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                            {:process 2 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
+                            {:process 3 :type :invoke :f :post-activation-downgrade}
+                            {:process 3 :type :ok :f :post-activation-downgrade :value {:node "n2" :two-binary? true :downgrade-refused? false :old-node-accepted? true}}
+                            {:process 4 :type :invoke :f :rolling-final-node-check}
+                            {:process 4 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                            {:process 4 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                            {:process 4 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0"}}
+                            {:process 4 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                            {:process 4 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :chunk-ids [1] :sha256 (s3/sha256-hex df1)}}])
+            missing-bin-hist (mk-history
+                              [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                               {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "gp-sha-0"}}
+                               {:process 1 :type :invoke :f :activate-express-capability}
+                               {:process 1 :type :ok :f :activate-express-capability :value {:activated? true}}
+                               {:process 2 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                               {:process 2 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
+                               {:process 3 :type :invoke :f :post-activation-downgrade}
+                               {:process 3 :type :fail :f :post-activation-downgrade :code "MissingUpgradeFromBinary" :value {:node "n2" :two-binary? false :downgrade-refused? false :reason :upgrade-from-binary-not-configured}}
+                               {:process 4 :type :invoke :f :rolling-final-node-check}
+                               {:process 4 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                               {:process 4 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                               {:process 4 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0"}}
+                               {:process 4 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                               {:process 4 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :chunk-ids [1] :sha256 (s3/sha256-hex df1)}}])
+            res-acc (checker/check chk {} accepted-hist {})
+            res-miss (checker/check chk {} missing-bin-hist {})]
+        (is (false? (:valid? res-acc)))
+        (is (some #(= :post-activation-downgrade-accepted (:type %)) (:errors res-acc)))
+        (is (false? (:valid? res-miss)))
+        (is (some #(= :missing-upgrade-from-binary (:type %)) (:errors res-miss)))))
 
     (testing "REJECTS premature new-format dir write before activation and lost acked write"
       (let [premature-hist (mk-history
-                            [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                             {:process 0 :type :ok :f :gp-cas-commit :value {:key "gp0" :seq 0 :sha256 "gp-sha-0"}}
-                             {:process 1 :type :invoke :f :dir-write :value {:key "dir0"}}
-                             {:process 1 :type :ok :f :dir-write :value {:key "dir0" :seq 1 :sha256 "dir-sha-1" :cluster-phase :mixed}}
+                            [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                             {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "gp-sha-0"}}
+                             {:process 1 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                             {:process 1 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 (s3/sha256-hex df1) :cluster-phase :mixed}}
                              {:process 2 :type :invoke :f :activate-express-capability}
                              {:process 2 :type :ok :f :activate-express-capability :value {:activated? true}}
                              {:process 3 :type :invoke :f :post-activation-downgrade}
-                             {:process 3 :type :fail :f :post-activation-downgrade :value {:downgrade-refused? true}}
-                             {:process 4 :type :invoke :f :rolling-final-verify}
-                             {:process 4 :type :ok :f :rolling-final-verify :value {:node "n1" :gp-objects {"gp0" {:found? true :seq 0 :sha256 "gp-sha-0"}} :dir-objects {"dir0" {:found? true :seq 1 :sha256 "dir-sha-1"}}}}])
+                             {:process 3 :type :fail :f :post-activation-downgrade :value {:two-binary? true :downgrade-refused? true}}
+                             {:process 4 :type :invoke :f :rolling-final-node-check}
+                             {:process 4 :type :ok :f :rolling-final-node-check :value {:node "n1" :directory-read-v1 true :directory-write-v1 true}}
+                             {:process 4 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                             {:process 4 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0"}}
+                             {:process 4 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                             {:process 4 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :chunk-ids [1] :sha256 (s3/sha256-hex df1)}}])
             lost-hist (mk-history
-                       [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                        {:process 0 :type :ok :f :gp-cas-commit :value {:key "gp0" :seq 0 :sha256 "gp-sha-0"}}
+                       [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                        {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "gp-sha-0"}}
                         {:process 1 :type :invoke :f :activate-express-capability}
                         {:process 1 :type :ok :f :activate-express-capability :value {:activated? true}}
-                        {:process 2 :type :invoke :f :dir-write :value {:key "dir0"}}
-                        {:process 2 :type :ok :f :dir-write :value {:key "dir0" :seq 1 :sha256 "dir-sha-1" :cluster-phase :activated}}
+                        {:process 2 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                        {:process 2 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
                         {:process 3 :type :invoke :f :post-activation-downgrade}
-                        {:process 3 :type :fail :f :post-activation-downgrade :value {:downgrade-refused? true}}
-                        {:process 4 :type :invoke :f :rolling-final-verify}
-                        {:process 4 :type :ok :f :rolling-final-verify :value {:node "n1" :gp-objects {"gp0" {:found? true :seq 0 :sha256 "gp-sha-0"}} :dir-objects {"dir0" {:found? false}}}}])]
+                        {:process 3 :type :fail :f :post-activation-downgrade :value {:two-binary? true :downgrade-refused? true}}
+                        {:process 4 :type :invoke :f :rolling-final-node-check}
+                        {:process 4 :type :ok :f :rolling-final-node-check :value {:node "n1" :directory-read-v1 true :directory-write-v1 true}}
+                        {:process 4 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                        {:process 4 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0"}}
+                        {:process 4 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                        {:process 4 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? false}}])]
         (is (some #(= :premature-new-format-commit-before-activation (:type %))
                   (:errors (checker/check chk {} premature-hist {}))))
         (is (some #(= :acknowledged-dir-write-lost (:type %))
@@ -926,18 +1031,22 @@
                      {:process 3 :type :fail :f :refresh-op :status 403 :value {:phase :recovery}}])
           roll-chk (exw/express-rolling-checker)
           http500-hist (mk-history
-                        [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "gp0"}}
-                         {:process 0 :type :ok :f :gp-cas-commit :value {:key "gp0" :seq 0 :sha256 "s0"}}
-                         {:process 1 :type :invoke :f :gp-cas-read :value {:key "gp0"}}
+                        [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                         {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "s0"}}
+                         {:process 1 :type :invoke :f :gp-cas-read :value {:key "jep05-gp-cas-0"}}
                          {:process 1 :type :fail :f :gp-cas-read :status 500 :code "InternalError" :error [:indeterminate 500 "InternalError" "rpc boom"]}
                          {:process 2 :type :invoke :f :activate-express-capability}
                          {:process 2 :type :ok :f :activate-express-capability :value {:activated? true}}
-                         {:process 3 :type :invoke :f :dir-write :value {:key "d0"}}
-                         {:process 3 :type :ok :f :dir-write :value {:key "d0" :seq 1 :sha256 "ds1" :cluster-phase :activated}}
+                         {:process 3 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                         {:process 3 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 "ds1" :cluster-phase :activated}}
                          {:process 4 :type :invoke :f :post-activation-downgrade}
-                         {:process 4 :type :fail :f :post-activation-downgrade :value {:downgrade-refused? true}}
-                         {:process 5 :type :invoke :f :rolling-final-verify}
-                         {:process 5 :type :ok :f :rolling-final-verify :value {:node "n1" :gp-objects {"gp0" {:found? true :seq 0 :sha256 "s0"}} :dir-objects {"d0" {:found? true :seq 1 :sha256 "ds1"}}}}])]
+                         {:process 4 :type :fail :f :post-activation-downgrade :value {:two-binary? true :downgrade-refused? true}}
+                         {:process 5 :type :invoke :f :rolling-final-node-check}
+                         {:process 5 :type :ok :f :rolling-final-node-check :value {:node "n1" :directory-read-v1 true :directory-write-v1 true}}
+                         {:process 5 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                         {:process 5 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "s0"}}
+                         {:process 5 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                         {:process 5 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :chunk-ids [1] :sha256 "ds1"}}])]
       (is (false? (:valid? (checker/check rn-chk {} etag-mutated {}))))
       (let [sr (checker/check sess-chk {} all-deny {})]
         (is (false? (:valid? sr)))
@@ -968,3 +1077,445 @@
                    (get-in v ["metrics" "workloads_executed"])))))
         (finally
           (doseq [f (reverse (file-seq tmp))] (.delete f)))))))
+
+;; ===========================================================================
+;; 10. Targeted Adversarial Regression Tests for Carbon High P0 Fixes (P0-1..5)
+;; ===========================================================================
+
+(deftest jep-p0-1-express-db-env-export-and-precedence-test
+  (testing "ALL 6 Express workloads return :db-env matching CLI options and wire into db/build-node-env"
+    (doseq [w [:express-append :express-rename :express-session-expiry
+               :express-zone :express-rolling :express-mixed]]
+      (let [parsed (tools-cli/parse-opts ["-w" (name w)
+                                          "--express-zone-id" "usw2-az3"
+                                          "--express-foreign-zone-id" "usw2-az4"
+                                          "--express-region" "us-west-2"
+                                          "--express-domain" "express.local"
+                                          "--express-account-id" "210987654321"
+                                          "--faults" "none"]
+                                         core/cli-opts)
+            _ (is (empty? (:errors parsed)))
+            t (core/rustfs-test (assoc (:options parsed)
+                                       :nodes topo/default-jepsen-nodes
+                                       :time-limit 10
+                                       :concurrency 4))
+            wl-env (:workload-db-env t)
+            node-env (rdb/build-node-env t "n1" "http://n{1...4}:9000/data{1...4}" false)]
+        (is (map? wl-env) (str "Missing :db-env for workload " w))
+        (is (= "usw2-az3" (:RUSTFS_ZONE_ID wl-env)))
+        (is (= "us-west-2" (:RUSTFS_REGION wl-env)))
+        (is (= "210987654321" (:RUSTFS_ACCOUNT_ID wl-env)))
+        (is (= "express.local" (:RUSTFS_SERVER_DOMAINS wl-env)))
+        (is (= "usw2-az3" (:RUSTFS_ZONE_ID node-env)))
+        (is (= "us-west-2" (:RUSTFS_REGION node-env)))
+        (is (= "210987654321" (:RUSTFS_ACCOUNT_ID node-env)))
+        (is (= "express.local" (:RUSTFS_SERVER_DOMAINS node-env)))
+        (if (= :express-zone w)
+          (do
+            (is (= "usw2-az3=0,1" (:RUSTFS_ZONES node-env)))
+            (is (= 1 @(:active-pools-atom t)))
+            (is (>= (:pools t) 2)))
+          (is (= "usw2-az3" (:RUSTFS_ZONES node-env)))))))
+
+  (testing "express-zone 3-pool RUSTFS_ZONES maps A1/A2 to zone-a and B1 to zone-b, and --rustfs-env retains top precedence"
+    (is (= "use1-az4=0,1;use1-az5=2"
+           (exw/express-zone-pools-spec {:pools 3 :express-zone-id "use1-az4" :express-foreign-zone-id "use1-az5"})))
+    (let [parsed (tools-cli/parse-opts ["-w" "express-append"
+                                        "--express-zone-id" "use1-az4"
+                                        "--rustfs-env" "RUSTFS_ZONE_ID=override-az9"
+                                        "--faults" "none"]
+                                       core/cli-opts)
+          t (core/rustfs-test (assoc (:options parsed) :nodes topo/default-jepsen-nodes :time-limit 10 :concurrency 2))
+          env (rdb/build-node-env t "n1" "http://n{1...4}:9000/data{1...4}" false)]
+      (is (= "override-az9" (:RUSTFS_ZONE_ID env)))))
+
+  (testing "non-Express workloads do not leak RUSTFS_SERVER_DOMAINS from CLI defaults"
+    (let [parsed (tools-cli/parse-opts ["-w" "register" "--faults" "none"] core/cli-opts)
+          t (core/rustfs-test (assoc (:options parsed) :nodes topo/default-jepsen-nodes :time-limit 10 :concurrency 2))
+          env (rdb/build-node-env t "n1" "http://n{1...4}:9000/data{1...4}" false)]
+      (is (nil? (:RUSTFS_SERVER_DOMAINS env)))
+      (is (nil? (:RUSTFS_ZONE_ID env))))))
+
+(deftest jep-p0-2-rolling-real-capabilities-binary-swap-and-fenced-dir-write-test
+  (let [caps-json "{\"s3_express\":{\"contract_version\":1,\"directory_read_v1\":true,\"directory_write_v1\":true,\"available_zones\":[\"use1-az4\"],\"zones\":[{\"zone_id\":\"use1-az4\",\"pool_indices\":[0]}]}}"
+        exp-iso (str (.plusSeconds (Instant/now) 300))
+        sess-xml (str "<CreateSessionResult><Credentials><AccessKeyId>AKR</AccessKeyId><SecretAccessKey>SKR</SecretAccessKey><SessionToken>TOKR</SessionToken><Expiration>" exp-iso "</Expiration></Credentials></CreateSessionResult>")
+        swaps (atom [])]
+    (with-express-server
+      (fn [exchange {:keys [method path query]} _]
+        (cond
+          (= "/rustfs/admin/v4/runtime/capabilities" path)
+          (send-xml! exchange 200 caps-json {"Content-Type" "application/json"})
+
+          (= "/rustfs/admin/v3/info" path)
+          (send-xml! exchange 200 "{\"version\":\"1.0.9\"}" {"Content-Type" "application/json"})
+
+          (= "/minio/health/cluster" path)
+          (send-xml! exchange 503 "")
+
+          (and (= "GET" method) (= "/" path) (= "session=" query))
+          (send-xml! exchange 200 sess-xml)
+
+          (and (= "HEAD" method) (= "/" path))
+          (send-xml! exchange 200 "" {"x-amz-bucket-arn" "arn:aws:s3express:us-east-1:123456789012:bucket/jepsen--use1-az4--x-s3"})
+
+          (and (= "PUT" method) (= "/jep05-dir-0" path))
+          (send-xml! exchange 200 "" {"ETag" "\"dir-e1\"" "x-amz-object-size" "36"})
+
+          :else
+          (send-xml! exchange 404 "<Error><Code>NoSuchKey</Code></Error>")))
+      (fn [endpoint requests]
+        (let [port (.getPort (java.net.URI/create endpoint))
+              base-test {:nodes ["127.0.0.1"] :s3-port port
+                         :access-key "rustfsadmin" :secret-key "rustfsadmin"
+                         :express-zone-id "use1-az4" :express-region "us-east-1" :express-domain "amazonaws.com"
+                         :bucket "jepsen" :request-timeout-ms 2000}
+              w (exw/express-rolling-workload base-test)
+              cl (client/open! (:client w) base-test "127.0.0.1")]
+          (try
+            ;; 1. admin/runtime-capabilities! + parse-s3-express-capabilities wire parsing
+            (let [r (admin/runtime-capabilities! {:http (:http cl) :endpoint endpoint
+                                                  :access-key "rustfsadmin" :secret-key "rustfsadmin"})
+                  parsed (admin/parse-s3-express-capabilities r)]
+              (is (= 200 (:status r)))
+              (is (true? (:directory-read-v1 parsed)))
+              (is (true? (:directory-write-v1 parsed)))
+              (is (= ["use1-az4"] (:available-zones parsed))))
+
+            ;; 2. Without --upgrade-from-binary, BOTH rollback and downgrade FAIL CLOSED (no fake booleans!)
+            (let [rb-no-bin (client/invoke! cl base-test {:type :invoke :f :pre-activation-rollback})
+                  dg-no-bin (client/invoke! cl base-test {:type :invoke :f :post-activation-downgrade})]
+              (is (= :fail (:type rb-no-bin)))
+              (is (= "MissingUpgradeFromBinary" (:code rb-no-bin)))
+              (is (= :fail (:type dg-no-bin)))
+              (is (= :upgrade-from-binary-not-configured (get-in dg-no-bin [:value :reason]))))
+
+            ;; 3. Activate capability via real /rustfs/admin/v4/runtime/capabilities
+            (let [act (client/invoke! cl base-test {:type :invoke :f :activate-express-capability})]
+              (is (= :ok (:type act)))
+              (is (true? (get-in act [:value :directory-write-v1]))))
+
+            ;; 4. Fenced :dir-write sends real x-amz-write-offset-bytes + If-None-Match (then If-Match)
+            (let [w1 (client/invoke! cl base-test {:type :invoke :f :dir-write :value {:key "jep05-dir-0"}})
+                  w2 (client/invoke! cl base-test {:type :invoke :f :dir-write :value {:key "jep05-dir-0"}})
+                  dir-puts (filterv #(and (= "PUT" (:method %)) (= "/jep05-dir-0" (:path %))) @requests)]
+              (is (= :ok (:type w1)))
+              (is (= :ok (:type w2)))
+              (is (= "0" (get-in (first dir-puts) [:headers "x-amz-write-offset-bytes"])))
+              (is (= "*" (get-in (first dir-puts) [:headers "if-none-match"])))
+              (is (= "36" (get-in (second dir-puts) [:headers "x-amz-write-offset-bytes"])))
+              (is (= "\"dir-e1\"" (get-in (second dir-puts) [:headers "if-match"]))))
+
+            ;; 5. With --upgrade-from-binary, :post-activation-downgrade invokes real rnem/swap-node-binary!
+            ;;    and ALWAYS restores :new in finally — NEVER calls /rustfs/admin/v3/cluster/downgrade-check!
+            (let [two-bin-test (assoc base-test :upgrade-from-binary "/tmp/old-rustfs" :local-binary "/tmp/new-rustfs")]
+              (with-redefs [rnem/swap-node-binary!
+                            (fn [_ node target _]
+                              (swap! swaps conj [node target])
+                              (if (= :old target)
+                                (throw (ex-info "old binary refused post-activation cluster" {}))
+                                {:node node :target-version :new :two-binary? true :swapped? true :restarted? true :binary-sha256 "newsha"}))]
+                (let [dg (client/invoke! cl two-bin-test {:type :invoke :f :post-activation-downgrade})]
+                  (is (= :fail (:type dg)))
+                  (is (true? (get-in dg [:value :downgrade-refused?])))
+                  (is (false? (get-in dg [:value :old-node-accepted?])))
+                  (is (= [["127.0.0.1" :old] ["127.0.0.1" :new]] @swaps)))))
+
+            ;; Confirm nonexistent /cluster/downgrade-check was NEVER called!
+            (is (not-any? #(str/includes? (str (:path %)) "downgrade-check") @requests))
+            (finally
+              (client/close! cl base-test))))))))
+
+(deftest jep-p0-3-zone-real-expansion-ops-and-cross-az-probes-test
+  (let [exp-iso (str (.plusSeconds (Instant/now) 300))
+        sess-tok "ZONESECRET_DO_NOT_LEAK_TOKEN_777"
+        sess-xml (str "<CreateSessionResult><Credentials><AccessKeyId>AKZ</AccessKeyId><SecretAccessKey>SKZ_SECRET_777</SecretAccessKey><SessionToken>" sess-tok "</SessionToken><Expiration>" exp-iso "</Expiration></Credentials></CreateSessionResult>")
+        caps-json "{\"s3_express\":{\"contract_version\":1,\"directory_read_v1\":true,\"directory_write_v1\":true,\"available_zones\":[\"use1-az4\",\"use1-az5\"],\"zones\":[]}}"
+        expand-calls (atom [])]
+    (with-express-server
+      (fn [exchange {:keys [method path query headers]} _]
+        (let [host (str (get headers "host"))]
+          (cond
+            (= "/rustfs/admin/v3/pools/list" path)
+            (send-xml! exchange 200 "[{\"id\":0},{\"id\":1}]" {"Content-Type" "application/json"})
+
+            (= "/rustfs/admin/v4/runtime/capabilities" path)
+            (send-xml! exchange 200 caps-json {"Content-Type" "application/json"})
+
+            ;; Any request carrying foreign AZ-B host is rejected with 400 InvalidRequest
+            (str/includes? host "s3express-use1-az5")
+            (send-xml! exchange 400 "<Error><Code>InvalidRequest</Code><Message>Endpoint Availability Zone mismatch</Message></Error>")
+
+            (and (= "GET" method) (= "/" path) (= "session=" query))
+            (send-xml! exchange 200 sess-xml)
+
+            (and (= "PUT" method) (= "renameObject=" query))
+            (send-xml! exchange 200 "")
+
+            (= "PUT" method)
+            (send-xml! exchange 200 "" {"ETag" "\"z-etag-1\"" "x-amz-object-size" "36"})
+
+            :else
+            (send-xml! exchange 404 "<Error><Code>NoSuchKey</Code></Error>"))))
+      (fn [endpoint requests]
+        (let [port (.getPort (java.net.URI/create endpoint))
+              active-atom (atom 1)
+              test-map {:nodes ["127.0.0.1"] :s3-port port :pools 2
+                        :active-pools-atom active-atom
+                        :access-key "rustfsadmin" :secret-key "rustfsadmin"
+                        :express-zone-id "use1-az4" :express-foreign-zone-id "use1-az5"
+                        :express-region "us-east-1" :express-domain "amazonaws.com"
+                        :bucket "jepsen" :request-timeout-ms 2000}
+              w (exw/express-zone-workload test-map)
+              cl (client/open! (:client w) test-map "127.0.0.1")]
+          (try
+            ;; 1. :expand-zone-pool invokes real rdb/expand-cluster-pools! + admin pools/list + runtime/capabilities
+            (with-redefs [rdb/expand-cluster-pools! (fn [_ target]
+                                                      (swap! expand-calls conj target)
+                                                      (reset! active-atom target)
+                                                      :expanded)]
+              (let [res (client/invoke! cl test-map {:type :invoke :f :expand-zone-pool :value {:target-pools 2}})]
+                (is (= :ok (:type res)) (pr-str res))
+                (is (true? (get-in res [:value :expanded?])))
+                (is (= [2] @expand-calls))
+                (is (= 2 (get-in res [:value :server-pool-count])))))
+
+            ;; 2. :zone-put uses If-None-Match:* (no fictional x-rustfs-topology-gen header!)
+            ;;    :zone-append sends x-amz-write-offset-bytes; :zone-rename sends ?renameObject + key-only source
+            (let [p-res (client/invoke! cl test-map {:type :invoke :f :zone-put :value {:key "jep04-put-0"}})
+                  a-res (client/invoke! cl test-map {:type :invoke :f :zone-append :value {:key "jep04-append-0" :chunk-id 1 :write-offset-bytes 0}})
+                  r-res (client/invoke! cl test-map {:type :invoke :f :zone-rename :value {:src "jep04-ren-a" :dst "jep04-ren-b" :client-token "ztok-9"}})]
+              (is (= :ok (:type p-res)))
+              (is (= :ok (:type a-res)))
+              (is (= :ok (:type r-res)))
+              (is (not-any? #(contains? (:headers %) "x-rustfs-topology-gen") @requests))
+              (let [put-req (first (filter #(and (= "PUT" (:method %)) (= "/jep04-put-0" (:path %))) @requests))
+                    app-req (first (filter #(and (= "PUT" (:method %)) (= "/jep04-append-0" (:path %))) @requests))
+                    ren-req (first (filter #(= "renameObject=" (:query %)) @requests))]
+                (is (= "*" (get-in put-req [:headers "if-none-match"])))
+                (is (= "0" (get-in app-req [:headers "x-amz-write-offset-bytes"])))
+                (is (= "/jep04-ren-a" (get-in ren-req [:headers "x-amz-rename-source"])))))
+
+            ;; 3. ALL 3 cross-AZ probes exercise foreign AZ-B endpoint and redact all secrets
+            (let [f1 (client/invoke! cl test-map {:type :invoke :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :create-session-foreign-zone}})
+                  f2 (client/invoke! cl test-map {:type :invoke :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :az-a-session-on-az-b}})
+                  f3 (client/invoke! cl test-map {:type :invoke :f :foreign-zone-op :value {:key "jep04-put-0" :probe-kind :iam-put-foreign-zone}})]
+              (is (= :fail (:type f1)))
+              (is (= 400 (:status f1)))
+              (is (= :fail (:type f2)))
+              (is (= 400 (:status f2)))
+              (is (= :fail (:type f3)))
+              (is (= 400 (:status f3)))
+              (is (empty? (ex/find-secret-leaks [f1 f2 f3] [sess-tok "SKZ_SECRET_777"])))
+              ;; Confirm AZ-A session token was ACTUALLY sent to AZ-B host on :az-a-session-on-az-b!
+              (is (some #(and (str/includes? (str (get-in % [:headers "host"])) "s3express-use1-az5")
+                              (= sess-tok (get-in % [:headers "x-amz-s3session-token"])))
+                        @requests)))
+            (finally
+              (client/close! cl test-map))))))))
+
+(deftest jep-p0-4-session-expiry-non-root-iam-arn-and-separate-assertions-test
+  (testing "setup! extracts real HeadBucket ARN (never 000000000000), provisions 3 non-root IAM users, and revokes via set-user-status"
+    (let [real-arn "arn:aws:s3express:us-east-1:123456789012:bucket/jepsen--use1-az4--x-s3"
+          exp-iso (str (.plusSeconds (Instant/now) 300))
+          sess-xml (str "<CreateSessionResult><Credentials><AccessKeyId>AKIAM</AccessKeyId><SecretAccessKey>SKIAM_SECRET</SecretAccessKey><SessionToken>TOKIAM_SECRET</SessionToken><Expiration>" exp-iso "</Expiration></Credentials></CreateSessionResult>")]
+      (with-express-server
+        (fn [exchange {:keys [method path query]} _]
+          (cond
+            (and (= "HEAD" method) (= "/" path))
+            (send-xml! exchange 200 "" {"x-amz-bucket-arn" real-arn})
+
+            (and (= "GET" method) (= "/" path) (= "session=" query))
+            (send-xml! exchange 200 sess-xml)
+
+            (str/starts-with? (str path) "/rustfs/admin/v3/")
+            (send-xml! exchange 200 "")
+
+            :else
+            (send-xml! exchange 200 "" {"ETag" "\"e1\""})))
+        (fn [endpoint requests]
+          (let [port (.getPort (java.net.URI/create endpoint))
+                test-map {:nodes ["127.0.0.1"] :s3-port port
+                          :access-key "rustfsadmin" :secret-key "rustfsadmin"
+                          :express-zone-id "use1-az4" :express-region "us-east-1"
+                          :express-domain "amazonaws.com" :express-account-id "123456789012"
+                          :bucket "jepsen" :request-timeout-ms 2000}
+                w (exw/express-session-expiry-workload test-map)
+                cl0 (:client w)]
+            (client/setup! cl0 test-map)
+            (let [cl (client/open! cl0 test-map "127.0.0.1")]
+              (try
+                (let [iss (client/invoke! cl test-map {:type :invoke :f :issue-session})
+                      rev (client/invoke! cl test-map {:type :invoke :f :revoke-policy})
+                      reqs @requests
+                      add-users (filterv #(= "/rustfs/admin/v3/add-user" (:path %)) reqs)
+                      canned-pols (filterv #(= "/rustfs/admin/v3/add-canned-policy" (:path %)) reqs)
+                      status-reqs (filterv #(= "/rustfs/admin/v3/set-user-status" (:path %)) reqs)]
+                  (is (= :ok (:type iss)))
+                  (is (= "jep03-stale-user" (get-in iss [:value :principal])))
+                  (is (false? (get-in iss [:value :principal-is-root?])))
+                  (is (= real-arn (get-in iss [:value :bucket-arn])))
+                  (is (= :ok (:type rev)))
+                  ;; Provisioned all 3 non-root users
+                  (is (= 3 (count add-users)))
+                  (is (some #(str/includes? (str (:query %)) "jep03-stale-user") add-users))
+                  (is (some #(str/includes? (str (:query %)) "jep03-refresh-user") add-users))
+                  (is (some #(str/includes? (str (:query %)) "jep03-readonly-user") add-users))
+                  ;; Policies reference real ARN and NEVER 000000000000
+                  (is (>= (count canned-pols) 4))
+                  (is (every? #(str/includes? (:body %) real-arn) canned-pols))
+                  (is (not-any? #(str/includes? (:body %) "000000000000") canned-pols))
+                  ;; Real IAM disable targeted stale-user only
+                  (is (= 1 (count status-reqs)))
+                  (is (str/includes? (str (:query (first status-reqs))) "accessKey=jep03-stale-user"))
+                  (is (str/includes? (str (:query (first status-reqs))) "status=disabled"))
+                  ;; Zero secret leaks in ops
+                  (is (empty? (ex/find-secret-leaks [iss rev] ["SKIAM_SECRET" "TOKIAM_SECRET"]))))
+                (finally
+                  (client/close! cl test-map)))))))))
+
+  (testing "checker enforces SEPARATE assertions for root bypass, post-TTL, post-revocation, >=2 renewals, ReadOnly, and min-duration-ms"
+    (let [chk (exw/express-session-expiry-checker {:min-renewals 2 :min-duration-ms 300000})
+          t0 1700000000000
+          exp (+ t0 300000)
+          ;; 1. Root bypass rejected
+          root-hist (mk-history
+                     [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
+                      {:process 0 :type :ok :f :issue-session :value {:session-fingerprint "fp1" :principal "rustfsadmin" :principal-is-root? true :has-all-4-fields? true :issued-at-ms t0 :expiration-ms exp}}])
+          ;; 2. ONLY post-revocation rejections (0 post-TTL) -> FAILS with :missing-post-ttl-rejection
+          rev-only (mk-history
+                    [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
+                     {:process 0 :type :ok :f :issue-session :value {:session-fingerprint "fp1" :principal "jep03-stale-user" :principal-is-root? false :has-all-4-fields? true :issued-at-ms t0 :expiration-ms exp}}
+                     {:process 1 :type :invoke :f :revoke-policy :invoke-ms (+ t0 10000)}
+                     {:process 1 :type :ok :f :revoke-policy :value {:target-principal "jep03-stale-user" :target-fingerprint "fp1" :revoke-confirmed-ms (+ t0 11000)}}
+                     {:process 2 :type :invoke :f :stale-op :invoke-ms (+ t0 20000) :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                     {:process 2 :type :fail :f :stale-op :status 403 :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                     {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ t0 100000) :value {:phase :active}}
+                     {:process 3 :type :ok :f :refresh-op :value {:phase :active :refreshed? true :session-fingerprint "r1"}}
+                     {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ t0 200000) :value {:phase :recovery}}
+                     {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :refreshed? true :session-fingerprint "r2"}}])
+          ;; 3. ONLY post-TTL rejections (0 post-revocation) + only 1 renewal + short duration
+          ttl-only-short (mk-history
+                          [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
+                           {:process 0 :type :ok :f :issue-session :value {:session-fingerprint "fp1" :principal "jep03-stale-user" :principal-is-root? false :has-all-4-fields? true :issued-at-ms t0 :expiration-ms (+ t0 60000)}}
+                           {:process 2 :type :invoke :f :stale-op :invoke-ms (+ t0 65000) :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                           {:process 2 :type :fail :f :stale-op :status 400 :code "ExpiredToken" :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                           {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ t0 70000) :value {:phase :recovery}}
+                           {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :refreshed? true :session-fingerprint "r1"}}])
+          res-root (checker/check chk {} root-hist {})
+          res-rev-only (checker/check chk {} rev-only {})
+          res-ttl-only (checker/check chk {} ttl-only-short {})]
+      (is (false? (:valid? res-root)))
+      (is (some #(= :root-principal-bypass (:type %)) (:errors res-root)))
+      (is (false? (:valid? res-rev-only)))
+      (is (some #(= :missing-post-ttl-rejection (:type %)) (:errors res-rev-only)))
+      (is (false? (:valid? res-ttl-only)))
+      (is (some #(= :missing-post-revocation-rejection (:type %)) (:errors res-ttl-only)))
+      (is (some #(= :insufficient-session-renewals (:type %)) (:errors res-ttl-only)))
+      (is (some #(= :certification-duration-too-short (:type %)) (:errors res-ttl-only))))))
+
+(deftest jep-p0-5-fail-closed-dead-post-recovery-cluster-all-6-workloads-test
+  (let [f1 (exw/encode-append-chunk 1 0)
+        l1 (count (.getBytes f1 StandardCharsets/UTF_8))
+        p1 (exw/parse-append-stream f1)
+        m1 (exw/encode-mixed-chunk "oid-1" 0 0)
+        ml1 (count (.getBytes m1 StandardCharsets/UTF_8))
+        ab-v (let [b {:src "ren-a" :dst "ren-b" :client-token "t1"}] (assoc b :params-hash (exw/rename-params-hash b)))
+        t0 1700000000000
+        exp (+ t0 300000)]
+
+    (testing "JEP-01 fails closed when post-recovery :express-final-get fails (dead cluster), and returns :unknown without final reads"
+      (let [chk (exw/express-append-checker)
+            base [{:process 0 :type :invoke :f :express-append :value {:key "k" :chunk-id 1 :write-offset-bytes 0 :payload-len l1}}
+                  {:process 0 :type :ok :f :express-append :value {:key "k" :chunk-id 1 :write-offset-bytes 0 :payload-len l1 :expected-new-size l1 :object-size l1}}
+                  {:process 1 :type :invoke :f :express-get :value {:key "k"}}
+                  {:process 1 :type :ok :f :express-get :value {:key "k" :found? true :length l1 :chunks (:chunks p1) :chunk-ids [1] :sha256 (s3/sha256-hex f1)}}]
+            dead (conj base
+                       {:process 2 :type :invoke :f :express-final-get :value {:key "k"}}
+                       {:process 2 :type :fail :f :express-final-get :error [:definite-fail nil "ConnectException" "refused"] :value {:key "k"}})
+            res-dead (checker/check chk {} (mk-history dead) {})
+            res-missing (checker/check chk {} (mk-history base) {})]
+        (is (false? (:valid? res-dead)))
+        (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res-dead)))
+        (is (= :unknown (:valid? res-missing)))))
+
+    (testing "JEP-02 fails closed when post-recovery :rename-final-list or :rename-final-read fails, and returns :unknown without them"
+      (let [chk (exw/express-rename-checker #{"ren-a" "ren-b"})
+            base [{:process 0 :type :invoke :f :rename-seed :value {:key "ren-a" :id "o1"}}
+                  {:process 0 :type :ok :f :rename-seed :value {:key "ren-a" :id "o1" :sha256 "s1" :raw-etag "\"e1\"" :last-modified "lm1"}}
+                  {:process 1 :type :invoke :f :rename-ab :value ab-v}
+                  {:process 1 :type :ok :f :rename-ab :value ab-v}
+                  {:process 2 :type :invoke :f :rename-list-page :value {:prefix "ren-"}}
+                  {:process 2 :type :ok :f :rename-list-page :value {:keys ["ren-b"] :truncated? false :single-page? true}}]
+            dead (conj base
+                       {:process 3 :type :invoke :f :rename-final-list :value {:prefix "ren-"}}
+                       {:process 3 :type :fail :f :rename-final-list :error [:definite-fail nil "ConnectException" "refused"]})
+            res-dead (checker/check chk {} (mk-history dead) {})
+            res-missing (checker/check chk {} (mk-history base) {})]
+        (is (false? (:valid? res-dead)))
+        (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res-dead)))
+        (is (= :unknown (:valid? res-missing)))))
+
+    (testing "JEP-03 fails closed when EVEN ONE post-recovery node probe fails"
+      (let [chk (exw/express-session-expiry-checker)
+            hist (mk-history
+                  [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
+                   {:process 0 :type :ok :f :issue-session :value {:session-fingerprint "fp1" :principal "jep03-stale-user" :principal-is-root? false :has-all-4-fields? true :issued-at-ms t0 :expiration-ms exp}}
+                   {:process 1 :type :invoke :f :revoke-policy :invoke-ms (+ t0 10000)}
+                   {:process 1 :type :ok :f :revoke-policy :value {:target-principal "jep03-stale-user" :target-fingerprint "fp1" :revoke-confirmed-ms (+ t0 11000)}}
+                   {:process 2 :type :invoke :f :stale-op :invoke-ms (+ t0 20000) :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                   {:process 2 :type :fail :f :stale-op :status 403 :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                   {:process 2 :type :invoke :f :stale-op :invoke-ms (+ exp 5000) :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                   {:process 2 :type :fail :f :stale-op :status 400 :code "ExpiredToken" :value {:session-fingerprint "fp1" :principal "jep03-stale-user"}}
+                   {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ exp 6000) :value {:phase :recovery}}
+                   {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :refreshed? true :refresh-count 3 :session-fingerprint "r3" :node "n1"}}
+                   {:process 4 :type :invoke :f :refresh-op :invoke-ms (+ exp 7000) :value {:phase :recovery}}
+                   {:process 4 :type :fail :f :refresh-op :error [:definite-fail nil "ConnectException" "n2 dead"] :value {:phase :recovery :node "n2"}}])
+            res (checker/check chk {} hist {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :recovery-availability-failed (:type %)) (:errors res)))))
+
+    (testing "JEP-04 fails closed when post-recovery :zone-final-read or :zone-final-list fails"
+      (let [chk (exw/express-zone-checker)
+            dead (mk-history
+                  [{:process 0 :type :invoke :f :zone-put :value {:key "jep04-put-0"}}
+                   {:process 0 :type :ok :f :zone-put :value {:key "jep04-put-0" :object-gen 1 :topology-gen 1 :sha256 "s1" :az :az-a}}
+                   {:process 1 :type :invoke :f :foreign-zone-op}
+                   {:process 1 :type :fail :f :foreign-zone-op :status 400}
+                   {:process 2 :type :invoke :f :zone-final-read :value {:key "jep04-put-0"}}
+                   {:process 2 :type :fail :f :zone-final-read :error [:definite-fail nil "ConnectException" "dead"] :value {:key "jep04-put-0"}}])
+            res (checker/check chk {} dead {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res)))))
+
+    (testing "JEP-05 fails closed when post-recovery :rolling-final-gp-read / :rolling-final-dir-read / :rolling-final-node-check fails"
+      (let [chk (exw/express-rolling-checker)
+            dead (mk-history
+                  [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :sha256 "s0"}}
+                   {:process 1 :type :invoke :f :activate-express-capability}
+                   {:process 1 :type :ok :f :activate-express-capability :value {:activated? true}}
+                   {:process 2 :type :invoke :f :dir-write :value {:key "jep05-dir-0"}}
+                   {:process 2 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :sha256 "d0" :cluster-phase :activated}}
+                   {:process 3 :type :invoke :f :post-activation-downgrade}
+                   {:process 3 :type :fail :f :post-activation-downgrade :value {:two-binary? true :downgrade-refused? true}}
+                   {:process 4 :type :invoke :f :rolling-final-node-check}
+                   {:process 4 :type :fail :f :rolling-final-node-check :error [:definite-fail nil "ConnectException" "dead"]}])
+            res (checker/check chk {} dead {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res)))))
+
+    (testing "JEP-06 fails closed when post-recovery :mixed-final-read fails, and returns :unknown without final reads"
+      (let [chk (exw/express-mixed-checker)
+            base [{:process 0 :type :invoke :f :mixed-create :value {:key "jep06-k1" :object-id "oid-1" :payload-len ml1 :if-none-match "*"}}
+                  {:process 0 :type :ok :f :mixed-create :value {:key "jep06-k1" :object-id "oid-1" :payload-len ml1 :raw-etag "\"e1\"" :if-none-match "*"}}
+                  {:process 1 :type :invoke :f :mixed-read :value {:key "jep06-k1"}}
+                  {:process 1 :type :ok :f :mixed-read :value {:key "jep06-k1" :found? true :object-id "oid-1" :chunk-seqs [0] :length ml1}}]
+            dead (conj base
+                       {:process 2 :type :invoke :f :mixed-final-read :value {:key "jep06-k1"}}
+                       {:process 2 :type :fail :f :mixed-final-read :error [:definite-fail nil "ConnectException" "dead"] :value {:key "jep06-k1"}})
+            res-dead (checker/check chk {} (mk-history dead) {})
+            res-missing (checker/check chk {} (mk-history base) {})]
+        (is (false? (:valid? res-dead)))
+        (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res-dead)))
+        (is (= :unknown (:valid? res-missing)))))))

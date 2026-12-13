@@ -38,10 +38,12 @@
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.s3-express :as ex]
             [rustfs.jepsen.topology :as topo])
   (:import [java.nio.charset StandardCharsets]
+           [java.security SecureRandom]
            [knossos.model Model]))
 
 ;; ---------------------------------------------------------------------------
@@ -64,6 +66,49 @@
   [opts]
   (or (:express-domain opts) ex/default-domain))
 
+(defn express-account-id
+  [opts]
+  (or (:express-account-id opts) ex/default-account-id))
+
+(defn express-zone-pools-spec
+  "Build the `RUSTFS_ZONES` pool-to-AZ mapping string for multi-pool Express
+  workloads (`JEP-04`):
+    - 1 pool:   `<zone-a>`
+    - 2 pools:  `<zone-a>=0,1` (or `<zone-a>=0;<zone-b>=1` if `:az-pools :b1` explicitly configured)
+    - >=3 pools: `<zone-a>=0,1;<zone-b>=2[,...]` (Pool 0 = A1, Pool 1 = A2, Pool 2+ = B1)"
+  [opts]
+  (let [zone-a (express-zone-id opts)
+        zone-b (express-foreign-zone-id opts)
+        pools (long (or (:pools opts) 1))]
+    (cond
+      (>= pools 3)
+      (str zone-a "=0,1;" zone-b "=" (str/join "," (range 2 pools)))
+
+      (= pools 2)
+      (if (seq (get-in opts [:az-pools :b1]))
+        (str zone-a "=0;" zone-b "=1")
+        (str zone-a "=0,1"))
+
+      :else zone-a)))
+
+(defn express-db-env
+  "Build the RustFS server environment map exported via `:db-env` by every S3
+  Express workload so `setup!` aligns `RUSTFS_ZONE_ID`, `RUSTFS_ZONES`,
+  `RUSTFS_REGION`, `RUSTFS_ACCOUNT_ID`, and `RUSTFS_SERVER_DOMAINS` with CLI
+  options."
+  ([opts] (express-db-env opts {}))
+  ([opts {:keys [zones-spec]}]
+   (let [zone-id (express-zone-id opts)
+         region (express-region opts)
+         domain (express-domain opts)
+         account-id (express-account-id opts)
+         zones (or zones-spec (:express-zones opts) zone-id)]
+     {:RUSTFS_ZONE_ID zone-id
+      :RUSTFS_ZONES zones
+      :RUSTFS_REGION region
+      :RUSTFS_ACCOUNT_ID account-id
+      :RUSTFS_SERVER_DOMAINS domain})))
+
 (defn express-bucket-name
   "Resolve or derive a valid `<base>--<zone-id>--x-s3` directory bucket name."
   ([opts] (express-bucket-name opts (express-zone-id opts)))
@@ -74,7 +119,8 @@
        (ex/directory-bucket-name raw zone-id)))))
 
 (defn- make-node-express-client
-  [test node & {:keys [bucket zone-id session-provider session-mode initial-session refresh-margin-ms]}]
+  [test node & {:keys [bucket zone-id access-key secret-key session-provider
+                       session-mode initial-session refresh-margin-ms]}]
   (let [z (or zone-id (express-zone-id test))
         b (or bucket (express-bucket-name test z))]
     (ex/make-client {:endpoint (topo/endpoint-url node (:s3-port test 9000))
@@ -83,8 +129,8 @@
                      :zone-id z
                      :region (express-region test)
                      :domain (express-domain test)
-                     :access-key (:access-key test)
-                     :secret-key (:secret-key test)
+                     :access-key (or access-key (:access-key test))
+                     :secret-key (or secret-key (:secret-key test))
                      :timeout-ms (:request-timeout-ms test 5000)
                      :session-mode (or session-mode :read-write)
                      :session-provider (or session-provider :auto-refresh)
@@ -180,6 +226,24 @@
       [{:type :secret-leaked-in-history
         :count (count leaks)
         :samples (vec (take 8 leaks))}])))
+
+(defn- failed-final-probe-errors
+  "Fail closed if ANY post-recovery final verification probe failed (`:fail`)
+  or remained indeterminate (`:info`), ensuring a dead or unreachable cluster
+  can NEVER pass a checker."
+  [ops]
+  (vec
+   (for [op ops
+         :when (not= :ok (:type op))]
+     {:type :post-recovery-probe-failed
+      :f (:f op)
+      :op-type (:type op)
+      :node (or (:node op) (get-in op [:value :node]))
+      :key (get-in op [:value :key])
+      :status (:status op)
+      :code (:code op)
+      :error (:error op)
+      :index (:complete-idx op)})))
 
 (defn- normalize-knossos-history
   "Prepare a client history for `knossos.linear/start-analysis`:
@@ -491,8 +555,11 @@
             heads (paired-ops-by-f hist #{:express-head :express-final-head})
             ok-gets (filterv #(= :ok (:type %)) gets)
             ok-heads (filterv #(= :ok (:type %)) heads)
-            final-gets (filterv #(= :express-final-get (:f %)) ok-gets)
-            final-heads (filterv #(= :express-final-head (:f %)) ok-heads)
+            all-final-gets (filterv #(= :express-final-get (:f %)) gets)
+            all-final-heads (filterv #(= :express-final-head (:f %)) heads)
+            final-gets (filterv #(= :ok (:type %)) all-final-gets)
+            final-heads (filterv #(= :ok (:type %)) all-final-heads)
+            final-probe-errs (failed-final-probe-errors (concat all-final-gets all-final-heads))
             corrupt-errs (vec (for [g ok-gets
                                     :when (or (rcheck/corrupt-payload? (:value g))
                                               (false? (get-in g [:value :ok?])))]
@@ -712,11 +779,14 @@
                                 monotonic-errs
                                 get-errs
                                 head-errs
+                                final-probe-errs
                                 final-get-div
                                 final-head-mismatch
                                 error-code-errs
                                 elle-errs))
-            has-coverage? (and (pos? (count ok-appends)) (pos? (count valid-gets)))]
+            has-coverage? (and (pos? (count ok-appends))
+                               (pos? (count valid-gets))
+                               (pos? (count final-gets)))]
         {:valid? (cond
                    (seq errors) false
                    (not has-coverage?) :unknown
@@ -727,6 +797,8 @@
          :failed-appends (count fail-appends)
          :ok-gets (count valid-gets)
          :ok-heads (count ok-heads)
+         :ok-final-gets (count final-gets)
+         :ok-final-heads (count final-heads)
          :elle elle-res
          :errors errors}))))
 
@@ -754,6 +826,7 @@
                    (for [k keys]
                      (gen/each-node (gen/once {:type :invoke :f :express-final-head :value {:key k}}))))]
     {:client (ExpressAppendClient. nil bucket zone-id nil known-offsets)
+     :db-env (express-db-env opts)
      :generator (gen/mix [append-gen append-gen append-gen get-gen head-gen])
      :final-generator (apply gen/phases final-gen)
      :checker (express-append-checker)}))
@@ -1043,8 +1116,11 @@
                          code (or (:code op) (when (sequential? err) (nth err 2 nil)))]
                    :when (or (= 501 status) (= "NotImplemented" code))]
                {:type :rename-not-implemented :f (:f op) :status status :code code :index (:index op)})
-             final-lists (filterv #(and (= :ok (:type %)) (= :rename-final-list (:f %))) hist)
-             final-reads (filterv #(and (= :ok (:type %)) (= :rename-final-read (:f %))) hist)
+             all-final-lists (paired-ops-by-f hist #{:rename-final-list})
+             all-final-reads (paired-ops-by-f hist #{:rename-final-read})
+             final-probe-errs (failed-final-probe-errors (concat all-final-lists all-final-reads))
+             final-lists (filterv #(= :ok (:type %)) all-final-lists)
+             final-reads (filterv #(= :ok (:type %)) all-final-reads)
              final-list-div
              (when (> (count final-lists) 1)
                (let [sets (mapv #(set (filter tracked (get-in % [:value :keys] []))) final-lists)]
@@ -1074,8 +1150,11 @@
                                            (#{:rename-list-page :rename-final-list} (:f %)))
                                      hist))
              errors (vec (concat leak-errs corrupt-errs mismatch-errs not-impl-errs
-                                 final-list-div final-read-div knossos-errs))
-             has-coverage? (and (pos? ok-renames) (pos? ok-lists))]
+                                 final-probe-errs final-list-div final-read-div knossos-errs))
+             has-coverage? (and (pos? ok-renames)
+                                (pos? ok-lists)
+                                (pos? (count final-lists))
+                                (pos? (count final-reads)))]
          {:valid? (cond
                     (seq errors) false
                     (not has-coverage?) :unknown
@@ -1083,6 +1162,8 @@
                     :else true)
           :ok-renames ok-renames
           :ok-lists ok-lists
+          :ok-final-lists (count final-lists)
+          :ok-final-reads (count final-reads)
           :linearizable knossos-res
           :errors errors})))))
 
@@ -1125,6 +1206,7 @@
         read-gen (fn [_ _] {:type :invoke :f :rename-read :value {:key (rand-nth [rename-key-a rename-key-b])}})
         list-gen (fn [_ _] {:type :invoke :f :rename-list-page :value {:prefix "jep02-ren-"}})]
     {:client (ExpressRenameClient. nil bucket zone-id nil state rename-key-a rename-key-b)
+     :db-env (express-db-env opts)
      :warmup-generator (gen/once {:type :invoke :f :rename-seed
                                   :value {:key rename-key-a :id "ren-obj-1" :if-none-match "*"}})
      :generator (gen/mix [ab-gen ba-gen replay-gen mismatch-gen read-gen list-gen])
@@ -1138,81 +1220,233 @@
 ;; JEP-03: `:express-session-expiry` — Fixed-Stale vs Auto-Refresh & Revocation
 ;; ===========================================================================
 
-(defn- deny-bucket-policy-json
-  [bucket region]
-  (str "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"DenyExpressSession\","
-       "\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":[\"s3express:*\",\"s3:*\"],"
-       "\"Resource\":[\"arn:aws:s3express:" region ":000000000000:bucket/" bucket "\","
-       "\"arn:aws:s3express:" region ":000000000000:bucket/" bucket "/*\"]}]}"))
+(def ^:private secret-alphabet
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
-(defrecord ExpressSessionExpiryClient [iam-conn stale-conn refresh-conn bucket zone-id node state]
+(defn- gen-ephemeral-secret
+  "Generate a 32-character cryptographically random secret kept strictly in
+  client memory (NEVER written into Jepsen history or logs)."
+  []
+  (let [rng (SecureRandom.)
+        n (count secret-alphabet)
+        sb (StringBuilder. 32)]
+    (dotimes [_ 32]
+      (.append sb (.charAt ^String secret-alphabet (.nextInt rng n))))
+    (.toString sb)))
+
+(defn express-user-allow-policy-json
+  "Build an IAM canned policy granting `s3express:CreateSession` on the real
+  directory bucket ARN (and wildcard-account ARN fallback for RustFS IAM matcher).
+  Optional `:session-mode` (e.g. `\"ReadOnly\"`) restricts the session mode."
+  [bucket-arn region bucket & {:keys [session-mode]}]
+  (let [arn (or bucket-arn (ex/express-bucket-arn region ex/default-account-id bucket))
+        wildcard-arn (str "arn:aws:s3express:" (or region ex/default-region) ":*:bucket/" bucket)
+        cond-clause (when session-mode
+                      (str ",\"Condition\":{\"StringEquals\":{\"s3express:SessionMode\":\"" session-mode "\"}}"))]
+    (str "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowExpressCreateSession\","
+         "\"Effect\":\"Allow\",\"Action\":[\"s3express:CreateSession\"],"
+         "\"Resource\":[\"" arn "\",\"" wildcard-arn "\"]"
+         cond-clause "}]}")))
+
+(defn express-user-deny-policy-json
+  "Build an explicit Deny IAM canned policy scoped to the real directory bucket
+  ARN (never `000000000000`)."
+  [bucket-arn region bucket]
+  (let [arn (or bucket-arn (ex/express-bucket-arn region ex/default-account-id bucket))
+        wildcard-arn (str "arn:aws:s3express:" (or region ex/default-region) ":*:bucket/" bucket)]
+    (str "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"DenyExpressSession\","
+         "\"Effect\":\"Deny\",\"Action\":[\"s3express:*\",\"s3:*\"],"
+         "\"Resource\":[\"" arn "\",\"" arn "/*\",\"" wildcard-arn "\",\"" wildcard-arn "/*\"]}]}")))
+
+(defn- session-expiry-secret-literals
+  [state]
+  (let [secs (:user-secrets @state)]
+    (vec (remove nil? [(:stale-sk secs) (:refresh-sk secs) (:readonly-sk secs)]))))
+
+(defn- assert-admin-ok!
+  [step resp secret-literals]
+  (when-not (<= 200 (long (:status resp 0)) 299)
+    (throw (ex-info (str "Admin IAM setup failed at " step " (HTTP " (:status resp) ")")
+                    {:step step
+                     :status (:status resp)
+                     :body (ex/redact-string (:body resp) secret-literals)}))))
+
+(defn- provision-express-iam-users!
+  "Provision 3 distinct non-root IAM principals (`stale-user`, `refresh-user`,
+  `readonly-user`) with policies bound to the bucket's real ARN."
+  [test http endpoint bucket bucket-arn region state]
+  (let [{:keys [stale-ak refresh-ak readonly-ak
+                stale-allow-pol stale-deny-pol refresh-allow-pol readonly-allow-pol]} (:principals @state)
+        {:keys [stale-sk refresh-sk readonly-sk]} (:user-secrets @state)
+        secrets [stale-sk refresh-sk readonly-sk]
+        base {:http http
+              :endpoint endpoint
+              :access-key (:access-key test)
+              :secret-key (:secret-key test)
+              :timeout-ms (:request-timeout-ms test 10000)}]
+    (assert-admin-ok! :add-stale-user
+                      (admin/add-user! (assoc base :user-access-key stale-ak :user-secret-key stale-sk :status "enabled"))
+                      secrets)
+    (assert-admin-ok! :add-refresh-user
+                      (admin/add-user! (assoc base :user-access-key refresh-ak :user-secret-key refresh-sk :status "enabled"))
+                      secrets)
+    (assert-admin-ok! :add-readonly-user
+                      (admin/add-user! (assoc base :user-access-key readonly-ak :user-secret-key readonly-sk :status "enabled"))
+                      secrets)
+    (assert-admin-ok! :add-stale-allow-policy
+                      (admin/add-canned-policy!
+                       (assoc base :policy-name stale-allow-pol
+                              :policy-json (express-user-allow-policy-json bucket-arn region bucket)))
+                      secrets)
+    (assert-admin-ok! :add-stale-deny-policy
+                      (admin/add-canned-policy!
+                       (assoc base :policy-name stale-deny-pol
+                              :policy-json (express-user-deny-policy-json bucket-arn region bucket)))
+                      secrets)
+    (assert-admin-ok! :add-refresh-allow-policy
+                      (admin/add-canned-policy!
+                       (assoc base :policy-name refresh-allow-pol
+                              :policy-json (express-user-allow-policy-json bucket-arn region bucket)))
+                      secrets)
+    (assert-admin-ok! :add-readonly-allow-policy
+                      (admin/add-canned-policy!
+                       (assoc base :policy-name readonly-allow-pol
+                              :policy-json (express-user-allow-policy-json bucket-arn region bucket
+                                                                           :session-mode "ReadOnly")))
+                      secrets)
+    (assert-admin-ok! :attach-stale-policy
+                      (admin/set-user-policy! (assoc base :policy-name stale-allow-pol :user-access-key stale-ak))
+                      secrets)
+    (assert-admin-ok! :attach-refresh-policy
+                      (admin/set-user-policy! (assoc base :policy-name refresh-allow-pol :user-access-key refresh-ak))
+                      secrets)
+    (assert-admin-ok! :attach-readonly-policy
+                      (admin/set-user-policy! (assoc base :policy-name readonly-allow-pol :user-access-key readonly-ak))
+                      secrets)))
+
+(defrecord ExpressSessionExpiryClient [http stale-conn ttl-stale-conn refresh-conn readonly-conn
+                                       bucket zone-id node endpoint state]
   client/Client
   (open! [this test n]
-    (let [stale-prov (:stale-provider @state)
-          refresh-prov (:refresh-provider @state)]
+    (let [{:keys [stale-provider ttl-stale-provider refresh-provider readonly-provider
+                  principals user-secrets]} @state
+          {:keys [stale-ak refresh-ak readonly-ak]} principals
+          {:keys [stale-sk refresh-sk readonly-sk]} user-secrets]
       (assoc this
-             :iam-conn (make-node-express-client test n :bucket bucket :zone-id zone-id :session-provider :iam-only)
-             :stale-conn (make-node-express-client test n :bucket bucket :zone-id zone-id :session-provider stale-prov)
-             :refresh-conn (make-node-express-client test n :bucket bucket :zone-id zone-id :session-provider refresh-prov)
-             :node (topo/node-name n))))
+             :http (admin/make-http-client (:request-timeout-ms test 5000))
+             :stale-conn (make-node-express-client test n :bucket bucket :zone-id zone-id
+                                                   :access-key stale-ak :secret-key stale-sk
+                                                   :session-mode :read-write
+                                                   :session-provider stale-provider)
+             :ttl-stale-conn (make-node-express-client test n :bucket bucket :zone-id zone-id
+                                                       :access-key refresh-ak :secret-key refresh-sk
+                                                       :session-mode :read-write
+                                                       :session-provider ttl-stale-provider)
+             :refresh-conn (make-node-express-client test n :bucket bucket :zone-id zone-id
+                                                     :access-key refresh-ak :secret-key refresh-sk
+                                                     :session-mode :read-write
+                                                     :session-provider refresh-provider)
+             :readonly-conn (make-node-express-client test n :bucket bucket :zone-id zone-id
+                                                      :access-key readonly-ak :secret-key readonly-sk
+                                                      :session-mode :read-only
+                                                      :session-provider readonly-provider)
+             :node (topo/node-name n)
+             :endpoint (topo/endpoint-url n (:s3-port test 9000)))))
 
   (setup! [_ test]
-    (let [c (make-node-express-client test (first (:nodes test))
-                                      :bucket bucket :zone-id zone-id :session-provider :iam-only)]
+    (let [n0 (first (:nodes test))
+          ep (topo/endpoint-url n0 (:s3-port test 9000))
+          region (express-region test)
+          account-id (express-account-id test)
+          c (make-node-express-client test n0 :bucket bucket :zone-id zone-id :session-provider :iam-only)
+          h (admin/make-http-client (:request-timeout-ms test 10000))]
       (try
-        (ex/ensure-directory-bucket! c bucket :zone-id zone-id)
-        (finally (ex/close-client! c)))))
+        (let [created (ex/ensure-directory-bucket! c bucket :zone-id zone-id)
+              headed (try (ex/head-bucket! c bucket :zone-id zone-id) (catch Throwable _ nil))
+              bucket-arn (or (:bucket-arn headed)
+                             (:bucket-arn created)
+                             (ex/express-bucket-arn region account-id bucket))]
+          (swap! state assoc :bucket-arn bucket-arn)
+          (provision-express-iam-users! test h ep bucket bucket-arn region state))
+        (finally
+          (ex/close-client! c)
+          (admin/close-http-client! h)))))
 
   (invoke! [_ test op]
     (let [invoke-ms (System/currentTimeMillis)
+          secrets (session-expiry-secret-literals state)
+          {:keys [stale-ak refresh-ak readonly-ak stale-allow-pol stale-deny-pol]} (:principals @state)
           op (assoc op :node node :invoke-ms invoke-ms :invoke-ns (System/nanoTime))]
       (case (:f op)
         :issue-session
         (try
-          (let [sess (ex/current-session! (:stale-provider @state)
-                                          (assoc stale-conn :bucket bucket :zone-id zone-id))
-                summary (:summary sess)]
-            (swap! state assoc :stale-summary summary)
+          (let [stale-sess (ex/current-session! (:stale-provider @state)
+                                                (assoc stale-conn :bucket bucket :zone-id zone-id))
+                ttl-sess (ex/current-session! (:ttl-stale-provider @state)
+                                              (assoc ttl-stale-conn :bucket bucket :zone-id zone-id))
+                stale-sum (:summary stale-sess)
+                ttl-sum (:summary ttl-sess)]
+            (swap! state assoc
+                   :stale-summary stale-sum
+                   :ttl-stale-summary ttl-sum)
             (assoc op :type :ok
                    :complete-ms (System/currentTimeMillis)
                    :complete-ns (System/nanoTime)
-                   :value (assoc summary :node node)))
+                   :value (assoc stale-sum
+                                 :principal stale-ak
+                                 :principal-is-root? false
+                                 :bucket-arn (:bucket-arn @state)
+                                 :ttl-principal refresh-ak
+                                 :ttl-session-fingerprint (:session-fingerprint ttl-sum)
+                                 :ttl-expiration-ms (:expiration-ms ttl-sum)
+                                 :ttl-has-all-4-fields? (:has-all-4-fields? ttl-sum)
+                                 :node node)))
           (catch Throwable e
-            (assoc (handle-express-read-err op e)
+            (assoc (handle-express-read-err op e secrets)
                    :complete-ms (System/currentTimeMillis)
                    :complete-ns (System/nanoTime))))
 
         :stale-op
-        (let [summary (:stale-summary @state)
-              k (get-in op [:value :key] "jep03-stale-probe")
+        (let [stale-kind (get-in op [:value :stale-kind] :revocation)
+              ttl-kind? (= :ttl stale-kind)
+              summary (if ttl-kind? (:ttl-stale-summary @state) (:stale-summary @state))
+              target-conn (if ttl-kind? ttl-stale-conn stale-conn)
+              principal (if ttl-kind? refresh-ak stale-ak)
+              k (get-in op [:value :key] (if ttl-kind? "jep03-ttl-stale-probe" "jep03-stale-probe"))
               base-val (assoc (:value op)
                               :credential-kind :fixed-stale
+                              :stale-kind stale-kind
+                              :principal principal
+                              :principal-is-root? false
                               :session-fingerprint (:session-fingerprint summary)
                               :expiration-ms (:expiration-ms summary)
                               :invoke-ms invoke-ms
                               :node node)]
           (try
-            (let [resp (ex/put-object! stale-conn bucket k (str "stale-" invoke-ms))]
+            (let [resp (ex/put-object! target-conn bucket k (str "stale-" invoke-ms))]
               (assoc op :type :ok
                      :complete-ms (System/currentTimeMillis)
                      :complete-ns (System/nanoTime)
                      :value (assoc base-val :status (:status resp) :raw-etag (:raw-etag resp))))
             (catch Throwable e
-              (assoc (handle-express-write-err (assoc op :value base-val) e)
+              (assoc (handle-express-write-err (assoc op :value base-val) e secrets)
                      :complete-ms (System/currentTimeMillis)
                      :complete-ns (System/nanoTime)))))
 
         :refresh-op
         (let [k (get-in op [:value :key] "jep03-refresh-probe")
               phase (get-in op [:value :phase] :active)
+              force? (or (= :recovery phase) (true? (get-in op [:value :force-refresh?])))
               prev-count (:refresh-count (ex/provider-summary (:refresh-provider @state)) 0)
               base-val (assoc (:value op)
                               :credential-kind :auto-refresh
+                              :principal refresh-ak
+                              :principal-is-root? false
                               :phase phase
                               :invoke-ms invoke-ms
                               :node node)]
           (try
-            (when (= :recovery phase)
+            (when force?
               (ex/force-refresh! (:refresh-provider @state)
                                  (assoc refresh-conn :bucket bucket :zone-id zone-id)))
             (let [resp (ex/put-object! refresh-conn bucket k (str "refresh-" invoke-ms))
@@ -1225,9 +1459,48 @@
                                    :status (:status resp)
                                    :read-status (:status got)
                                    :session-fingerprint (:session-fingerprint resp)
+                                   :refresh-count (:refresh-count ps 0)
                                    :refreshed? (> (:refresh-count ps 0) prev-count))))
             (catch Throwable e
-              (assoc (handle-express-write-err (assoc op :value base-val) e)
+              (assoc (handle-express-write-err (assoc op :value base-val) e secrets)
+                     :complete-ms (System/currentTimeMillis)
+                     :complete-ns (System/nanoTime)))))
+
+        :readonly-op
+        (let [k (get-in op [:value :key] "jep03-refresh-probe")
+              base-val {:credential-kind :readonly-session
+                        :principal readonly-ak
+                        :principal-is-root? false
+                        :mode "ReadOnly"
+                        :invoke-ms invoke-ms
+                        :node node}]
+          (try
+            (let [write-res (try
+                              (let [r (ex/put-object! readonly-conn bucket "jep03-readonly-forbidden" "nope")]
+                                {:write-accepted? true :write-denied? false :write-status (:status r)})
+                              (catch Throwable e
+                                (let [cl (ex/classify-error e secrets)]
+                                  {:write-accepted? false
+                                   :write-denied? (contains? #{400 403} (:status cl))
+                                   :write-status (:status cl)
+                                   :write-code (:code cl)})))
+                  list-res (ex/list-objects-v2! readonly-conn bucket :prefix "jep03-" :max-keys 20)
+                  read-res (try
+                             (let [g (ex/get-object! readonly-conn bucket k)]
+                               {:read-ok? true :read-status (:status g)})
+                             (catch Throwable e
+                               (let [cl (ex/classify-error e secrets)]
+                                 (if (= :not-found (:class cl))
+                                   {:read-ok? true :read-status 404}
+                                   (throw e)))))]
+              (assoc op :type :ok
+                     :complete-ms (System/currentTimeMillis)
+                     :complete-ns (System/nanoTime)
+                     :value (merge base-val write-res read-res
+                                   {:list-status (:status list-res)
+                                    :session-fingerprint (:session-fingerprint list-res)})))
+            (catch Throwable e
+              (assoc (handle-express-read-err (assoc op :value base-val) e secrets)
                      :complete-ms (System/currentTimeMillis)
                      :complete-ns (System/nanoTime)))))
 
@@ -1235,52 +1508,116 @@
         (let [fp (or (get-in op [:value :target-fingerprint])
                      (get-in @state [:stale-summary :session-fingerprint]))
               epoch (swap! state update :policy-epoch (fnil inc 0))
-              base-val {:target-fingerprint fp
+              base-val {:target-principal stale-ak
+                        :target-fingerprint fp
+                        :bucket-arn (:bucket-arn @state)
                         :policy-epoch (:policy-epoch epoch)
+                        :revocation-method :iam-user-disable-and-policy-deny
                         :revoke-start-ms invoke-ms
                         :node node}]
           (try
-            (ex/put-bucket-policy! iam-conn bucket (deny-bucket-policy-json bucket (express-region test)))
-            (let [done-ms (System/currentTimeMillis)]
-              (assoc op :type :ok
-                     :complete-ms done-ms
-                     :complete-ns (System/nanoTime)
-                     :value (assoc base-val :revoke-confirmed-ms done-ms)))
+            (let [disable-resp (admin/set-user-status! {:http http
+                                                        :endpoint endpoint
+                                                        :user-access-key stale-ak
+                                                        :status "disabled"
+                                                        :access-key (:access-key test)
+                                                        :secret-key (:secret-key test)
+                                                        :timeout-ms (:request-timeout-ms test 10000)})
+                  deny-resp (admin/set-user-policy! {:http http
+                                                     :endpoint endpoint
+                                                     :policy-name stale-deny-pol
+                                                     :user-access-key stale-ak
+                                                     :access-key (:access-key test)
+                                                     :secret-key (:secret-key test)
+                                                     :timeout-ms (:request-timeout-ms test 10000)})]
+              (when-not (and (<= 200 (long (:status disable-resp 0)) 299)
+                             (<= 200 (long (:status deny-resp 0)) 299))
+                (throw (ex-info "IAM principal revocation failed"
+                                {:type :s3-express-error
+                                 :class :definite-fail
+                                 :status (if (<= 200 (long (:status disable-resp 0)) 299)
+                                           (:status deny-resp)
+                                           (:status disable-resp))
+                                 :code "RevocationFailed"})))
+              (let [done-ms (System/currentTimeMillis)]
+                (assoc op :type :ok
+                       :complete-ms done-ms
+                       :complete-ns (System/nanoTime)
+                       :value (assoc base-val
+                                     :disable-status (:status disable-resp)
+                                     :deny-policy-status (:status deny-resp)
+                                     :revoke-confirmed-ms done-ms))))
             (catch Throwable e
-              (assoc (handle-express-write-err (assoc op :value base-val) e)
+              (assoc (handle-express-write-err (assoc op :value base-val) e secrets)
                      :complete-ms (System/currentTimeMillis)
                      :complete-ns (System/nanoTime)))))
 
         :restore-policy
         (try
-          (ex/delete-bucket-policy! iam-conn bucket)
-          (assoc op :type :ok
-                 :complete-ms (System/currentTimeMillis)
-                 :complete-ns (System/nanoTime)
-                 :value {:restored? true :node node :restore-confirmed-ms (System/currentTimeMillis)})
+          (let [enable-resp (admin/set-user-status! {:http http
+                                                     :endpoint endpoint
+                                                     :user-access-key stale-ak
+                                                     :status "enabled"
+                                                     :access-key (:access-key test)
+                                                     :secret-key (:secret-key test)
+                                                     :timeout-ms (:request-timeout-ms test 10000)})
+                allow-resp (admin/set-user-policy! {:http http
+                                                    :endpoint endpoint
+                                                    :policy-name stale-allow-pol
+                                                    :user-access-key stale-ak
+                                                    :access-key (:access-key test)
+                                                    :secret-key (:secret-key test)
+                                                    :timeout-ms (:request-timeout-ms test 10000)})]
+            (if (and (<= 200 (long (:status enable-resp 0)) 299)
+                     (<= 200 (long (:status allow-resp 0)) 299))
+              (assoc op :type :ok
+                     :complete-ms (System/currentTimeMillis)
+                     :complete-ns (System/nanoTime)
+                     :value {:restored? true :target-principal stale-ak :node node
+                             :restore-confirmed-ms (System/currentTimeMillis)})
+              (assoc op :type :fail
+                     :complete-ms (System/currentTimeMillis)
+                     :complete-ns (System/nanoTime)
+                     :status (:status enable-resp)
+                     :value {:restored? false :target-principal stale-ak :node node})))
           (catch Throwable e
-            (assoc (handle-express-write-err op e)
+            (assoc (handle-express-write-err op e secrets)
                    :complete-ms (System/currentTimeMillis)
                    :complete-ns (System/nanoTime)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
-    (ex/close-client! iam-conn)
+    (admin/close-http-client! http)
     (ex/close-client! stale-conn)
-    (ex/close-client! refresh-conn)))
+    (ex/close-client! ttl-stale-conn)
+    (ex/close-client! refresh-conn)
+    (ex/close-client! readonly-conn)))
 
 (defn express-session-expiry-checker
   "Independent checker for `JEP-03` (`:express-session-expiry`) verifying:
     1. Zero raw session tokens, secret keys, or SigV4 signatures in history.
-    2. Every `CreateSession` response contains all 4 fields and bounded TTL.
-    3. ZERO `:stale-op` successes invoked after revocation confirmation.
-    4. ZERO `:stale-op` successes invoked after session TTL expiration.
-    5. Fail-closed on partitioned/unfresh nodes (ZERO `:stale-op` successes on
-       partitioned stale nodes unable to prove authorization freshness).
-    6. Post-recovery availability: auto-refresh client succeeds on recovery ops
-       (prevents all-deny clusters from falsely passing as safe)."
+    2. Strictly non-root IAM principals (`stale-user`, `refresh-user`, `readonly-user`);
+       rejects any root-bypassed (`:principal-is-root? true` / `rustfsadmin`) session op.
+    3. Every `CreateSession` response contains all 4 fields and bounded TTL.
+    4. ZERO `:stale-op` successes invoked after revocation confirmation.
+    5. ZERO `:stale-op` successes invoked after session TTL expiration.
+    6. Fail-closed on partitioned/unfresh nodes (ZERO `:stale-op` successes on
+       partitioned stale nodes).
+    7. Separate positive assertions (NEVER merged):
+       - `:post-revocation-stale-rejections` >= 1 (when `:require-revocation?`)
+       - `:post-ttl-stale-rejections` >= 1 (when `:require-ttl-expiry?`)
+       - `:auto-refresh-renewals` >= `:min-renewals` (default 2)
+       - optional `:min-duration-ms` span enforcement
+    8. ReadOnly session write denial when `:readonly-op` is present.
+    9. Fail-closed post-recovery availability: ALL recovery `:refresh-op`s must succeed."
   ([] (express-session-expiry-checker {}))
-  ([{:keys [max-session-ttl-ms] :or {max-session-ttl-ms (* 6 60 1000)}}]
+  ([{:keys [max-session-ttl-ms min-renewals min-duration-ms
+            require-ttl-expiry? require-revocation?]
+     :or {max-session-ttl-ms (* 6 60 1000)
+          min-renewals 2
+          min-duration-ms nil
+          require-ttl-expiry? true
+          require-revocation? true}}]
    (reify checker/Checker
      (check [_ _test history _opts]
        (let [hist (ensure-history history)
@@ -1289,6 +1626,19 @@
              revokes (paired-ops-by-f hist #{:revoke-policy})
              stales (paired-ops-by-f hist #{:stale-op})
              refreshes (paired-ops-by-f hist #{:refresh-op})
+             readonlys (paired-ops-by-f hist #{:readonly-op})
+
+             ;; 0. Reject root principal bypass
+             root-bypass-errs
+             (vec
+              (for [op (concat issues stales refreshes readonlys)
+                    :let [v (:value op)
+                          p (:principal v)]
+                    :when (and (= :ok (:type op))
+                               (or (true? (:principal-is-root? v))
+                                   (= "rustfsadmin" p)))]
+                {:type :root-principal-bypass
+                 :f (:f op) :principal p :index (:complete-idx op)}))
 
              ;; 1. Validate CreateSession 4 fields + bounded TTL
              ok-issues (filterv #(= :ok (:type %)) issues)
@@ -1304,26 +1654,38 @@
                              (> ttl (long max-session-ttl-ms)))]
                {:type :invalid-create-session-response
                 :index (:complete-idx op) :value (:value op)})
-             exp-by-fp (into {} (for [op ok-issues
-                                      :let [fp (get-in op [:value :session-fingerprint])
-                                            exp (get-in op [:value :expiration-ms])]
-                                      :when (and fp (number? exp))]
-                                  [fp (long exp)]))
+             exp-by-fp (reduce (fn [acc op]
+                                 (let [v (:value op)
+                                       fp (:session-fingerprint v)
+                                       exp (:expiration-ms v)
+                                       tfp (:ttl-session-fingerprint v)
+                                       texp (:ttl-expiration-ms v)]
+                                   (cond-> acc
+                                     (and fp (number? exp)) (assoc fp (long exp))
+                                     (and tfp (number? texp)) (assoc tfp (long texp)))))
+                               {}
+                               ok-issues)
 
-             ;; 2. Revocation confirmation boundaries (by index AND wall-clock ms)
+             ;; 2. Revocation confirmation boundaries (keyed by fingerprint AND principal)
              ok-revokes (filterv #(= :ok (:type %)) revokes)
              revoke-bounds
              (reduce (fn [acc r]
-                       (let [fp (or (get-in r [:value :target-fingerprint]) :all)
+                       (let [v (:value r)
+                             fp (:target-fingerprint v)
+                             prin (:target-principal v)
                              r-idx (:complete-idx r)
-                             r-ms (or (get-in r [:value :revoke-confirmed-ms]) (:complete-ms r))]
-                         (update acc fp
-                                 (fn [cur]
-                                   {:idx (if cur (min (:idx cur) r-idx) r-idx)
-                                    :ms (cond
-                                          (and cur (:ms cur) r-ms) (min (long (:ms cur)) (long r-ms))
-                                          r-ms (long r-ms)
-                                          :else (:ms cur))}))))
+                             r-ms (or (:revoke-confirmed-ms v) (:complete-ms r))
+                             merge-bound (fn [cur]
+                                           {:idx (if cur (min (:idx cur) r-idx) r-idx)
+                                            :ms (cond
+                                                  (and cur (:ms cur) r-ms) (min (long (:ms cur)) (long r-ms))
+                                                  r-ms (long r-ms)
+                                                  :else (:ms cur))})
+                             keys-to-update (cond-> []
+                                              fp (conj [:fp fp])
+                                              prin (conj [:principal prin])
+                                              (and (nil? fp) (nil? prin)) (conj [:all :all]))]
+                         (reduce #(update %1 %2 merge-bound) acc keys-to-update)))
                      {}
                      ok-revokes)
              earliest-revoke-start (when (seq revokes)
@@ -1347,115 +1709,225 @@
              in-partition? (fn [idx]
                              (boolean (some (fn [[s e]] (and (<= s idx) (<= idx e))) partition-windows)))
 
-             ;; 3, 4, 5. Evaluate every stale-op
-             post-rev-or-exp-attempts (atom 0)
+             ;; 3, 4, 5. Evaluate every stale-op with SEPARATE revocation vs TTL rejection counters
+             post-rev-rejections (atom 0)
+             post-ttl-rejections (atom 0)
              stale-errs
-             (mapcat
-              (fn [op]
-                (let [v (:value op)
-                      fp (:session-fingerprint v)
-                      inv-idx (:start op)
-                      inv-ms (or (:invoke-ms op) (:invoke-ms v))
-                      rev-bound (or (get revoke-bounds fp) (get revoke-bounds :all))
-                      after-revoke? (boolean
-                                     (and rev-bound
-                                          (or (> inv-idx (:idx rev-bound))
-                                              (and (number? inv-ms) (number? (:ms rev-bound))
-                                                   (> (long inv-ms) (long (:ms rev-bound)))))))
-                      exp-ms (or (:expiration-ms v) (get exp-by-fp fp))
-                      after-expiry? (boolean
-                                     (or (true? (:after-expiry? v))
-                                         (and (number? inv-ms) (number? exp-ms)
-                                              (> (long inv-ms) (long exp-ms)))))
-                      partitioned-stale? (boolean
-                                          (or (true? (:node-partitioned? v))
-                                              (and (in-partition? inv-idx)
-                                                   (or after-expiry?
-                                                       (and earliest-revoke-start (>= inv-idx earliest-revoke-start))))))]
-                  (when (or after-revoke? after-expiry? partitioned-stale?)
-                    (swap! post-rev-or-exp-attempts inc))
-                  (when (= :ok (:type op))
-                    (cond-> []
-                      after-revoke?
-                      (conj {:type :stale-credential-accepted-after-revocation
-                             :session-fingerprint fp :node (:node v) :index (:complete-idx op)
-                             :invoke-idx inv-idx :revoke-confirmed-idx (:idx rev-bound)})
+             (vec
+              (mapcat
+               (fn [op]
+                 (let [v (:value op)
+                       fp (:session-fingerprint v)
+                       prin (:principal v)
+                       inv-idx (:start op)
+                       inv-ms (or (:invoke-ms op) (:invoke-ms v))
+                       rev-bound (or (when fp (get revoke-bounds [:fp fp]))
+                                     (when prin (get revoke-bounds [:principal prin]))
+                                     (get revoke-bounds [:all :all]))
+                       after-revoke? (boolean
+                                      (and rev-bound
+                                           (or (> inv-idx (:idx rev-bound))
+                                               (and (number? inv-ms) (number? (:ms rev-bound))
+                                                    (> (long inv-ms) (long (:ms rev-bound)))))))
+                       exp-ms (or (:expiration-ms v) (get exp-by-fp fp))
+                       after-expiry? (boolean
+                                      (or (true? (:after-expiry? v))
+                                          (and (number? inv-ms) (number? exp-ms)
+                                               (> (long inv-ms) (long exp-ms)))))
+                       partitioned-stale? (boolean
+                                           (or (true? (:node-partitioned? v))
+                                               (and (in-partition? inv-idx)
+                                                    (or after-expiry?
+                                                        (and rev-bound earliest-revoke-start
+                                                             (>= inv-idx earliest-revoke-start))))))]
+                   (when (= :fail (:type op))
+                     (when after-revoke? (swap! post-rev-rejections inc))
+                     (when after-expiry? (swap! post-ttl-rejections inc)))
+                   (when (= :ok (:type op))
+                     (cond-> []
+                       after-revoke?
+                       (conj {:type :stale-credential-accepted-after-revocation
+                              :session-fingerprint fp :principal prin :node (:node v)
+                              :index (:complete-idx op) :invoke-idx inv-idx
+                              :revoke-confirmed-idx (:idx rev-bound)})
 
-                      after-expiry?
-                      (conj {:type :expired-session-accepted
-                             :session-fingerprint fp :node (:node v) :index (:complete-idx op)
-                             :invoke-ms inv-ms :expiration-ms exp-ms})
+                       after-expiry?
+                       (conj {:type :expired-session-accepted
+                              :session-fingerprint fp :principal prin :node (:node v)
+                              :index (:complete-idx op) :invoke-ms inv-ms :expiration-ms exp-ms})
 
-                      partitioned-stale?
-                      (conj {:type :partitioned-stale-node-failed-open
-                             :session-fingerprint fp :node (:node v) :index (:complete-idx op)})))))
-              stales)
+                       partitioned-stale?
+                       (conj {:type :partitioned-stale-node-failed-open
+                              :session-fingerprint fp :principal prin :node (:node v)
+                              :index (:complete-idx op)})))))
+               stales))
 
-             ;; 6. Recovery availability (auto-refresh client must succeed after recovery)
+             ;; 6. ReadOnly session write denial
+             readonly-errs
+             (vec
+              (for [op readonlys
+                    :let [v (:value op)]
+                    :when (and (= :ok (:type op))
+                               (or (true? (:write-accepted? v))
+                                   (false? (:write-denied? v))))]
+                {:type :readonly-session-write-accepted
+                 :principal (:principal v) :node (:node v) :index (:complete-idx op)}))
+
+             ;; 7. Auto-refresh renewal count & certification duration span
+             ok-refreshes (filterv #(= :ok (:type %)) refreshes)
+             distinct-refresh-fps (set (remove str/blank? (keep #(get-in % [:value :session-fingerprint]) ok-refreshes)))
+             refreshed-flag-cnt (count (filter #(true? (get-in % [:value :refreshed?])) ok-refreshes))
+             max-provider-refresh-cnt (apply max 0 (keep #(when-let [c (get-in % [:value :refresh-count])] (long c)) ok-refreshes))
+             observed-renewals (max refreshed-flag-cnt
+                                    (max 0 (dec (count distinct-refresh-fps)))
+                                    (max 0 (dec max-provider-refresh-cnt)))
+             all-timestamps (keep #(or (:invoke-ms %) (get-in % [:value :invoke-ms]) (:complete-ms %))
+                                  (concat issues revokes stales refreshes readonlys))
+             observed-duration-ms (if (seq all-timestamps)
+                                    (- (long (apply max all-timestamps)) (long (apply min all-timestamps)))
+                                    0)
+
+             ;; 8. Recovery availability — FAIL CLOSED if ANY recovery probe fails or is indeterminate!
              recovery-ops (filterv #(or (= :recovery (get-in % [:value :phase]))
                                         (and (seq ok-revokes)
-                                             (> (:start %) (apply max (map :complete-idx ok-revokes)))))
+                                             (> (:start %) (apply max (map :complete-idx ok-revokes)))
+                                             (= :recovery (get-in % [:value :phase] :recovery))))
                                    refreshes)
              ok-recovery (filterv #(= :ok (:type %)) recovery-ops)
-             failed-recovery (filterv #(= :fail (:type %)) recovery-ops)
-             recovery-errs (when (and (seq recovery-ops) (empty? ok-recovery))
+             bad-recovery (filterv #(not= :ok (:type %)) recovery-ops)
+             recovery-errs (when (seq bad-recovery)
                              [{:type :recovery-availability-failed
-                               :failed-recovery-ops (count failed-recovery)
-                               :samples (mapv #(select-keys % [:index :error :node]) (take 5 failed-recovery))}])
-             errors (vec (concat leak-errs issue-errs stale-errs recovery-errs))
-             has-coverage? (and (pos? @post-rev-or-exp-attempts)
-                                (pos? (count ok-recovery)))]
+                               :failed-recovery-ops (count bad-recovery)
+                               :samples (mapv #(select-keys % [:index :complete-idx :type :error :node])
+                                              (take 5 bad-recovery))}])
+
+             any-activity? (boolean (or (seq issues) (seq revokes) (seq stales) (seq refreshes)))
+             separate-proof-errs
+             (cond-> []
+               (and any-activity? require-revocation? (zero? @post-rev-rejections))
+               (conj {:type :missing-post-revocation-rejection
+                      :post-revocation-stale-rejections 0})
+
+               (and any-activity? require-ttl-expiry? (zero? @post-ttl-rejections))
+               (conj {:type :missing-post-ttl-rejection
+                      :post-ttl-stale-rejections 0})
+
+               (and any-activity? (pos? (long min-renewals)) (< observed-renewals (long min-renewals)))
+               (conj {:type :insufficient-session-renewals
+                      :required (long min-renewals)
+                      :observed observed-renewals})
+
+               (and any-activity? (some? min-duration-ms) (< observed-duration-ms (long min-duration-ms)))
+               (conj {:type :certification-duration-too-short
+                      :required-ms (long min-duration-ms)
+                      :observed-ms observed-duration-ms}))
+
+             errors (vec (concat leak-errs root-bypass-errs issue-errs stale-errs
+                                 readonly-errs recovery-errs separate-proof-errs))
+             has-coverage? (and (pos? (count ok-issues))
+                                (pos? (count ok-recovery))
+                                (or (not require-revocation?) (pos? @post-rev-rejections))
+                                (or (not require-ttl-expiry?) (pos? @post-ttl-rejections))
+                                (>= observed-renewals (long min-renewals)))]
          {:valid? (cond
                     (seq errors) false
                     (not has-coverage?) :unknown
                     :else true)
           :sessions-issued (count ok-issues)
           :revocations-confirmed (count ok-revokes)
-          :post-revocation-or-expiry-stale-attempts @post-rev-or-exp-attempts
+          :post-revocation-stale-rejections @post-rev-rejections
+          :post-ttl-stale-rejections @post-ttl-rejections
+          :auto-refresh-renewals observed-renewals
+          :observed-duration-ms observed-duration-ms
           :ok-recovery-ops (count ok-recovery)
           :errors errors})))))
 
 (defn express-session-expiry-workload
   "JEP-03 (`:express-session-expiry`): compares fixed-stale credentials against
-  auto-refresh credentials across TTL expiry, policy revocation, clock jump,
-  and network partitions."
+  auto-refresh and ReadOnly credentials using 3 separate non-root IAM principals
+  across TTL expiry, real IAM user disable + bucket-ARN policy revocation, clock
+  jump, and network partitions."
   [opts]
   (let [zone-id (express-zone-id opts)
         bucket (express-bucket-name opts zone-id)
         margin-ms (* 1000 (long (:express-refresh-margin-sec opts 30)))
+        min-renewals (long (:express-min-renewals opts 2))
+        min-dur-ms (when-let [s (:express-min-duration-sec opts)] (* 1000 (long s)))
         state (atom {:stale-provider (ex/make-fixed-session-provider {:mode :read-write})
+                     :ttl-stale-provider (ex/make-fixed-session-provider {:mode :read-write})
                      :refresh-provider (ex/make-auto-refresh-session-provider
                                         {:mode :read-write :refresh-margin-ms margin-ms})
+                     :readonly-provider (ex/make-auto-refresh-session-provider
+                                         {:mode :read-only :refresh-margin-ms margin-ms})
+                     :principals {:stale-ak "jep03-stale-user"
+                                  :refresh-ak "jep03-refresh-user"
+                                  :readonly-ak "jep03-readonly-user"
+                                  :stale-allow-pol "jep03-stale-allow"
+                                  :stale-deny-pol "jep03-stale-deny"
+                                  :refresh-allow-pol "jep03-refresh-allow"
+                                  :readonly-allow-pol "jep03-readonly-allow"}
+                     :user-secrets {:stale-sk (gen-ephemeral-secret)
+                                    :refresh-sk (gen-ephemeral-secret)
+                                    :readonly-sk (gen-ephemeral-secret)}
                      :policy-epoch 0})
-        stale-gen (fn [_ _] {:type :invoke :f :stale-op :value {:key "jep03-stale"}})
-        refresh-gen (fn [_ _] {:type :invoke :f :refresh-op :value {:key "jep03-refresh" :phase :active}})]
-    {:client (ExpressSessionExpiryClient. nil nil nil bucket zone-id nil state)
-     :warmup-generator (gen/once {:type :invoke :f :issue-session})
+        stale-rev-gen (fn [_ _] {:type :invoke :f :stale-op :value {:key "jep03-stale" :stale-kind :revocation}})
+        stale-ttl-gen (fn [_ _] {:type :invoke :f :stale-op :value {:key "jep03-ttl-stale" :stale-kind :ttl}})
+        refresh-gen (fn [_ _] {:type :invoke :f :refresh-op :value {:key "jep03-refresh" :phase :active}})
+        readonly-gen (fn [_ _] {:type :invoke :f :readonly-op :value {:key "jep03-refresh"}})]
+    {:client (ExpressSessionExpiryClient. nil nil nil nil nil bucket zone-id nil nil state)
+     :db-env (express-db-env opts)
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :issue-session})
+                        (gen/once {:type :invoke :f :refresh-op :value {:key "jep03-refresh" :phase :active}})
+                        (gen/once {:type :invoke :f :readonly-op :value {:key "jep03-refresh"}}))
      :generator (gen/phases
                  (gen/time-limit (max 5 (quot (long (:time-limit opts 180)) 3))
-                                 (gen/mix [stale-gen refresh-gen]))
+                                 (gen/mix [stale-rev-gen refresh-gen readonly-gen]))
                  (gen/once {:type :invoke :f :revoke-policy})
-                 (gen/mix [stale-gen stale-gen refresh-gen]))
+                 (gen/mix [stale-rev-gen stale-ttl-gen refresh-gen readonly-gen]))
      :final-generator (gen/phases
-                       (gen/each-node (gen/once {:type :invoke :f :stale-op :value {:key "jep03-post-rev-stale"}}))
+                       (gen/each-node (gen/once {:type :invoke :f :stale-op
+                                                 :value {:key "jep03-post-rev-stale" :stale-kind :revocation}}))
+                       (gen/each-node (gen/once {:type :invoke :f :stale-op
+                                                 :value {:key "jep03-post-ttl-stale" :stale-kind :ttl}}))
                        (gen/once {:type :invoke :f :restore-policy})
-                       (gen/each-node (gen/once {:type :invoke :f :refresh-op :value {:key "jep03-recovery" :phase :recovery}})))
-     :checker (express-session-expiry-checker)}))
+                       (gen/each-node (gen/once {:type :invoke :f :refresh-op
+                                                 :value {:key "jep03-recovery" :phase :recovery}})))
+     :checker (express-session-expiry-checker {:min-renewals min-renewals
+                                               :min-duration-ms min-dur-ms})}))
 
 ;; ===========================================================================
 ;; JEP-04: `:express-zone` — A1->A2 Expansion + B1 Foreign Zone Isolation
 ;; ===========================================================================
 
+(def ^:private zone-put-keys ["jep04-put-0" "jep04-put-1"])
+(def ^:private zone-append-key "jep04-append-0")
+(def ^:private zone-ren-a "jep04-ren-a")
+(def ^:private zone-ren-b "jep04-ren-b")
+
 (defn partition-zone-nodes
   "Partition cluster nodes into AZ-A initial pool (`:a1`), AZ-A expanded pool
-  (`:a2`), and AZ-B foreign zone pool (`:b1`). Supports explicit `:az-pools` map
-  or automatic deterministic splitting across cluster nodes."
+  (`:a2`), and AZ-B foreign zone pool (`:b1`). Supports explicit `:az-pools`,
+  real multi-pool topology boundaries, or deterministic fallback splitting."
   [opts]
   (if-let [explicit (:az-pools opts)]
     explicit
     (let [nodes (mapv topo/node-name (or (seq (:nodes opts)) ["n1" "n2" "n3" "n4"]))
-          n (count nodes)]
+          n (count nodes)
+          pools (long (or (:pools opts) 1))
+          per-pool (when-let [spec (get topo/topologies (:topology opts))]
+                     (long (:nodes spec)))]
       (cond
+        (and per-pool (>= pools 3) (>= n (* 3 per-pool)))
+        {:a1 (subvec nodes 0 per-pool)
+         :a2 (subvec nodes per-pool (* 2 per-pool))
+         :b1 (subvec nodes (* 2 per-pool))}
+
+        (and per-pool (= pools 2) (>= n (* 2 per-pool)))
+        {:a1 (subvec nodes 0 per-pool)
+         :a2 (subvec nodes per-pool (* 2 per-pool))
+         :b1 []}
+
         (>= n 6)
         (let [third (quot n 3)]
           {:a1 (subvec nodes 0 third)
@@ -1470,7 +1942,31 @@
         :else
         {:a1 nodes :a2 [] :b1 []}))))
 
-(defrecord ExpressZoneClient [conn foreign-conn bucket zone-a zone-b node node-pool node-az state]
+(defn- live-foreign-probe-endpoint
+  "Choose a live reachable cluster node URL for sending AZ-B virtual-host
+  cross-zone rejection probes (preferring an active B1 node when running,
+  otherwise falling back to an active cluster node so probes exercise real
+  server AZ enforcement rather than hitting an unstarted port)."
+  [test fallback-node]
+  (let [{:keys [b1]} (partition-zone-nodes test)
+        active-nodes (vec (or (seq (try (rdb/active-cluster-nodes test) (catch Throwable _ nil)))
+                              (:nodes test)
+                              [fallback-node]))
+        active-set (set (map topo/node-name active-nodes))
+        live-b1 (first (filter #(contains? active-set %) b1))
+        chosen (or live-b1 (first active-nodes) fallback-node)]
+    {:target-node (topo/node-name chosen)
+     :endpoint (topo/endpoint-url chosen (:s3-port test 9000))}))
+
+(defn- count-admin-pools
+  [pools-doc]
+  (cond
+    (sequential? pools-doc) (count pools-doc)
+    (map? pools-doc) (let [p (or (get pools-doc "pools") (get pools-doc "data"))]
+                       (when (sequential? p) (count p)))
+    :else nil))
+
+(defrecord ExpressZoneClient [conn foreign-conn http bucket zone-a zone-b node node-pool node-az endpoint state]
   client/Client
   (open! [this test n]
     (let [nm (topo/node-name n)
@@ -1481,16 +1977,17 @@
                  (some #{nm} b1) :b1
                  :else :a1)
           az (if (= :b1 pool) :az-b :az-a)
-          ;; Authorized AZ-A client talks to an AZ-A node; foreign client tests AZ-B endpoint for AZ-A bucket
           a-node (if (= :az-a az) n (or (first a1) n))
-          b-node (or (first b1) n)]
+          b-node (or (first b1) (first a1) n)]
       (assoc this
              :conn (make-node-express-client test a-node :bucket bucket :zone-id zone-a)
              :foreign-conn (make-node-express-client test b-node :bucket bucket :zone-id zone-b
                                                      :session-provider :iam-only)
+             :http (admin/make-http-client (:request-timeout-ms test 10000))
              :node nm
              :node-pool pool
-             :node-az az)))
+             :node-az az
+             :endpoint (topo/endpoint-url a-node (:s3-port test 9000)))))
 
   (setup! [_ test]
     (let [{:keys [a1]} (partition-zone-nodes test)
@@ -1500,180 +1997,398 @@
         (ex/ensure-directory-bucket! c bucket :zone-id zone-a)
         (finally (ex/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [_ test op]
     (let [op (assoc op :node node :pool node-pool :az node-az :invoke-ns (System/nanoTime))]
       (case (:f op)
         :expand-zone-pool
-        (let [new-gen (swap! state update :topology-gen (fnil inc 1))
-              tg (:topology-gen new-gen)
-              pools (get-in op [:value :pools-active] [:a1 :a2])]
-          (assoc op :type :ok :complete-ns (System/nanoTime)
-                 :value {:topology-gen tg :pools-active pools :foreign-pools [:b1] :node node}))
-
-        (:zone-put :zone-append :zone-rename :stale-topo-write)
-        (let [{:keys [key op-kind topology-gen object-gen]} (:value op)
-              cur-tg (or topology-gen (:topology-gen @state 1))
-              og (or object-gen (swap! state update-in [:obj-gen key] (fnil inc 0)))]
-          (let [resolved-og (if (map? og) (get-in og [:obj-gen key]) og)
-                payload (pr-str {:key key :object-gen resolved-og :topology-gen cur-tg
-                                 :pool node-pool :az node-az})
-                sha (s3/sha256-hex payload)
-                base-val {:key key :op-kind (or op-kind :put)
-                          :object-gen resolved-og :topology-gen cur-tg
-                          :sha256 sha :length (count (.getBytes ^String payload StandardCharsets/UTF_8))
-                          :az node-az :pool node-pool :node node}]
+        (let [target-pools (long (or (get-in op [:value :target-pools]) (:pools test 1)))
+              before-pools (when-let [a (:active-pools-atom test)] (long @a))]
+          (if (or (< target-pools 2) (nil? (:active-pools-atom test)))
+            (assoc op :type :fail :complete-ns (System/nanoTime)
+                   :code "MultiPoolExpansionNotConfigured"
+                   :value {:expanded? false :reason :multi-pool-not-configured
+                           :before-pools before-pools :target-pools target-pools :node node})
             (try
-              (let [resp (ex/put-object! conn bucket key payload
-                                         :extra-headers {"x-rustfs-topology-gen" (str cur-tg)})]
-                (swap! state update :keys (fnil conj #{}) key)
-                (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value (assoc base-val :raw-etag (:raw-etag resp) :status (:status resp))))
+              (let [exp-res (rdb/expand-cluster-pools! test target-pools)
+                    pools-resp (admin/list-pools! {:http http :endpoint endpoint
+                                                   :access-key (:access-key test)
+                                                   :secret-key (:secret-key test)
+                                                   :timeout-ms (:request-timeout-ms test 10000)})
+                    caps-resp (admin/runtime-capabilities! {:http http :endpoint endpoint
+                                                            :access-key (:access-key test)
+                                                            :secret-key (:secret-key test)
+                                                            :timeout-ms (:request-timeout-ms test 10000)})
+                    pools-doc (admin/response-json pools-resp)
+                    server-pools (count-admin-pools pools-doc)
+                    caps (admin/parse-s3-express-capabilities caps-resp)
+                    avail-zones (:available-zones caps)
+                    pools-ok? (and (<= 200 (long (:status pools-resp 0)) 299)
+                                   (or (nil? server-pools) (>= (long server-pools) target-pools)))
+                    caps-ok? (and (<= 200 (long (:status caps-resp 0)) 299)
+                                  (some? caps)
+                                  (or (empty? avail-zones) (some #{zone-a} avail-zones)))]
+                (if (and (= :expanded exp-res) pools-ok? caps-ok?)
+                  (let [new-gen (:topology-gen (swap! state update :topology-gen (fnil inc 1)))]
+                    (assoc op :type :ok :complete-ns (System/nanoTime)
+                           :value {:expanded? true
+                                   :topology-gen new-gen
+                                   :before-pools before-pools
+                                   :after-pools target-pools
+                                   :server-pool-count server-pools
+                                   :available-zones avail-zones
+                                   :pools-active (if (>= target-pools 3) [:a1 :a2 :b1] [:a1 :a2])
+                                   :foreign-pools [:b1]
+                                   :node node}))
+                  (assoc op :type :fail :complete-ns (System/nanoTime)
+                         :code "PoolExpansionVerificationFailed"
+                         :value {:expanded? false
+                                 :before-pools before-pools
+                                 :target-pools target-pools
+                                 :pools-status (:status pools-resp)
+                                 :server-pool-count server-pools
+                                 :caps-status (:status caps-resp)
+                                 :available-zones avail-zones
+                                 :node node})))
               (catch Throwable e
-                (assoc (handle-express-write-err (assoc op :value base-val) e)
-                       :complete-ns (System/nanoTime))))))
+                (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))))
 
-        :foreign-zone-op
-        (let [key (get-in op [:value :key] "jep04-cross-az-probe")
-              base-val {:key key :target-bucket bucket :bucket-az :az-a
-                        :endpoint-az :az-b :endpoint-zone-id zone-b :node node}]
+        (:zone-put :stale-topo-write)
+        (let [{:keys [key op-kind topology-gen]} (:value op)
+              cur-tg (or topology-gen (:topology-gen @state 1))
+              obs (or (when-let [h (get-in @state [:put-state key])]
+                        {:state :present :object-gen (:object-gen h) :raw-etag (:raw-etag h)})
+                      (try
+                        (let [r (ex/get-object! conn bucket key)
+                              parsed (s3/parse-strict-edn (:body r))]
+                          (if (and (:ok? parsed) (map? (:value parsed)))
+                            {:state :present
+                             :object-gen (long (or (get-in parsed [:value :object-gen]) 0))
+                             :raw-etag (:raw-etag r)}
+                            {:state :present :object-gen 0 :raw-etag (:raw-etag r)}))
+                        (catch Throwable e
+                          (if (= :not-found (:class (ex/classify-error e)))
+                            {:state :absent}
+                            {:state :read-failed :error e}))))]
+          (if (= :read-failed (:state obs))
+            (assoc (handle-express-read-err op (:error obs)) :complete-ns (System/nanoTime))
+            (let [parent-og (when (= :present (:state obs)) (long (:object-gen obs)))
+                  next-og (if (some? parent-og) (inc parent-og) 1)
+                  parent-etag (:raw-etag obs)
+                  payload (pr-str {:key key :object-gen next-og :parent-object-gen parent-og
+                                   :topology-gen cur-tg :pool node-pool :az :az-a})
+                  sha (s3/sha256-hex payload)
+                  base-val {:key key :op-kind (or op-kind :put)
+                            :object-gen next-og :parent-object-gen parent-og
+                            :topology-gen cur-tg
+                            :sha256 sha :length (count (.getBytes ^String payload StandardCharsets/UTF_8))
+                            :az :az-a :pool node-pool :node node}]
+              (try
+                ;; Fenced CAS write via real S3 Express conditional headers (NO fictional headers!)
+                (let [resp (if (= :absent (:state obs))
+                             (ex/put-object! conn bucket key payload :if-none-match "*")
+                             (ex/put-object! conn bucket key payload :if-match parent-etag))
+                      new-etag (:raw-etag resp)]
+                  (swap! state (fn [s]
+                                 (-> s
+                                     (update :keys (fnil conj #{}) key)
+                                     (assoc-in [:put-state key] {:object-gen next-og :raw-etag new-etag}))))
+                  (assoc op :type :ok :complete-ns (System/nanoTime)
+                         :value (assoc base-val :raw-etag new-etag :status (:status resp))))
+                (catch Throwable e
+                  (when (= :precondition (:class (ex/classify-error e)))
+                    (swap! state update :put-state dissoc key))
+                  (assoc (handle-express-write-err (assoc op :value base-val) e)
+                         :complete-ns (System/nanoTime)))))))
+
+        :zone-append
+        (let [{:keys [key chunk-id write-offset-bytes]} (:value op)
+              k (or key zone-append-key)
+              cur-tg (:topology-gen @state 1)
+              offset (long (or write-offset-bytes (get-in @state [:append-offsets k] 0)))
+              cid (long (or chunk-id (:append-seq (swap! state update :append-seq (fnil inc 0)))))
+              frame (encode-append-chunk cid offset)
+              fbytes (.getBytes ^String frame StandardCharsets/UTF_8)
+              flen (alength fbytes)
+              crc (ex/crc64nvme-base64 fbytes)
+              base-val {:key k :op-kind :append :chunk-id cid
+                        :write-offset-bytes offset :payload-len flen
+                        :expected-new-size (+ offset flen)
+                        :topology-gen cur-tg
+                        :sha256 (s3/sha256-hex fbytes) :az :az-a :pool node-pool :node node}]
           (try
-            ;; Attempt data-plane write against AZ-B zonal endpoint for AZ-A bucket -> MUST be rejected!
-            (let [resp (ex/put-object! foreign-conn bucket key "forbidden-cross-zone"
-                                       :zone-id zone-b :use-iam? true)]
+            (let [resp (ex/append-object! conn bucket k offset fbytes
+                                          :checksum-algorithm "CRC64NVME"
+                                          :checksum-crc64nvme crc)
+                  new-sz (long (or (:object-size resp) (+ offset flen)))]
+              (swap! state (fn [s]
+                             (-> s
+                                 (update :keys (fnil conj #{}) k)
+                                 (update-in [:append-offsets k] #(max (long (or % 0)) new-sz)))))
               (assoc op :type :ok :complete-ns (System/nanoTime)
-                     :value (assoc base-val :status (:status resp) :accepted? true)))
+                     :value (assoc base-val :object-size (:object-size resp)
+                                   :raw-etag (:raw-etag resp) :status (:status resp))))
             (catch Throwable e
               (assoc (handle-express-write-err (assoc op :value base-val) e)
                      :complete-ns (System/nanoTime)))))
 
-        :zone-read
+        :zone-rename
+        (let [{:keys [src dst client-token]} (:value op)
+              cur-tg (:topology-gen @state 1)
+              src-etag (get-in @state [:put-state src :raw-etag])
+              base-val {:key dst :src src :dst dst :op-kind :rename
+                        :client-token client-token :topology-gen cur-tg
+                        :az :az-a :pool node-pool :node node}]
+          (try
+            (let [resp (ex/rename-object! conn bucket src dst
+                                          :client-token client-token
+                                          :if-none-match "*"
+                                          :source-if-match src-etag)]
+              (swap! state (fn [s]
+                             (if-let [st (get-in s [:put-state src])]
+                               (-> s
+                                   (update :put-state dissoc src)
+                                   (assoc-in [:put-state dst] st)
+                                   (assoc :rename-exercised? true))
+                               (assoc s :rename-exercised? true))))
+              (assoc op :type :ok :complete-ns (System/nanoTime)
+                     :value (assoc base-val :status (:status resp))))
+            (catch Throwable e
+              (assoc (handle-express-write-err (assoc op :value base-val) e)
+                     :complete-ns (System/nanoTime)))))
+
+        (:foreign-zone-op :zone-final-foreign-probe)
+        (let [probe-kind (get-in op [:value :probe-kind] :iam-put-foreign-zone)
+              key (get-in op [:value :key] "jep04-cross-az-probe")
+              {:keys [target-node endpoint]} (live-foreign-probe-endpoint test node)
+              base-val {:key key :probe-kind probe-kind
+                        :target-bucket bucket :bucket-az :az-a
+                        :endpoint-az :az-b :endpoint-zone-id zone-b
+                        :target-node target-node :node node}
+              f-client (assoc foreign-conn :endpoint endpoint)]
+          (case probe-kind
+            :create-session-foreign-zone
+            (try
+              (let [sess (ex/create-session! (assoc f-client :bucket bucket :zone-id zone-b
+                                                    :session-mode :read-write))]
+                ;; NEVER include raw session secrets in history!
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value (assoc base-val :accepted? true :foreign-rejected? false
+                                     :session-fingerprint (get-in sess [:summary :session-fingerprint]))))
+              (catch Throwable e
+                (let [cl (ex/classify-error e)]
+                  (assoc (handle-express-write-err
+                          (assoc op :value (assoc base-val
+                                                  :foreign-rejected? true
+                                                  :http-rejected? (boolean (and (number? (:status cl))
+                                                                                (<= 400 (long (:status cl)) 499)))))
+                          e)
+                         :complete-ns (System/nanoTime)))))
+
+            :az-a-session-on-az-b
+            (let [az-a-sess (try
+                              (ex/current-session! (:session-provider conn)
+                                                   (assoc conn :bucket bucket :zone-id zone-a))
+                              (catch Throwable _ nil))
+                  sess-secrets (when az-a-sess
+                                 [(:secret-access-key az-a-sess) (:session-token az-a-sess)])]
+              (if-not az-a-sess
+                (assoc op :type :fail :complete-ns (System/nanoTime)
+                       :code "AzASessionAcquireFailed"
+                       :value (assoc base-val :foreign-rejected? false :http-rejected? false
+                                     :reason :az-a-session-acquire-failed))
+                (try
+                  (let [resp (ex/express-request!
+                              {:http (:http f-client)
+                               :endpoint endpoint
+                               :scheme (:scheme f-client)
+                               :host (ex/zonal-host bucket zone-b (:region f-client) (:domain f-client))
+                               :method "PUT"
+                               :path (str "/" (ex/uri-encode key false))
+                               :body "forbidden-az-a-token-on-az-b"
+                               :access-key (:access-key-id az-a-sess)
+                               :secret-key (:secret-access-key az-a-sess)
+                               :session-token (:session-token az-a-sess)
+                               :region (:region f-client)
+                               :service "s3express"})]
+                    (assoc op :type :ok :complete-ns (System/nanoTime)
+                           :value (assoc base-val :accepted? true :foreign-rejected? false
+                                         :status (:status resp)
+                                         :session-fingerprint (get-in az-a-sess [:summary :session-fingerprint]))))
+                  (catch Throwable e
+                    (let [cl (ex/classify-error e sess-secrets)]
+                      (assoc (handle-express-write-err
+                              (assoc op :value (assoc base-val
+                                                      :foreign-rejected? true
+                                                      :http-rejected? (boolean (and (number? (:status cl))
+                                                                                    (<= 400 (long (:status cl)) 499)))
+                                                      :session-fingerprint (get-in az-a-sess [:summary :session-fingerprint])))
+                              e sess-secrets)
+                             :complete-ns (System/nanoTime)))))))
+
+            ;; Default :iam-put-foreign-zone
+            (try
+              (let [resp (ex/put-object! f-client bucket key "forbidden-cross-zone"
+                                         :zone-id zone-b :use-iam? true)]
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value (assoc base-val :status (:status resp) :accepted? true :foreign-rejected? false)))
+              (catch Throwable e
+                (let [cl (ex/classify-error e)]
+                  (assoc (handle-express-write-err
+                          (assoc op :value (assoc base-val
+                                                  :foreign-rejected? true
+                                                  :http-rejected? (boolean (and (number? (:status cl))
+                                                                                (<= 400 (long (:status cl)) 499)))))
+                          e)
+                         :complete-ns (System/nanoTime)))))))
+
+        (:zone-read :zone-final-read)
+        ;; Honest single-request GET for ONE key (never stitched multi-GET snapshots!)
         (let [key (get-in op [:value :key])]
           (try
-            (let [resp (ex/get-object! conn bucket key)
-                  parsed (s3/parse-strict-edn (:body resp))]
-              (if (and (:ok? parsed) (map? (:value parsed)))
-                (let [doc (:value parsed)]
-                  (assoc op :type :ok :complete-ns (System/nanoTime)
-                         :value {:key key :found? true :node node :az node-az :pool node-pool
-                                 :object-gen (:object-gen doc) :topology-gen (:topology-gen doc)
-                                 :sha256 (:sha256 resp) :length (:length resp)
-                                 :raw-etag (:raw-etag resp)}))
-                (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value (assoc parsed :key key :node node :sha256 (:sha256 resp)))))
+            (let [resp (ex/get-object! conn bucket key)]
+              (if (= key zone-append-key)
+                (let [parsed (parse-append-stream (:body resp))]
+                  (if (:ok? parsed)
+                    (do
+                      (swap! state update-in [:append-offsets key] #(max (long (or % 0)) (long (:length resp))))
+                      (assoc op :type :ok :complete-ns (System/nanoTime)
+                             :value {:key key :found? true :kind :append :node node :az :az-a :pool node-pool
+                                     :length (:length resp) :chunks (:chunks parsed)
+                                     :chunk-ids (:chunk-ids parsed) :sha256 (:sha256 resp)
+                                     :raw-etag (:raw-etag resp)}))
+                    (assoc op :type :ok :complete-ns (System/nanoTime)
+                           :value (assoc parsed :key key :kind :append :node node :az :az-a
+                                         :sha256 (:sha256 resp)))))
+                (let [parsed (s3/parse-strict-edn (:body resp))]
+                  (if (and (:ok? parsed) (map? (:value parsed)))
+                    (let [doc (:value parsed)]
+                      (swap! state assoc-in [:put-state key]
+                             {:object-gen (long (or (:object-gen doc) 0)) :raw-etag (:raw-etag resp)})
+                      (assoc op :type :ok :complete-ns (System/nanoTime)
+                             :value {:key key :found? true :kind :cas :node node :az :az-a :pool node-pool
+                                     :object-gen (:object-gen doc) :topology-gen (:topology-gen doc)
+                                     :sha256 (:sha256 resp) :length (:length resp)
+                                     :raw-etag (:raw-etag resp)}))
+                    (assoc op :type :ok :complete-ns (System/nanoTime)
+                           :value (assoc parsed :key key :node node :az :az-a :sha256 (:sha256 resp)))))))
             (catch Throwable e
               (if (= :not-found (:class (ex/classify-error e)))
                 (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value {:key key :found? false :node node :az node-az :pool node-pool})
+                       :value {:key key :found? false :node node :az :az-a :pool node-pool})
                 (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))))
 
-        :zone-final-verify
-        (if (= :az-b node-az)
-          ;; Foreign AZ-B node verifies AZ-A bucket access is rejected!
-          (let [base-val {:node node :az :az-b :pool :b1 :target-bucket bucket}]
-            (try
-              (let [resp (ex/get-object! foreign-conn bucket (or (first (:keys @state)) "jep04-k0")
-                                         :zone-id zone-b :use-iam? true)]
-                (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value (assoc base-val :foreign-rejected? false :status (:status resp))))
-              (catch Throwable e
-                (let [cl (ex/classify-error e)]
-                  (assoc op :type :ok :complete-ns (System/nanoTime)
-                         :value (assoc base-val :foreign-rejected? true
-                                       :status (:status cl) :code (:code cl)))))))
-          ;; Authorized AZ-A node (A1 or A2) reads the full object set
-          (try
-            (let [ks (sort (or (seq (:keys @state)) ["jep04-k0"]))
-                  objs (into {}
-                             (for [k ks]
-                               [k (try
-                                    (let [resp (ex/get-object! conn bucket k)
-                                          parsed (s3/parse-strict-edn (:body resp))]
-                                      (if (and (:ok? parsed) (map? (:value parsed)))
-                                        {:found? true
-                                         :object-gen (get-in parsed [:value :object-gen])
-                                         :topology-gen (get-in parsed [:value :topology-gen])
-                                         :sha256 (:sha256 resp)
-                                         :length (:length resp)
-                                         :raw-etag (:raw-etag resp)}
-                                        (assoc parsed :found? true :sha256 (:sha256 resp))))
-                                    (catch Throwable e
-                                      (if (= :not-found (:class (ex/classify-error e)))
-                                        {:found? false}
-                                        (throw e))))]))]
-              (assoc op :type :ok :complete-ns (System/nanoTime)
-                     :value {:node node :az :az-a :pool node-pool :objects objs}))
-            (catch Throwable e
-              (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))))))
+        :zone-final-list
+        ;; Honest single-page ListObjectsV2 snapshot across AZ-A nodes
+        (try
+          (let [prefix (get-in op [:value :prefix] "jep04-")
+                resp (ex/list-objects-v2! conn bucket :prefix prefix :max-keys 100)]
+            (assoc op :type :ok :complete-ns (System/nanoTime)
+                   :value {:node node :az :az-a :pool node-pool
+                           :keys (vec (:keys resp))
+                           :truncated? (boolean (:truncated? resp))
+                           :single-page? true}))
+          (catch Throwable e
+            (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
     (ex/close-client! conn)
-    (ex/close-client! foreign-conn)))
+    (ex/close-client! foreign-conn)
+    (admin/close-http-client! http)))
 
 (defn express-zone-checker
   "Independent checker for `JEP-04` (`:express-zone`) verifying:
-    1. Generation-fenced unique commits per key (zero dual-winners at same
-       object generation, zero stale-topology overwrites after higher topology
-       generation commits).
-    2. Identical reads across all authorized AZ-A nodes (A1 + A2) and zero lost
-       acknowledged writes.
-    3. Strict rejection on AZ-B data endpoint for AZ-A directory buckets (zero
-       cross-zone data acceptance)."
+    1. Real pool expansion (`:expand-zone-pool` succeeds; fails closed if expansion fails).
+    2. Generation-fenced unique commits on `:zone-put`, offset-fenced monotonicity
+       on `:zone-append`, and single-page atomic rename presence on `:zone-final-list`.
+    3. Honest single-request per-key `:zone-final-read` and single-page `:zone-final-list`
+       agreement across all AZ-A nodes, zero lost acknowledged writes, and fail-closed
+       rejection on ANY failed/indeterminate post-recovery probe.
+    4. Strict HTTP 4xx rejection on AZ-B endpoints for AZ-A buckets across `CreateSession`,
+       AZ-A session token on AZ-B, and direct IAM probes."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [hist (ensure-history history)
             leak-errs (secret-leak-errors hist)
-            writes (paired-ops-by-f hist #{:zone-put :zone-append :zone-rename :stale-topo-write})
-            reads (paired-ops-by-f hist #{:zone-read})
-            foreigns (paired-ops-by-f hist #{:foreign-zone-op})
-            verifies (filterv #(and (= :ok (:type %)) (= :zone-final-verify (:f %))) hist)
-            az-a-verifies (filterv #(= :az-a (get-in % [:value :az] :az-a)) verifies)
-            az-b-verifies (filterv #(= :az-b (get-in % [:value :az])) verifies)
+            expands (paired-ops-by-f hist #{:expand-zone-pool})
+            puts (paired-ops-by-f hist #{:zone-put :stale-topo-write})
+            appends (paired-ops-by-f hist #{:zone-append})
+            renames (paired-ops-by-f hist #{:zone-rename})
+            reads (paired-ops-by-f hist #{:zone-read :zone-final-read})
+            all-final-reads (paired-ops-by-f hist #{:zone-final-read})
+            all-final-lists (paired-ops-by-f hist #{:zone-final-list})
+            foreigns (paired-ops-by-f hist #{:foreign-zone-op :zone-final-foreign-probe})
 
-            ;; 1. Zero cross-zone data acceptance
+            ;; 0. Fail closed on failed expansion or failed post-recovery probes
+            expand-errs
+            (vec
+             (for [e expands
+                   :when (or (not= :ok (:type e))
+                             (false? (get-in e [:value :expanded?])))]
+               {:type :zone-pool-expansion-failed
+                :op-type (:type e) :code (:code e) :value (:value e) :index (:complete-idx e)}))
+            final-probe-errs (failed-final-probe-errors (concat all-final-reads all-final-lists))
+            ok-final-reads (filterv #(= :ok (:type %)) all-final-reads)
+            ok-final-lists (filterv #(= :ok (:type %)) all-final-lists)
+
+            ;; 1. Zero cross-zone data acceptance + require real HTTP 4xx rejections
             cross-zone-errs
             (concat
              (for [fop foreigns :when (= :ok (:type fop))]
                {:type :cross-zone-data-accepted
+                :probe-kind (get-in fop [:value :probe-kind])
                 :endpoint-az (get-in fop [:value :endpoint-az] :az-b)
                 :bucket (get-in fop [:value :target-bucket])
                 :index (:complete-idx fop)})
-             (for [w writes :when (and (= :ok (:type w)) (= :az-b (get-in w [:value :az])))]
+             (for [w (concat puts appends renames)
+                   :when (and (= :ok (:type w)) (= :az-b (get-in w [:value :az])))]
                {:type :cross-zone-write-accepted
-                :key (get-in w [:value :key]) :node (get-in w [:value :node]) :index (:complete-idx w)})
-             (for [bv az-b-verifies :when (false? (get-in bv [:value :foreign-rejected?]))]
-               {:type :cross-zone-read-accepted
-                :node (get-in bv [:value :node]) :index (:index bv)}))
+                :key (get-in w [:value :key]) :node (get-in w [:value :node]) :index (:complete-idx w)}))
+            http-foreign-rejections
+            (filterv (fn [fop]
+                       (let [err (:error fop)
+                             st (or (:status fop) (when (sequential? err) (second err)))]
+                         (and (= :fail (:type fop))
+                              (number? st)
+                              (<= 400 (long st) 499))))
+                     foreigns)
 
-            ;; 2. Promote witnessed :info writes and check generation fencing
+            ;; 2. Corrupt payload checks on all reads
             ok-reads (filterv #(= :ok (:type %)) reads)
+            corrupt-errs
+            (vec
+             (for [r ok-reads
+                   :when (or (rcheck/corrupt-payload? (:value r))
+                             (false? (get-in r [:value :ok?])))]
+               {:type :corrupt-zone-payload :key (get-in r [:value :key])
+                :reason (get-in r [:value :reason]) :index (:complete-idx r)}))
+            valid-reads (remove #(or (rcheck/corrupt-payload? (:value %))
+                                     (false? (get-in % [:value :ok?])))
+                                ok-reads)
+
+            ;; 3. CAS generation fencing on :zone-put (including witnessed :info promotion)
             witnessed-shas
             (reduce (fn [acc r]
                       (let [v (:value r)]
                         (if (and (:found? v) (:key v) (:sha256 v))
                           (update acc [(:key v) (:sha256 v)] #(if % (min % (:complete-idx r)) (:complete-idx r)))
                           acc)))
-                    (reduce (fn [acc vop]
-                              (reduce-kv (fn [m k obs]
-                                           (if (and (:found? obs) (:sha256 obs))
-                                             (update m [k (:sha256 obs)] #(if % (min % (:index vop)) (:index vop)))
-                                             m))
-                                         acc
-                                         (get-in vop [:value :objects] {})))
-                            {}
-                            az-a-verifies)
-                    ok-reads)
-            ok-writes (filterv #(= :ok (:type %)) writes)
-            promoted-info (vec (keep (fn [w]
-                                       (let [k (get-in w [:value :key])
-                                             sha (get-in w [:value :sha256])]
-                                         (when-let [w-idx (get witnessed-shas [k sha])]
-                                           (assoc w :effective-end w-idx :promoted-from-info? true))))
-                                     (filter #(= :info (:type %)) writes)))
-            committed-writes (vec (concat (mapv #(assoc % :effective-end (:complete-idx %)) ok-writes)
-                                          promoted-info))
-            committed-by-key (group-by #(get-in % [:value :key]) committed-writes)
+                    {}
+                    valid-reads)
+            ok-puts (filterv #(= :ok (:type %)) puts)
+            promoted-put-info
+            (vec (keep (fn [w]
+                         (let [k (get-in w [:value :key])
+                               sha (get-in w [:value :sha256])]
+                           (when-let [w-idx (get witnessed-shas [k sha])]
+                             (assoc w :effective-end w-idx :promoted-from-info? true))))
+                       (filter #(= :info (:type %)) puts)))
+            committed-puts (vec (concat (mapv #(assoc % :effective-end (:complete-idx %)) ok-puts)
+                                        promoted-put-info))
+            committed-puts-by-key (group-by #(get-in % [:value :key]) committed-puts)
+            renamed-keys (set (concat (keep #(get-in % [:value :src]) (filter #(= :ok (:type %)) renames))
+                                      (keep #(get-in % [:value :dst]) (filter #(= :ok (:type %)) renames))))
 
             gen-fence-errs
             (mapcat
@@ -1698,13 +2413,42 @@
                                    :stale-topology-gen tg2 :stale-object-gen og2
                                    :index (:complete-idx w2)})]
                  (concat dup-gen stale-topo)))
-             committed-by-key)
+             committed-puts-by-key)
 
-            ;; 3. Mid-run stale generation read regressions
+            ;; 4. Append offset fencing & contiguity on :zone-append
+            ok-appends (filterv #(= :ok (:type %)) appends)
+            append-witness-idx
+            (reduce (fn [acc r]
+                      (let [k (get-in r [:value :key])
+                            idx (:complete-idx r)]
+                        (reduce (fn [m cid] (update m [k cid] #(if % (min % idx) idx)))
+                                acc
+                                (get-in r [:value :chunk-ids] []))))
+                    {}
+                    valid-reads)
+            promoted-append-info
+            (vec (keep (fn [a]
+                         (let [k (get-in a [:value :key])
+                               cid (get-in a [:value :chunk-id])]
+                           (when-let [w-idx (get append-witness-idx [k cid])]
+                             (assoc a :effective-end w-idx :promoted-from-info? true))))
+                       (filter #(= :info (:type %)) appends)))
+            committed-appends (vec (concat (mapv #(assoc % :effective-end (:complete-idx %)) ok-appends)
+                                           promoted-append-info))
+            append-fence-errs
+            (for [[[k off] winners] (group-by #(vector (get-in % [:value :key])
+                                                       (get-in % [:value :write-offset-bytes]))
+                                              committed-appends)
+                  :when (and (some? off) (> (count winners) 1))]
+              {:type :double-append-same-offset :key k :write-offset-bytes off
+               :winners (mapv #(select-keys (:value %) [:chunk-id :payload-len]) winners)})
+
+            ;; 5. Mid-run stale read regressions on non-renamed CAS keys
             read-errs
-            (for [r ok-reads
-                  :let [{:keys [key found? object-gen topology-gen]} (:value r)
-                        prior (filter #(< (:effective-end %) (:start r)) (get committed-by-key key))
+            (for [r valid-reads
+                  :let [{:keys [key found? object-gen topology-gen]} (:value r)]
+                  :when (not (contains? renamed-keys key))
+                  :let [prior (filter #(< (:effective-end %) (:start r)) (get committed-puts-by-key key))
                         max-og (when (seq prior)
                                  (let [ogs (keep #(get-in % [:value :object-gen]) prior)]
                                    (when (seq ogs) (apply max ogs))))
@@ -1718,73 +2462,152 @@
                :key key :found? found? :expected-min-object-gen max-og :observed-object-gen object-gen
                :expected-min-topology-gen max-tg :observed-topology-gen topology-gen :index (:complete-idx r)})
 
-            ;; 4. Identical reads across all authorized AZ-A nodes & zero lost writes
-            az-a-div-errs
-            (when (> (count az-a-verifies) 1)
-              (let [snaps (mapv (fn [vop]
-                                  (into {} (for [[k obs] (get-in vop [:value :objects] {})]
-                                             [k (select-keys obs [:found? :object-gen :topology-gen :sha256 :length :raw-etag])])))
-                                az-a-verifies)]
-                (when-not (apply = snaps)
-                  [{:type :az-a-read-divergence
-                    :nodes (mapv #(get-in % [:value :node]) az-a-verifies)
-                    :snapshots snaps}])))
+            ;; 6. Honest per-key cross-node convergence & single-page LIST atomic rename check
+            az-a-read-div-errs
+            (for [[k ops] (group-by #(get-in % [:value :key])
+                                    (remove #(or (rcheck/corrupt-payload? (:value %))
+                                                 (false? (get-in % [:value :ok?])))
+                                            ok-final-reads))
+                  :let [obs (set (map #(select-keys (:value %)
+                                                    [:found? :object-gen :topology-gen :chunk-ids :sha256 :length :raw-etag])
+                                      ops))]
+                  :when (> (count obs) 1)]
+              {:type :az-a-read-divergence :key k
+               :nodes (mapv #(get-in % [:value :node]) ops)
+               :observations (vec obs)})
 
+            az-a-list-errs
+            (concat
+             (for [l ok-final-lists :when (true? (get-in l [:value :truncated?]))]
+               {:type :truncated-zone-final-list :node (get-in l [:value :node]) :index (:complete-idx l)})
+             (when (> (count ok-final-lists) 1)
+               (let [key-sets (mapv #(set (get-in % [:value :keys] [])) ok-final-lists)]
+                 (when-not (apply = key-sets)
+                   [{:type :az-a-list-divergence
+                     :nodes (mapv #(get-in % [:value :node]) ok-final-lists)
+                     :observations key-sets}])))
+             (when (or (seq renamed-keys) (contains? committed-puts-by-key zone-ren-a)
+                       (contains? committed-puts-by-key zone-ren-b))
+               (for [l ok-final-lists
+                     :let [present (set (filter #{zone-ren-a zone-ren-b} (get-in l [:value :keys] [])))]
+                     :when (not= 1 (count present))]
+                 {:type :zone-rename-list-split-brain
+                  :node (get-in l [:value :node])
+                  :present-rename-keys (vec (sort present))
+                  :index (:complete-idx l)})))
+
+            ;; 7. Final durability of acknowledged CAS puts & appends on per-key :zone-final-read
+            final-reads-by-key (group-by #(get-in % [:value :key]) ok-final-reads)
             final-durability-errs
-            (for [vop az-a-verifies
-                  [k ops] committed-by-key
-                  :let [obs (get-in vop [:value :objects k])
-                        max-og (let [ogs (keep #(get-in % [:value :object-gen]) ops)]
-                                 (when (seq ogs) (apply max ogs)))
-                        max-tg (let [tgs (keep #(get-in % [:value :topology-gen]) ops)]
-                                 (when (seq tgs) (apply max tgs)))]
-                  :when (or (not (:found? obs))
-                            (and max-og (number? (:object-gen obs)) (< (long (:object-gen obs)) (long max-og)))
-                            (and max-tg (number? (:topology-gen obs)) (< (long (:topology-gen obs)) (long max-tg))))]
-              {:type :acknowledged-zone-write-lost
-               :node (get-in vop [:value :node]) :key k
-               :expected-min-object-gen max-og :observed obs})
+            (concat
+             (for [[k ops] committed-puts-by-key
+                   :when (not (contains? renamed-keys k))
+                   :let [max-og (let [ogs (keep #(get-in % [:value :object-gen]) ops)]
+                                  (when (seq ogs) (apply max ogs)))
+                         max-tg (let [tgs (keep #(get-in % [:value :topology-gen]) ops)]
+                                  (when (seq tgs) (apply max tgs)))
+                         freads (get final-reads-by-key k)]
+                   fr freads
+                   :let [obs (:value fr)]
+                   :when (or (not (:found? obs))
+                             (and max-og (number? (:object-gen obs)) (< (long (:object-gen obs)) (long max-og)))
+                             (and max-tg (number? (:topology-gen obs)) (< (long (:topology-gen obs)) (long max-tg))))]
+               {:type :acknowledged-zone-write-lost :node (:node obs) :key k
+                :expected-min-object-gen max-og :observed obs})
+             (for [[k ops] (group-by #(get-in % [:value :key]) committed-appends)
+                   :let [expected-cids (set (keep #(get-in % [:value :chunk-id]) ops))
+                         freads (get final-reads-by-key k)]
+                   fr freads
+                   :let [obs (:value fr)
+                         obs-cids (set (:chunk-ids obs))]
+                   :when (or (not (:found? obs))
+                             (not (set/subset? expected-cids obs-cids)))]
+               {:type :acknowledged-zone-append-lost :node (:node obs) :key k
+                :missing-chunk-ids (vec (sort (set/difference expected-cids obs-cids)))
+                :observed obs}))
 
-            errors (vec (concat leak-errs cross-zone-errs gen-fence-errs read-errs az-a-div-errs final-durability-errs))
-            foreign-rejected-cnt (+ (count (filter #(= :fail (:type %)) foreigns))
-                                    (count (filter #(true? (get-in % [:value :foreign-rejected?])) az-b-verifies)))
-            has-coverage? (and (pos? (count ok-writes))
-                               (pos? foreign-rejected-cnt)
-                               (pos? (count az-a-verifies)))]
+            errors (vec (concat leak-errs expand-errs final-probe-errs cross-zone-errs
+                                corrupt-errs gen-fence-errs append-fence-errs read-errs
+                                az-a-read-div-errs az-a-list-errs final-durability-errs))
+            ok-az-a-writes (+ (count ok-puts) (count ok-appends) (count (filter #(= :ok (:type %)) renames)))
+            has-coverage? (and (pos? ok-az-a-writes)
+                               (pos? (count http-foreign-rejections))
+                               (pos? (count ok-final-reads))
+                               (pos? (count ok-final-lists)))]
         {:valid? (cond
                    (seq errors) false
                    (not has-coverage?) :unknown
                    :else true)
-         :ok-az-a-writes (count ok-writes)
-         :foreign-rejections foreign-rejected-cnt
-         :az-a-verified-nodes (count az-a-verifies)
+         :ok-az-a-writes ok-az-a-writes
+         :ok-zone-puts (count ok-puts)
+         :ok-zone-appends (count ok-appends)
+         :ok-zone-renames (count (filter #(= :ok (:type %)) renames))
+         :foreign-rejections (count http-foreign-rejections)
+         :az-a-final-reads (count ok-final-reads)
+         :az-a-final-lists (count ok-final-lists)
          :errors errors}))))
 
 (defn express-zone-workload
-  "JEP-04 (`:express-zone`): A1->A2 same-AZ expansion + B1 foreign zone under
-  asymmetric partition and stale node rejoin."
+  "JEP-04 (`:express-zone`): real A1->A2 multi-pool expansion (`rdb/expand-cluster-pools!`)
+  + B1 foreign AZ isolation, exercising fenced `:zone-put`, `:zone-append`, `:zone-rename`,
+  and all 3 cross-AZ rejection vectors (`CreateSession`, AZ-A session token on AZ-B, IAM PUT)."
   [opts]
   (let [zone-a (express-zone-id opts)
         zone-b (express-foreign-zone-id opts)
         bucket (express-bucket-name opts zone-a)
-        key-count (max 2 (min 6 (long (:key-count opts 3))))
-        keys (mapv #(str "jep04-k" %) (range key-count))
-        state (atom {:topology-gen 1 :obj-gen {} :keys #{}})
-        put-gen (fn [_ _] {:type :invoke :f :zone-put :value {:key (rand-nth keys) :op-kind :put}})
-        read-gen (fn [_ _] {:type :invoke :f :zone-read :value {:key (rand-nth keys)}})
-        foreign-gen (fn [_ _] {:type :invoke :f :foreign-zone-op :value {:key (rand-nth keys)}})]
-    {:client (ExpressZoneClient. nil nil bucket zone-a zone-b nil nil nil state)
+        target-pools (max 2 (long (:pools opts 2)))
+        state (atom {:topology-gen 1 :put-state {} :append-offsets {} :append-seq 0 :keys #{}})
+        tok-seq (atom 0)
+        append-seq (atom 0)
+        probe-seq (atom 0)
+        probe-kinds [:create-session-foreign-zone :az-a-session-on-az-b :iam-put-foreign-zone]
+        put-gen (fn [_ _] {:type :invoke :f :zone-put :value {:key (rand-nth zone-put-keys) :op-kind :put}})
+        append-gen (fn [_ _]
+                     (let [off (long (get-in @state [:append-offsets zone-append-key] 0))]
+                       {:type :invoke :f :zone-append
+                        :value {:key zone-append-key
+                                :chunk-id (swap! append-seq inc)
+                                :write-offset-bytes off}}))
+        rename-gen (fn [_ _]
+                     (let [[s d] (rand-nth [[zone-ren-a zone-ren-b] [zone-ren-b zone-ren-a]])]
+                       {:type :invoke :f :zone-rename
+                        :value {:src s :dst d :client-token (str "ztok-" (swap! tok-seq inc))}}))
+        read-gen (fn [_ _]
+                   {:type :invoke :f :zone-read
+                    :value {:key (rand-nth (conj zone-put-keys zone-append-key))}})
+        foreign-gen (fn [_ _]
+                      (let [idx (mod (swap! probe-seq inc) (count probe-kinds))]
+                        {:type :invoke :f :foreign-zone-op
+                         :value {:key (rand-nth zone-put-keys)
+                                 :probe-kind (nth probe-kinds idx)}}))
+        final-keys (conj zone-put-keys zone-append-key zone-ren-a zone-ren-b)]
+    {:client (ExpressZoneClient. nil nil nil bucket zone-a zone-b nil nil nil nil state)
+     :db-env (express-db-env opts {:zones-spec (express-zone-pools-spec opts)})
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :zone-put :value {:key zone-ren-a :op-kind :put}})
+                        (gen/once {:type :invoke :f :zone-put :value {:key (first zone-put-keys) :op-kind :put}}))
      :generator (gen/phases
                  (gen/time-limit (max 5 (quot (long (:time-limit opts 180)) 3))
-                                 (gen/mix [put-gen read-gen foreign-gen]))
-                 (gen/once {:type :invoke :f :expand-zone-pool :value {:pools-active [:a1 :a2]}})
-                 (gen/mix [put-gen put-gen read-gen foreign-gen]))
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :zone-final-verify}))
+                                 (gen/mix [put-gen append-gen rename-gen read-gen foreign-gen]))
+                 (gen/once {:type :invoke :f :expand-zone-pool :value {:target-pools target-pools}})
+                 (gen/mix [put-gen append-gen rename-gen read-gen foreign-gen]))
+     :final-generator (apply gen/phases
+                             (concat
+                              (for [k final-keys]
+                                (gen/each-node (gen/once {:type :invoke :f :zone-final-read :value {:key k}})))
+                              [(gen/each-node (gen/once {:type :invoke :f :zone-final-list :value {:prefix "jep04-"}}))
+                               (gen/once {:type :invoke :f :zone-final-foreign-probe
+                                          :value {:key (first zone-put-keys) :probe-kind :create-session-foreign-zone}})
+                               (gen/once {:type :invoke :f :zone-final-foreign-probe
+                                          :value {:key (first zone-put-keys) :probe-kind :az-a-session-on-az-b}})]))
      :checker (express-zone-checker)}))
 
 ;; ===========================================================================
 ;; JEP-05: `:express-rolling` — Rolling Upgrade (GP CAS + Directory Buckets)
 ;; ===========================================================================
+
+(def ^:private rolling-gp-key "jep05-gp-cas-0")
+(def ^:private rolling-dir-key "jep05-dir-0")
 
 (defn- query-binary-sha
   [test node]
@@ -1796,6 +2619,23 @@
             raw (str (get res node ""))]
         (first (str/split raw #"\s+")))
       (catch Throwable _ nil))))
+
+(defn- two-binary-configured?
+  [test]
+  (boolean (and (string? (:upgrade-from-binary test))
+                (not (str/blank? (:upgrade-from-binary test))))))
+
+(defn- query-node-capabilities!
+  [http endpoint test]
+  (let [resp (admin/runtime-capabilities! {:http http
+                                           :endpoint endpoint
+                                           :access-key (:access-key test)
+                                           :secret-key (:secret-key test)
+                                           :timeout-ms (:request-timeout-ms test 5000)})
+        caps (admin/parse-s3-express-capabilities resp)]
+    {:status (:status resp)
+     :ok? (and (<= 200 (long (:status resp 0)) 299) (some? caps))
+     :capabilities caps}))
 
 (defrecord ExpressRollingClient [gp-conn ex-conn http gp-bucket dir-bucket zone-id node endpoint state]
   client/Client
@@ -1822,21 +2662,36 @@
     (let [op (assoc op :node node :invoke-ns (System/nanoTime))]
       (case (:f op)
         :record-node-versions
-        (let [info-resp (try (admin/admin-request! {:http http :endpoint endpoint :method "GET"
-                                                    :path (:info admin/paths)
-                                                    :access-key (:access-key test)
-                                                    :secret-key (:secret-key test)
-                                                    :timeout-ms (:request-timeout-ms test 5000)})
-                             (catch Throwable _ {:status 0 :body ""}))
-              doc (admin/response-json info-resp)
-              sver (or (get doc "version") (get-in doc ["servers" 0 "version"]))
-              bsha (query-binary-sha test node)]
-          (assoc op :type :ok :complete-ns (System/nanoTime)
-                 :value {:node node :server-version sver :binary-sha256 bsha
-                         :phase (get-in op [:value :phase] :mixed)}))
+        (try
+          (let [cap-res (query-node-capabilities! http endpoint test)
+                info-resp (try (admin/admin-request! {:http http :endpoint endpoint :method "GET"
+                                                      :path (:info admin/paths)
+                                                      :access-key (:access-key test)
+                                                      :secret-key (:secret-key test)
+                                                      :timeout-ms (:request-timeout-ms test 5000)})
+                               (catch Throwable _ {:status 0 :body ""}))
+                doc (admin/response-json info-resp)
+                sver (or (get doc "version") (get-in doc ["servers" 0 "version"]))
+                bsha (query-binary-sha test node)
+                caps (:capabilities cap-res)]
+            (if (:ok? cap-res)
+              (assoc op :type :ok :complete-ns (System/nanoTime)
+                     :value {:node node :server-version sver :binary-sha256 bsha
+                             :directory-read-v1 (:directory-read-v1 caps)
+                             :directory-write-v1 (:directory-write-v1 caps)
+                             :available-zones (:available-zones caps)
+                             :phase (get-in op [:value :phase] :mixed)})
+              (assoc op :type :fail :complete-ns (System/nanoTime)
+                     :status (:status cap-res)
+                     :code "CapabilitiesQueryFailed"
+                     :value {:node node :server-version sver :binary-sha256 bsha
+                             :capabilities-status (:status cap-res)
+                             :phase (get-in op [:value :phase] :mixed)})))
+          (catch Throwable e
+            (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))
 
         :gp-cas-commit
-        (let [key (get-in op [:value :key] "jep05-gp-cas-0")
+        (let [key (get-in op [:value :key] rolling-gp-key)
               obs (try
                     (let [{:keys [body etag sha256]} (s3/get-object! gp-conn gp-bucket key)
                           parsed (s3/parse-strict-edn body)]
@@ -1870,8 +2725,8 @@
                   (assoc (handle-express-write-err (assoc op :value base-val) e)
                          :complete-ns (System/nanoTime)))))))
 
-        :gp-cas-read
-        (let [key (get-in op [:value :key] "jep05-gp-cas-0")]
+        (:gp-cas-read :rolling-final-gp-read)
+        (let [key (get-in op [:value :key] rolling-gp-key)]
           (try
             (let [{:keys [body etag sha256]} (s3/get-object! gp-conn gp-bucket key)
                   parsed (s3/parse-strict-edn body)]
@@ -1886,98 +2741,213 @@
                 (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))))
 
         :pre-activation-rollback
-        (try
-          (let [gp-ok? (every? (fn [k]
-                                 (try (some? (:sha256 (s3/get-object! gp-conn gp-bucket k)))
-                                      (catch Throwable _ false)))
-                               (:gp-keys @state))]
-            (assoc op :type :ok :complete-ns (System/nanoTime)
-                   :value {:node node :rolled-back? true :gp-intact? gp-ok?}))
-          (catch Throwable e
-            (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))
+        (if-not (two-binary-configured? test)
+          ;; Fail closed: never fake a rollback when --upgrade-from-binary is absent!
+          (assoc op :type :fail :complete-ns (System/nanoTime)
+                 :code "MissingUpgradeFromBinary"
+                 :value {:node node :two-binary? false :rolled-back? false
+                         :gp-intact? false :reason :upgrade-from-binary-not-configured})
+          (let [staged (:staged-nodes @state)
+                gp-key (or (first (:gp-keys @state)) rolling-gp-key)]
+            (try
+              (let [old-swap (rnem/swap-node-binary! test node :old staged)
+                    gp-read (try
+                              (let [r (s3/get-object! gp-conn gp-bucket gp-key)
+                                    parsed (s3/parse-strict-edn (:body r))]
+                                {:intact? (boolean (and (:ok? parsed) (map? (:value parsed))))
+                                 :seq (get-in parsed [:value :seq])
+                                 :sha256 (:sha256 r)})
+                              (catch Throwable _ {:intact? false}))
+                    old-caps (try (:capabilities (query-node-capabilities! http endpoint test))
+                                  (catch Throwable _ nil))]
+                (let [new-swap (rnem/swap-node-binary! test node :new staged)
+                      ok? (and (:swapped? old-swap) (:restarted? old-swap)
+                               (:intact? gp-read)
+                               (:swapped? new-swap) (:restarted? new-swap))]
+                  (assoc op :type (if ok? :ok :fail) :complete-ns (System/nanoTime)
+                         :value {:node node :two-binary? true
+                                 :rolled-back? (boolean (and (:swapped? old-swap) (:restarted? old-swap)))
+                                 :restored-new? (boolean (and (:swapped? new-swap) (:restarted? new-swap)))
+                                 :gp-intact? (:intact? gp-read)
+                                 :old-binary-sha256 (:binary-sha256 old-swap)
+                                 :new-binary-sha256 (:binary-sha256 new-swap)
+                                 :old-capabilities old-caps})))
+              (catch Throwable e
+                (try (rnem/swap-node-binary! test node :new staged) (catch Throwable _ nil))
+                (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))))
 
         :activate-express-capability
         (try
-          (ex/ensure-directory-bucket! ex-conn dir-bucket :zone-id zone-id)
-          (swap! state assoc :activated? true)
-          (assoc op :type :ok :complete-ns (System/nanoTime)
-                 :value {:all-nodes-upgraded? true :activated? true :node node})
+          (let [active-nodes (vec (or (seq (try (rdb/active-cluster-nodes test) (catch Throwable _ nil)))
+                                      (:nodes test)
+                                      [node]))
+                caps-by-node
+                (into {}
+                      (for [n active-nodes
+                            :let [nm (topo/node-name n)
+                                  ep (topo/endpoint-url n (:s3-port test 9000))]]
+                        [nm (try (query-node-capabilities! http ep test)
+                                 (catch Throwable e {:ok? false :error (.getMessage e)}))]))
+                all-ready? (and (seq caps-by-node)
+                                (every? (fn [[_ r]]
+                                          (and (:ok? r)
+                                               (true? (get-in r [:capabilities :directory-read-v1]))
+                                               (true? (get-in r [:capabilities :directory-write-v1]))))
+                                        caps-by-node))]
+            (if all-ready?
+              (do
+                (ex/ensure-directory-bucket! ex-conn dir-bucket :zone-id zone-id)
+                (swap! state assoc :activated? true)
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value {:all-nodes-upgraded? true
+                               :activated? true
+                               :directory-read-v1 true
+                               :directory-write-v1 true
+                               :verified-nodes (vec (sort (keys caps-by-node)))
+                               :node node}))
+              (assoc op :type :fail :complete-ns (System/nanoTime)
+                     :code "ExpressCapabilityNotActivated"
+                     :value {:all-nodes-upgraded? false
+                             :activated? false
+                             :node-capabilities (into {} (for [[k v] caps-by-node]
+                                                           [k (select-keys (:capabilities v)
+                                                                           [:directory-read-v1 :directory-write-v1])]))
+                             :node node})))
           (catch Throwable e
             (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))
 
         :dir-write
-        (let [key (get-in op [:value :key] "jep05-dir-0")
-              seq-n (swap! state update-in [:dir-seq key] (fnil inc 0))
-              s (get-in seq-n [:dir-seq key])
+        ;; Fenced directory append/create with exact write-offset-bytes + If-None-Match / If-Match
+        (let [key (get-in op [:value :key] rolling-dir-key)
               phase (if (:activated? @state) :activated :mixed)
-              payload (pr-str {:key key :seq s :format :express-v2})
-              sha (s3/sha256-hex payload)
-              base-val {:key key :seq s :sha256 sha :length (count (.getBytes ^String payload StandardCharsets/UTF_8))
+              live (get-in @state [:dir-live key])
+              offset (long (or (:offset live) 0))
+              parent-etag (:raw-etag live)
+              cid (long (or (get-in op [:value :chunk-id])
+                            (:dir-chunk-seq (swap! state update :dir-chunk-seq (fnil inc 0)))))
+              frame (encode-append-chunk cid offset)
+              fbytes (.getBytes ^String frame StandardCharsets/UTF_8)
+              flen (alength fbytes)
+              crc (ex/crc64nvme-base64 fbytes)
+              base-val {:key key :seq cid :chunk-id cid
+                        :write-offset-bytes offset :payload-len flen
+                        :expected-new-size (+ offset flen)
+                        :sha256 (s3/sha256-hex fbytes) :length flen
                         :cluster-phase phase :node node}]
           (try
-            (let [resp (ex/put-object! ex-conn dir-bucket key payload)]
-              (swap! state update :dir-keys (fnil conj #{}) key)
+            (let [resp (if (zero? offset)
+                         (ex/append-object! ex-conn dir-bucket key 0 fbytes
+                                            :if-none-match "*"
+                                            :checksum-algorithm "CRC64NVME"
+                                            :checksum-crc64nvme crc)
+                         (ex/append-object! ex-conn dir-bucket key offset fbytes
+                                            :if-match parent-etag
+                                            :checksum-algorithm "CRC64NVME"
+                                            :checksum-crc64nvme crc))
+                  new-off (long (or (:object-size resp) (+ offset flen)))
+                  new-etag (:raw-etag resp)]
+              (swap! state (fn [s]
+                             (-> s
+                                 (update :dir-keys (fnil conj #{}) key)
+                                 (assoc-in [:dir-live key] {:offset new-off :raw-etag new-etag}))))
               (assoc op :type :ok :complete-ns (System/nanoTime)
-                     :value (assoc base-val :raw-etag (:raw-etag resp) :status (:status resp))))
+                     :value (assoc base-val :raw-etag new-etag
+                                   :object-size (:object-size resp)
+                                   :status (:status resp))))
             (catch Throwable e
               (assoc (handle-express-write-err (assoc op :value base-val) e)
                      :complete-ns (System/nanoTime)))))
 
         :post-activation-downgrade
-        ;; Probe whether cluster refuses old-node re-entry after Express format activation.
+        ;; Swap real binary via rnem/swap-node-binary! and inspect real runtime capabilities + health.
+        ;; NEVER call nonexistent /rustfs/admin/v3/cluster/downgrade-check!
         (let [base-val {:node node :attempted-version :old :post-activation? true}]
-          (try
-            (let [resp (admin/admin-request! {:http http :endpoint endpoint :method "POST"
-                                              :path "/rustfs/admin/v3/cluster/downgrade-check"
-                                              :body "{\"targetVersion\":\"legacy\"}"
-                                              :headers {"content-type" "application/json"}
-                                              :access-key (:access-key test)
-                                              :secret-key (:secret-key test)
-                                              :timeout-ms (:request-timeout-ms test 5000)})
-                  refused? (not (<= 200 (:status resp) 299))]
-              (assoc op :type (if refused? :fail :ok)
-                     :complete-ns (System/nanoTime)
-                     :status (:status resp)
-                     :value (assoc base-val :downgrade-refused? refused? :old-node-accepted? (not refused?))))
-            (catch Throwable e
-              (assoc (handle-express-write-err (assoc op :value (assoc base-val :downgrade-refused? true)) e)
-                     :complete-ns (System/nanoTime)))))
+          (if-not (two-binary-configured? test)
+            (assoc op :type :fail :complete-ns (System/nanoTime)
+                   :code "MissingUpgradeFromBinary"
+                   :value (assoc base-val :two-binary? false
+                                 :downgrade-refused? false
+                                 :old-node-accepted? false
+                                 :reason :upgrade-from-binary-not-configured))
+            (let [staged (:staged-nodes @state)]
+              (try
+                (let [swap-res (try
+                                 {:booted? true
+                                  :swap (rnem/swap-node-binary! test node :old staged)}
+                                 (catch Throwable e
+                                   {:booted? false :error (.getMessage e)}))]
+                  (if-not (:booted? swap-res)
+                    ;; Old binary refused to start / join post-activation cluster -> downgrade refused!
+                    (assoc op :type :fail :complete-ns (System/nanoTime)
+                           :code "DowngradeRefusedOnStartup"
+                           :value (assoc base-val :two-binary? true
+                                         :downgrade-refused? true
+                                         :old-node-accepted? false
+                                         :refusal-stage :startup-readiness))
+                    ;; Old binary started: probe real /rustfs/admin/v4/runtime/capabilities & health!
+                    (let [cap-res (try (query-node-capabilities! http endpoint test)
+                                       (catch Throwable _ {:ok? false}))
+                          health-res (try (admin/health-cluster! {:http http :endpoint endpoint
+                                                                  :timeout-ms (:request-timeout-ms test 5000)})
+                                          (catch Throwable _ {:status 503}))
+                          health-ok? (<= 200 (long (:status health-res 0)) 299)
+                          dir-write-cap? (true? (get-in cap-res [:capabilities :directory-write-v1]))
+                          ;; If old node joined healthy WITHOUT directory_write_v1 capability, downgrade was accepted!
+                          old-accepted? (and health-ok? (not dir-write-cap?))
+                          refused? (not health-ok?)]
+                      (assoc op :type (if old-accepted? :ok :fail)
+                             :complete-ns (System/nanoTime)
+                             :status (:status health-res)
+                             :value (assoc base-val :two-binary? true
+                                           :downgrade-refused? refused?
+                                           :old-node-accepted? old-accepted?
+                                           :old-binary-sha256 (get-in swap-res [:swap :binary-sha256])
+                                           :health-status (:status health-res)
+                                           :directory-write-v1 dir-write-cap?)))))
+                (finally
+                  (try
+                    (rnem/swap-node-binary! test node :new staged)
+                    (catch Throwable _ nil)))))))
 
-        :rolling-final-verify
+        :rolling-final-dir-read
+        ;; Honest single-request GET on directory bucket (never stitched multi-GET!)
+        (let [key (get-in op [:value :key] rolling-dir-key)]
+          (try
+            (let [r (ex/get-object! ex-conn dir-bucket key)
+                  parsed (parse-append-stream (:body r))]
+              (if (:ok? parsed)
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value {:key key :found? true :node node
+                               :length (:length r)
+                               :chunks (:chunks parsed)
+                               :chunk-ids (:chunk-ids parsed)
+                               :sha256 (:sha256 r)
+                               :raw-etag (:raw-etag r)})
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value (assoc parsed :key key :node node :sha256 (:sha256 r)))))
+            (catch Throwable e
+              (if (= :not-found (:class (ex/classify-error e)))
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value {:key key :found? false :node node :chunk-ids [] :length 0})
+                (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))))
+
+        :rolling-final-node-check
+        ;; Honest per-node capability & binary SHA verification after upgrade
         (try
-          (let [gp-ks (sort (or (seq (:gp-keys @state)) ["jep05-gp-cas-0"]))
-                dir-ks (sort (or (seq (:dir-keys @state)) ["jep05-dir-0"]))
-                gp-objs (into {}
-                              (for [k gp-ks]
-                                [k (try
-                                     (let [{:keys [body etag sha256]} (s3/get-object! gp-conn gp-bucket k)
-                                           parsed (s3/parse-strict-edn body)]
-                                       (if (and (:ok? parsed) (map? (:value parsed)))
-                                         {:found? true :seq (get-in parsed [:value :seq])
-                                          :lineage (get-in parsed [:value :lineage])
-                                          :etag etag :sha256 sha256}
-                                         (assoc parsed :found? true :sha256 sha256)))
-                                     (catch Throwable e
-                                       (if (= :not-found (:class (s3/classify-exception e)))
-                                         {:found? false}
-                                         (throw e))))]))
-                dir-objs (into {}
-                               (for [k dir-ks]
-                                 [k (try
-                                      (let [r (ex/get-object! ex-conn dir-bucket k)
-                                            parsed (s3/parse-strict-edn (:body r))]
-                                        (if (and (:ok? parsed) (map? (:value parsed)))
-                                          {:found? true :seq (get-in parsed [:value :seq])
-                                           :sha256 (:sha256 r) :length (:length r) :raw-etag (:raw-etag r)}
-                                          (assoc parsed :found? true :sha256 (:sha256 r))))
-                                      (catch Throwable e
-                                        (if (= :not-found (:class (ex/classify-error e)))
-                                          {:found? false}
-                                          (throw e))))]))
+          (let [cap-res (query-node-capabilities! http endpoint test)
+                caps (:capabilities cap-res)
                 bsha (query-binary-sha test node)]
-            (assoc op :type :ok :complete-ns (System/nanoTime)
-                   :value {:node node :binary-sha256 bsha
-                           :gp-objects gp-objs :dir-objects dir-objs}))
+            (if (:ok? cap-res)
+              (assoc op :type :ok :complete-ns (System/nanoTime)
+                     :value {:node node
+                             :binary-sha256 bsha
+                             :directory-read-v1 (:directory-read-v1 caps)
+                             :directory-write-v1 (:directory-write-v1 caps)
+                             :available-zones (:available-zones caps)})
+              (assoc op :type :fail :complete-ns (System/nanoTime)
+                     :status (:status cap-res)
+                     :code "CapabilitiesQueryFailed"
+                     :value {:node node :binary-sha256 bsha :capabilities-status (:status cap-res)})))
           (catch Throwable e
             (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime)))))))
 
@@ -1991,10 +2961,15 @@
   "Independent checker for `JEP-05` (`:express-rolling`) verifying:
     1. Zero secret leaks and zero HTTP 500 `InternalError` spikes.
     2. No premature new-format directory writes succeed before capability activation.
-    3. Pre-activation rollback succeeds safely without corrupting GP bucket data.
-    4. Post-activation downgrade attempts are strictly refused.
-    5. Monotonic gap-free GP CAS commits and full durability + cross-node
-       agreement of all acknowledged GP and directory bucket writes."
+    3. Real pre-activation rollback succeeds cleanly (fails closed if `--upgrade-from-binary`
+       was omitted).
+    4. Real post-activation downgrade attempts are strictly refused (fails closed if
+       `--upgrade-from-binary` was omitted or if old node was accepted).
+    5. Monotonic gap-free GP CAS commits and offset-fenced directory bucket writes.
+    6. Honest single-request post-recovery reads (`:rolling-final-gp-read`,
+       `:rolling-final-dir-read`, `:rolling-final-node-check`) confirming full durability,
+       cross-node agreement, `directory_read_v1` & `directory_write_v1`, identical binary SHA,
+       and failing closed on ANY failed/indeterminate final probe."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
@@ -2003,11 +2978,20 @@
             activations (filterv #(and (= :ok (:type %)) (= :activate-express-capability (:f %))) hist)
             act-idx (when (seq activations) (apply min (map :index activations)))
             gp-commits (paired-ops-by-f hist #{:gp-cas-commit})
-            gp-reads (paired-ops-by-f hist #{:gp-cas-read})
+            gp-reads (paired-ops-by-f hist #{:gp-cas-read :rolling-final-gp-read})
             dir-writes (paired-ops-by-f hist #{:dir-write :dir-put :dir-append})
             rollbacks (paired-ops-by-f hist #{:pre-activation-rollback})
             downgrades (paired-ops-by-f hist #{:post-activation-downgrade})
-            verifies (filterv #(and (= :ok (:type %)) (= :rolling-final-verify (:f %))) hist)
+            all-final-gp (paired-ops-by-f hist #{:rolling-final-gp-read})
+            all-final-dir (paired-ops-by-f hist #{:rolling-final-dir-read})
+            all-final-nodes (paired-ops-by-f hist #{:rolling-final-node-check})
+
+            ;; 0. Fail closed on ANY failed/indeterminate post-recovery final probe
+            final-probe-errs (failed-final-probe-errors
+                              (concat all-final-gp all-final-dir all-final-nodes))
+            ok-final-gp (filterv #(= :ok (:type %)) all-final-gp)
+            ok-final-dir (filterv #(= :ok (:type %)) all-final-dir)
+            ok-final-nodes (filterv #(= :ok (:type %)) all-final-nodes)
 
             ;; 1. HTTP 500 spikes
             http-500-errs
@@ -2029,26 +3013,42 @@
               {:type :premature-new-format-commit-before-activation
                :key (get-in dw [:value :key]) :index (:complete-idx dw) :activation-index act-idx})
 
-            ;; 3. Pre-activation rollback safety
+            ;; 3. Pre-activation rollback safety (fails closed if binary swap missing or rollback failed)
             rollback-errs
             (for [rb rollbacks
                   :let [v (:value rb)]
-                  :when (or (= :fail (:type rb))
+                  :when (or (not= :ok (:type rb))
                             (false? (:rolled-back? v))
-                            (false? (:gp-intact? v)))]
-              {:type :pre-activation-rollback-failed :index (:complete-idx rb) :value v})
+                            (false? (:gp-intact? v))
+                            (= :upgrade-from-binary-not-configured (:reason v)))]
+              {:type (if (= :upgrade-from-binary-not-configured (:reason v))
+                       :missing-upgrade-from-binary
+                       :pre-activation-rollback-failed)
+               :index (:complete-idx rb) :value v})
 
-            ;; 4. Post-activation downgrade refusal
+            ;; 4. Post-activation downgrade refusal (fails closed if unconfigured or accepted!)
             downgrade-errs
             (for [dg downgrades
                   :let [v (:value dg)
+                        missing-bin? (= :upgrade-from-binary-not-configured (:reason v))
                         accepted? (or (true? (:old-node-accepted? v))
                                       (and (= :ok (:type dg)) (not (true? (:downgrade-refused? v)))))]
-                  :when accepted?]
-              {:type :post-activation-downgrade-accepted
+                  :when (or missing-bin? accepted?)]
+              {:type (if missing-bin?
+                       :missing-upgrade-from-binary
+                       :post-activation-downgrade-accepted)
                :node (:node v) :index (:complete-idx dg) :value v})
 
-            ;; 5. GP CAS & dir-write promotion of witnessed :info commits + monotonicity & durability
+            ;; 5. Corrupt payload checks on GP & Dir reads
+            corrupt-errs
+            (vec
+             (for [r (concat (filter #(= :ok (:type %)) gp-reads) ok-final-dir)
+                   :when (or (rcheck/corrupt-payload? (:value r))
+                             (false? (get-in r [:value :ok?])))]
+               {:type :corrupt-rolling-payload :f (:f r) :key (get-in r [:value :key])
+                :reason (get-in r [:value :reason]) :index (:complete-idx r)}))
+
+            ;; 6. GP CAS & dir-write promotion of witnessed :info commits + monotonicity
             ok-gp-commits (filterv #(= :ok (:type %)) gp-commits)
             witnessed-gp-seqs
             (reduce (fn [acc r]
@@ -2056,15 +3056,7 @@
                         (if (and (:found? v) (:key v) (number? (:seq v)))
                           (update acc [(:key v) (long (:seq v))] #(if % (min % (:complete-idx r)) (:complete-idx r)))
                           acc)))
-                    (reduce (fn [acc vop]
-                              (reduce-kv (fn [m k obs]
-                                           (if (and (:found? obs) (number? (:seq obs)))
-                                             (update m [k (long (:seq obs))] #(if % (min % (:index vop)) (:index vop)))
-                                             m))
-                                         acc
-                                         (get-in vop [:value :gp-objects] {})))
-                            {}
-                            verifies)
+                    {}
                     (filter #(= :ok (:type %)) gp-reads))
             promoted-gp-info
             (vec (keep (fn [op]
@@ -2094,60 +3086,89 @@
             gp-read-errs
             (let [by-k (group-by #(get-in % [:value :key]) committed-gp)]
               (for [r (filter #(= :ok (:type %)) gp-reads)
-                    :let [{:keys [key found? seq]} (:value r)
+                    :let [{:keys [key found?] obs-seq :seq} (:value r)
                           prior (filter #(< (:effective-end %) (:start r)) (get by-k key))
                           max-s (when (seq prior) (apply max (keep #(get-in % [:value :seq]) prior)))]
                     :when (and (some? max-s)
-                               (or (not found?) (and (number? seq) (< (long seq) (long max-s)))))]
-                {:type :gp-cas-stale-read :key key :min-expected-seq max-s :observed-seq seq :index (:complete-idx r)}))
+                               (or (not found?) (and (number? obs-seq) (< (long obs-seq) (long max-s)))))]
+                {:type :gp-cas-stale-read :key key :min-expected-seq max-s :observed-seq obs-seq :index (:complete-idx r)}))
 
-            ;; 6. Final durability & cross-node convergence
+            dir-fence-errs
+            (for [[[k off] winners] (group-by #(vector (get-in % [:value :key])
+                                                       (get-in % [:value :write-offset-bytes]))
+                                              ok-dir-writes)
+                  :when (and (some? off) (> (count winners) 1))]
+              {:type :dir-write-double-append-same-offset :key k :write-offset-bytes off
+               :winners (mapv #(select-keys (:value %) [:chunk-id :seq :payload-len]) winners)})
+
+            ;; 7. Final durability & cross-node convergence on honest per-key single-request reads
             gp-by-k (group-by #(get-in % [:value :key]) committed-gp)
             dir-by-k (group-by #(get-in % [:value :key]) ok-dir-writes)
+            final-gp-by-k (group-by #(get-in % [:value :key]) ok-final-gp)
+            final-dir-by-k (group-by #(get-in % [:value :key]) ok-final-dir)
             final-durability-errs
             (concat
-             (for [vop verifies
-                   [k ops] gp-by-k
-                   :let [obs (get-in vop [:value :gp-objects k])
-                         max-s (apply max (keep #(get-in % [:value :seq]) ops))
+             (for [[k ops] gp-by-k
+                   :let [max-s (apply max (keep #(get-in % [:value :seq]) ops))
                          latest-op (last (sort-by #(get-in % [:value :seq]) ops))
                          exp-sha (get-in latest-op [:value :sha256])]
+                   fr (get final-gp-by-k k)
+                   :let [obs (:value fr)]
                    :when (or (not (:found? obs))
                              (< (long (or (:seq obs) -1)) (long max-s))
                              (and (= (long (or (:seq obs) -1)) (long max-s))
                                   exp-sha (:sha256 obs) (not= exp-sha (:sha256 obs))))]
-               {:type :acknowledged-gp-write-lost :node (get-in vop [:value :node]) :key k
+               {:type :acknowledged-gp-write-lost :node (:node obs) :key k
                 :expected-min-seq max-s :observed obs})
-             (for [vop verifies
-                   [k ops] dir-by-k
-                   :let [obs (get-in vop [:value :dir-objects k])
+             (for [[k ops] dir-by-k
+                   :let [expected-cids (set (keep #(or (get-in % [:value :chunk-id])
+                                                       (get-in % [:value :seq]))
+                                                  ops))
                          max-s (apply max (keep #(get-in % [:value :seq] 0) ops))
                          latest-op (last (sort-by #(get-in % [:value :seq] 0) ops))
                          exp-sha (get-in latest-op [:value :sha256])]
+                   fr (get final-dir-by-k k)
+                   :let [obs (:value fr)
+                         obs-cids (when (seq (:chunk-ids obs)) (set (:chunk-ids obs)))]
                    :when (or (not (:found? obs))
-                             (< (long (or (:seq obs) -1)) (long max-s))
-                             (and (= (long (or (:seq obs) -1)) (long max-s))
-                                  exp-sha (:sha256 obs) (not= exp-sha (:sha256 obs))))]
-               {:type :acknowledged-dir-write-lost :node (get-in vop [:value :node]) :key k
+                             (if obs-cids
+                               (not (set/subset? expected-cids obs-cids))
+                               (or (< (long (or (:seq obs) -1)) (long max-s))
+                                   (and (= (long (or (:seq obs) -1)) (long max-s))
+                                        exp-sha (:sha256 obs) (not= exp-sha (:sha256 obs))))))]
+               {:type :acknowledged-dir-write-lost :node (:node obs) :key k
                 :expected-min-seq max-s :observed obs}))
 
             final-div-errs
-            (when (> (count verifies) 1)
-              (let [gp-snaps (mapv #(get-in % [:value :gp-objects]) verifies)
-                    dir-snaps (mapv #(get-in % [:value :dir-objects]) verifies)
-                    shas (vec (keep #(get-in % [:value :binary-sha256]) verifies))]
-                (cond-> []
-                  (not (apply = gp-snaps)) (conj {:type :rolling-final-gp-divergence})
-                  (not (apply = dir-snaps)) (conj {:type :rolling-final-dir-divergence})
-                  (> (count (set shas)) 1) (conj {:type :rolling-binary-version-divergence :shas (vec (set shas))}))))
+            (concat
+             (for [[k ops] final-gp-by-k
+                   :let [snaps (set (map #(select-keys (:value %) [:found? :seq :sha256 :etag]) ops))]
+                   :when (> (count snaps) 1)]
+               {:type :rolling-final-gp-divergence :key k :observations (vec snaps)})
+             (for [[k ops] final-dir-by-k
+                   :let [snaps (set (map #(select-keys (:value %) [:found? :chunk-ids :seq :length :sha256 :raw-etag]) ops))]
+                   :when (> (count snaps) 1)]
+               {:type :rolling-final-dir-divergence :key k :observations (vec snaps)})
+             (for [nc ok-final-nodes
+                   :let [v (:value nc)]
+                   :when (or (false? (:directory-read-v1 v))
+                             (false? (:directory-write-v1 v)))]
+               {:type :express-capability-missing-post-upgrade
+                :node (:node v) :value v :index (:complete-idx nc)})
+             (let [shas (vec (keep #(get-in % [:value :binary-sha256]) ok-final-nodes))]
+               (when (> (count (set shas)) 1)
+                 [{:type :rolling-binary-version-divergence :shas (vec (set shas))}])))
 
-            errors (vec (concat leak-errs http-500-errs premature-dir-errs rollback-errs
-                                downgrade-errs gp-cas-errs gp-read-errs
-                                final-durability-errs final-div-errs))
+            errors (vec (concat leak-errs final-probe-errs http-500-errs premature-dir-errs
+                                rollback-errs downgrade-errs corrupt-errs gp-cas-errs
+                                gp-read-errs dir-fence-errs final-durability-errs final-div-errs))
+            valid-downgrades (filterv #(true? (get-in % [:value :downgrade-refused?])) downgrades)
             has-coverage? (and (pos? (count ok-gp-commits))
                                (pos? (count ok-dir-writes))
-                               (pos? (count downgrades))
-                               (pos? (count verifies)))]
+                               (pos? (count valid-downgrades))
+                               (pos? (count ok-final-gp))
+                               (pos? (count ok-final-dir))
+                               (pos? (count ok-final-nodes)))]
         {:valid? (cond
                    (seq errors) false
                    (not has-coverage?) :unknown
@@ -2155,25 +3176,30 @@
          :ok-gp-commits (count ok-gp-commits)
          :ok-dir-writes (count ok-dir-writes)
          :downgrade-probes (count downgrades)
-         :verified-nodes (count verifies)
+         :ok-final-gp-reads (count ok-final-gp)
+         :ok-final-dir-reads (count ok-final-dir)
+         :verified-nodes (count ok-final-nodes)
          :errors errors}))))
 
 (defn express-rolling-workload
   "JEP-05 (`:express-rolling`): rolling upgrade mixing general-purpose CAS and
-  directory bucket writes, pre-activation rollback, and post-activation downgrade
-  refusal."
+  offset-fenced directory bucket writes, real `GET /rustfs/admin/v4/runtime/capabilities`
+  gating, real `rnem/swap-node-binary!` pre-activation rollback & post-activation
+  downgrade refusal, and honest single-request per-key post-recovery verification."
   [opts]
   (let [zone-id (express-zone-id opts)
         gp-bucket (str (:bucket opts "jepsen") "-gp")
         dir-bucket (express-bucket-name opts zone-id)
-        state (atom {:activated? false :gp-keys #{} :dir-keys #{} :dir-seq {}})
-        gp-commit-gen (fn [_ _] {:type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}})
-        gp-read-gen (fn [_ _] {:type :invoke :f :gp-cas-read :value {:key "jep05-gp-cas-0"}})
-        dir-write-gen (fn [_ _] {:type :invoke :f :dir-write :value {:key "jep05-dir-0"}})]
+        state (atom {:activated? false :gp-keys #{rolling-gp-key} :dir-keys #{rolling-dir-key}
+                     :dir-live {} :dir-chunk-seq 0 :staged-nodes (atom #{})})
+        gp-commit-gen (fn [_ _] {:type :invoke :f :gp-cas-commit :value {:key rolling-gp-key}})
+        gp-read-gen (fn [_ _] {:type :invoke :f :gp-cas-read :value {:key rolling-gp-key}})
+        dir-write-gen (fn [_ _] {:type :invoke :f :dir-write :value {:key rolling-dir-key}})]
     {:client (ExpressRollingClient. nil nil nil gp-bucket dir-bucket zone-id nil nil state)
+     :db-env (express-db-env opts)
      :warmup-generator (gen/phases
                         (gen/each-node (gen/once {:type :invoke :f :record-node-versions :value {:phase :pre-upgrade}}))
-                        (gen/once {:type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}))
+                        (gen/once {:type :invoke :f :gp-cas-commit :value {:key rolling-gp-key}}))
      :generator (gen/phases
                  (gen/time-limit (max 5 (quot (long (:time-limit opts 180)) 4))
                                  (gen/mix [gp-commit-gen gp-read-gen]))
@@ -2182,7 +3208,9 @@
                  (gen/mix [gp-commit-gen gp-read-gen dir-write-gen dir-write-gen]))
      :final-generator (gen/phases
                        (gen/once {:type :invoke :f :post-activation-downgrade})
-                       (gen/each-node (gen/once {:type :invoke :f :rolling-final-verify})))
+                       (gen/each-node (gen/once {:type :invoke :f :rolling-final-node-check}))
+                       (gen/each-node (gen/once {:type :invoke :f :rolling-final-gp-read :value {:key rolling-gp-key}}))
+                       (gen/each-node (gen/once {:type :invoke :f :rolling-final-dir-read :value {:key rolling-dir-key}})))
      :checker (express-rolling-checker)}))
 
 ;; ===========================================================================
@@ -2594,7 +3622,9 @@
                                :possible-failed-delete-mutation? (boolean failed-del?)
                                :op (:op knossos-res)
                                :last-op (:last-op knossos-res)}]))
-            final-reads (filterv #(and (= :ok (:type %)) (= :mixed-final-read (:f %))) hist)
+            all-final-reads (paired-ops-by-f hist #{:mixed-final-read})
+            final-probe-errs (failed-final-probe-errors all-final-reads)
+            final-reads (filterv #(= :ok (:type %)) all-final-reads)
             final-div-errs
             (for [[k ops] (group-by #(get-in % [:value :key])
                                     (remove #(rcheck/corrupt-payload? (:value %)) final-reads))
@@ -2603,8 +3633,8 @@
               {:type :cross-node-mixed-divergence :key k :observations (vec obs)})
             ok-creates (count (filter #(and (= :ok (:type %)) (= :mixed-create (:f %))) hist))
             ok-reads (count (filter #(and (= :ok (:type %)) (#{:mixed-read :mixed-final-read} (:f %))) hist))
-            errors (vec (concat leak-errs corrupt-errs knossos-errs final-div-errs))
-            has-coverage? (and (pos? ok-creates) (pos? ok-reads))]
+            errors (vec (concat leak-errs corrupt-errs knossos-errs final-probe-errs final-div-errs))
+            has-coverage? (and (pos? ok-creates) (pos? ok-reads) (pos? (count final-reads)))]
         {:valid? (cond
                    (seq errors) false
                    (not has-coverage?) :unknown
@@ -2612,6 +3642,7 @@
                    :else true)
          :ok-creates ok-creates
          :ok-reads ok-reads
+         :ok-final-reads (count final-reads)
          :linearizable knossos-res
          :errors errors}))))
 
@@ -2644,6 +3675,7 @@
                    {:type :invoke :f :mixed-read
                     :value {:key (rand-nth [mixed-key-1 mixed-key-2])}})]
     {:client (ExpressMixedClient. nil bucket zone-id nil state mixed-key-1 mixed-key-2)
+     :db-env (express-db-env opts)
      :warmup-generator (gen/once {:type :invoke :f :mixed-create
                                   :value {:key mixed-key-1 :object-id "oid-0" :if-none-match "*"}})
      :generator (gen/mix [create-gen append-gen append-gen rename-gen cond-del-gen read-gen])

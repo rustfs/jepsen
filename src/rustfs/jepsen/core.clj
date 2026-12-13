@@ -56,7 +56,8 @@
 (def ^:private expand-from-single-pool-workloads
   #{:expansion-decommission-all-features
     :expansion-rebalance-all-features
-    :expansion-gate})
+    :expansion-gate
+    :express-zone})
 
 (def cli-workloads
   "All workloads accepted by `-w / --workload`, including `:bulk-delete-windowed-s3c1307`
@@ -278,6 +279,24 @@
 
    [nil "--express-domain DOMAIN" "Domain suffix for S3 Express virtual-host and regional control endpoints."
     :default "amazonaws.com"]
+
+   [nil "--express-account-id ID" "AWS account ID for S3 Express directory bucket ARNs and RUSTFS_ACCOUNT_ID."
+    :default "123456789012"]
+
+   [nil "--express-refresh-margin-sec SEC" "Auto-refresh proactive margin in seconds before S3 Express session expiration."
+    :default 30
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--express-min-renewals N" "Minimum number of auto-refresh session renewals required by JEP-03 express-session-expiry."
+    :default 2
+    :parse-fn #(Long/parseLong %)
+    :validate [#(>= % 0) "Must be non-negative."]]
+
+   [nil "--express-min-duration-sec SEC" "Optional minimum certification duration in seconds enforced by JEP-03 express-session-expiry."
+    :default nil
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
 
    [nil "--site-peer-endpoint URL" "S3 endpoint of a preconfigured site-replication peer, using the test credentials."
     :validate [s3-endpoint? "Use an HTTP or HTTPS endpoint without credentials, query parameters or a path."]]

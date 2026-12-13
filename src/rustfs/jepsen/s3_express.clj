@@ -65,6 +65,7 @@
 
 (def default-domain "amazonaws.com")
 (def default-region "us-east-1")
+(def default-account-id "123456789012")
 (def default-zone-id "use1-az4")
 (def default-foreign-zone-id "use1-az5")
 (def default-session-ttl-ms (* 5 60 1000))
@@ -299,6 +300,17 @@
   ([] (regional-control-host default-region default-domain))
   ([region domain]
    (str "s3express-control." (or region default-region) "." (or domain default-domain))))
+
+(defn express-bucket-arn
+  "Build an AWS S3 Express directory bucket ARN:
+  `arn:aws:s3express:<region>:<account-id>:bucket/<bucket>`."
+  ([bucket]
+   (express-bucket-arn default-region default-account-id bucket))
+  ([region bucket]
+   (express-bucket-arn region default-account-id bucket))
+  ([region account-id bucket]
+   (str "arn:aws:s3express:" (or region default-region) ":"
+        (or account-id default-account-id) ":bucket/" bucket)))
 
 ;; ---------------------------------------------------------------------------
 ;; RFC 3986 Encoding & SigV4 `s3express` Request Signing
@@ -1161,14 +1173,16 @@
                                            source-if-match source-if-none-match
                                            source-if-modified-since source-if-unmodified-since
                                            use-iam? leading-slash-source?]
-                                    :or {leading-slash-source? false}}]
+                                    :or {leading-slash-source? true}}]
   (when (and (some? client-token) (not (valid-client-token? client-token)))
     (throw (ex-info "x-amz-client-token must be 1..64 visible ASCII characters (33..126)."
                     {:client-token-length (count (str client-token))})))
   (let [resolved-zone (or zone-id (:zone-id (parse-directory-bucket bucket)) (:zone-id client))
         host (zonal-host bucket resolved-zone (:region client) (:domain client))
         auth (data-auth-params client bucket resolved-zone use-iam?)
-        encoded-src (let [enc (uri-encode src-key false)]
+        ;; S3 Express RenameObject x-amz-rename-source is key-only (`/<key>`, NEVER `/<bucket>/<key>`).
+        encoded-src (let [clean-key (str/replace (str src-key) #"^/+" "")
+                          enc (uri-encode clean-key false)]
                       (if leading-slash-source? (str "/" enc) enc))
         hdrs (cond-> {"x-amz-rename-source" encoded-src}
                client-token (assoc "x-amz-client-token" client-token)
