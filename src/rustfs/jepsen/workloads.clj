@@ -12,6 +12,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
             [rustfs.jepsen.delete-marker-recovery :as delete-markers]
@@ -863,7 +864,8 @@
          identity-and-encryption-workloads ephyra-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload
+  {:expired-retention-chaos rdm/expired-retention-chaos-workload
+   :expansion-gate expansion/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload
