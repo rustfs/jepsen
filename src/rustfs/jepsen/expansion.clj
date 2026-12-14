@@ -449,6 +449,9 @@
 
       :else [])))
 
+(def ^:private joining-pool-summary
+  #"new pool \d+ \(`[^`]+`\) has only \d+/\d+ reachable drives; all drives must be online before expansion")
+
 (defn classify-preflight-response
   "Classify a `/rustfs/admin/v3/pools/preflight` HTTP response during hot
   expansion (Bug #17):
@@ -470,7 +473,13 @@
         transient-status? (or (nil? status) (contains? #{408 425 502 503 504} status))
         client-error-status? (and (number? status) (<= 400 status 499) (not (#{408 425} status)))
         terminal-texts (filterv #(re-find terminal-preflight-pattern %) texts)
-        bootstrap-texts (filterv #(re-find retryable-bootstrap-preflight-pattern %) texts)
+        ;; RustFS reports the pool total alongside unreachable peers during startup.
+        joining? (and (= 200 status) (true? (get doc "maintenanceActive"))
+                      (false? (get doc "readyForHotReload"))
+                      (some #(re-find #"^peer `[^`]+` is unreachable for hot-reload" %) texts))
+        bootstrap-texts (filterv #(or (re-find retryable-bootstrap-preflight-pattern %)
+                                      (and joining? (re-matches joining-pool-summary %)))
+                                 texts)
         mixed-non-retryable? (and (seq bootstrap-texts) (< (count bootstrap-texts) (count texts)))]
     (cond
       (and (= 200 status) (map? doc)
@@ -3219,11 +3228,15 @@
 (defn rejected-by-policy? [scenario text]
   (boolean (and (string? text) (re-find (rejection-pattern scenario) text))))
 
+(def ^:private maintenance-precondition-error
+  #"(?:<\?xml [^>]*\?>\s*)?<Error>\s*<Code>PreconditionFailed</Code>\s*<Message>([^<]+)</Message>\s*</Error>")
+
 (defn evaluate-hot-rejection
   "Pure validator for negative hot-expansion policy rejection (`hot-reject!`).
   Decodes diagnostic JSON bodies independently of HTTP status so 400/409/422
   JSON responses from `/pools/config/check`, `/pools/preflight`, and
-  `/pools/maintenance/exit` are validated without dropping structured errors."
+  `/pools/maintenance/exit` retain structured errors. A 412 on exit must name
+  the policy violation in a PreconditionFailed XML message."
   [scenario check preflight apply-response]
   (let [drift? (drift-scenario? scenario)
         check-doc (admin/parse-json-body check)
@@ -3264,9 +3277,13 @@
                  (rejected-by-policy? scenario preflight-text)
                  (rejected-by-policy? scenario (:body preflight))))
         apply-rejected?
-        (and (#{400 409 422} apply-status)
-             (or (rejected-by-policy? scenario apply-text)
-                 (rejected-by-policy? scenario (:body apply-response))))]
+        (if (= 412 apply-status)
+          (and (string? (:body apply-response))
+               (rejected-by-policy? scenario
+                                    (second (re-matches maintenance-precondition-error (str/trim (:body apply-response))))))
+          (and (#{400 409 422} apply-status)
+               (or (rejected-by-policy? scenario apply-text)
+                   (rejected-by-policy? scenario (:body apply-response)))))]
     {:valid? (boolean (and (or drift? check-rejected?)
                            preflight-rejected?
                            apply-rejected?))
