@@ -524,6 +524,17 @@
       (is (= :ready (:state cls)))
       (is (false? (:retryable? cls)))))
 
+  (testing "the new-pool reachability summary can accompany a transient peer failure"
+    (let [summary "new pool 1 (`http://n2:9000/d{1...2}`) has only 0/2 reachable drives; all drives must be online before expansion"
+          classify (fn [other]
+                     (expansion/classify-preflight-response
+                      {:status 200 :body (str "{\"maintenanceActive\":true,\"readyForHotReload\":false,\"errors\":[\""
+                                              other "\",\"" summary "\"]}")}))]
+      (is (= :retryable-bootstrap (:state (classify "peer `n2:9000` is unreachable for hot-reload"))))
+      (is (= :terminal-error (:state (classify summary))))
+      (is (= :terminal-error (:state (classify "foreign deployment ID"))))
+      (is (= :terminal-error (:state (classify "unrecognized disk error"))))))
+
   (testing "mid-init standby candidate pool format bootstrap errors classify as retryable"
     (doseq [resp [{:status 200
                    :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"standby candidate pool format.json not initialized yet\"]}"}
@@ -1523,6 +1534,18 @@
                {:status 503
                 :body "{\"readyForHotReload\":true,\"maintenanceActive\":true}"})]
       (is (not= :ready (:state cls)))))
+
+  (testing "maintenance exit must reject the selected topology, even on HTTP 412"
+    (let [check {:status 200 :body "{\"valid\":false,\"errors\":[\"erasure stripe width mismatch\"]}"}
+          preflight {:status 200 :body "{\"ready\":false,\"readyForHotReload\":false}"}
+          valid? (fn [body]
+                   (:valid? (expansion/evaluate-hot-rejection :mixed-width check preflight {:status 412 :body body})))
+          error "<Error><Code>PreconditionFailed</Code><Message>erasure stripe width mismatch</Message></Error>"]
+      (is (valid? (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" error)))
+      (is (not (valid? "erasure stripe width mismatch")))
+      (is (not (valid? (str error "trailing garbage"))))
+      (is (not (valid? "<Error><Code>PreconditionFailed</Code><Message>maintenance inactive</Message></Error>")))
+      (is (not (valid? "<Error><Code>InternalError</Code><Message>erasure stripe width mismatch</Message></Error>")))))
 
   (testing "evaluate-hot-rejection validates both HTTP 200 and HTTP 400/409/422 JSON rejection bodies"
     ;; Non-drift (:mixed-width) with HTTP 400/409/422 JSON bodies
