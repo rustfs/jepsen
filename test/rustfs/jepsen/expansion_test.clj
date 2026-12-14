@@ -77,6 +77,28 @@
                 "http://n2:9000/var/lib/rustfs/data{1...4}")
            (topo/volumes-arg ["n1" "n2"] :1x4 9000 2)))))
 
+(deftest cold-append-keeps-readiness-separate-from-hot-cutovers
+  (let [test {:topology :1x2 :s3-port 9000 :nodes ["n1" "n2"]
+              :expansion-scenario :append :expansion-mode :cold
+              :active-pools-atom (atom 1) :active-expansion-nodes (atom ["n1"])}
+        readiness (sorted-map "n1" nil "n2" nil)]
+    ;; c/on-nodes returns a sorted map keyed by node names, not reload keywords.
+    (with-redefs [expansion/stop! (constantly nil)
+                  db/stage-expansion-config! (constantly nil)
+                  expansion/boot! (constantly nil)
+                  expansion/ready! (constantly readiness)
+                  expansion/evidence! (fn [_ _ _ nodes & _]
+                                        {:formats {} :processes {"n1" (count nodes)}})
+                  expansion/versioned-evidence! (constantly :verified)]
+      (let [result (#'expansion/append! (atom []) test nil (atom {}))]
+        (is (= [{:readiness readiness}] (:stage-reloads result)))
+        (is (empty? (:cutovers result)))
+        (is (empty? (:scanner-rebinds result)))
+        (is (= :verified (:objects result))))
+      (with-redefs [expansion/ready! (fn [& _] (throw (ex-info "node not ready" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"node not ready"
+                              (#'expansion/append! (atom []) test nil (atom {}))))))))
+
 (deftest multi-set-and-variable-shape-geometry-and-formats
   (testing "geometry-valid? accepts 4x4 (1x16) + 4x8 (2x16) and rejects setCount/endpointCount mismatches"
     (let [volumes "http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...8}:9000/var/lib/rustfs/data{1...8}"

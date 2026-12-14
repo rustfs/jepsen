@@ -2696,7 +2696,7 @@
   (reset! (:active-pools-atom test) (count (volumes-vector after)))
   (reset! (:active-expansion-nodes test) target-nodes)
   (boot! test target-nodes)
-  (ready! test target-nodes))
+  {:readiness (ready! test target-nodes)})
 
 (defn- seeds! [test]
   (let [conn (start-client test (first (:nodes test)))
