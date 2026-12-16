@@ -212,6 +212,9 @@
    [nil "--verify-http1-etag" "Probe exact HTTP/1.0 UploadPart ETag spelling on every recovered multipart coordinator."
     :default false]
 
+   [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
+    :default false]
+
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 

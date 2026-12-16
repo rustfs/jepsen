@@ -576,6 +576,27 @@
 ;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
 ;; ---------------------------------------------------------------------------
 
+(defn- multipart-http-counts!
+  [test peer]
+  (let [timeout-ms (:request-timeout-ms test 5000)
+        http (admin/make-http-client timeout-ms)]
+    (try
+      (let [response (admin/admin-request!
+                      {:http http :endpoint (topo/endpoint-url peer (:s3-port test))
+                       :access-key (:access-key test) :secret-key (:secret-key test)
+                       :path "/rustfs/admin/v3/realtime?n=1&types=512" :timeout-ms timeout-ms})
+            doc (admin/response-json response)
+            rows (get-in doc ["aggregated" "http" "requests"])]
+        (when-not (and (= [] (get doc "errors")) (vector? rows))
+          (throw (ex-info "Multipart coordinator omitted HTTP metrics" {:peer peer :status (:status response)})))
+        (mapv (fn [operation]
+                (reduce + 0 (for [row rows
+                                  :when (= ["POST" "2xx" operation]
+                                           (mapv row ["method" "outcome" "operation"]))]
+                              (get row "total"))))
+              ["s3:CompleteMultipartUpload" "unknown"]))
+      (finally (admin/close-http-client! http)))))
+
 (defn- verify-http10-etag!
   [conn bucket test node]
   (let [nodes (vec (distinct (:nodes test)))
@@ -596,8 +617,16 @@
                                              :secret-key (:secret-key test)
                                              :timeout-ms (:request-timeout-ms test 5000)
                                              :bucket bucket :key key :upload-id upload-id :body body})]
-            (s3/complete-multipart! peer-conn bucket key upload-id [part])
-            (vreset! completed? true)
+            (let [checking? (:verify-multipart-http-metrics test)
+                  before (when checking? (multipart-http-counts! test peer))]
+              (s3/complete-multipart! peer-conn bucket key upload-id [part])
+              (vreset! completed? true)
+              (when checking?
+                (let [after (multipart-http-counts! test peer)
+                      [complete unknown] (mapv - after before)]
+                  (when-not (and (== 1 complete) (zero? unknown))
+                    (throw (ex-info "Multipart coordinator misattributed the successful completion"
+                                    {:peer peer :before before :after after}))))))
             (let [{:keys [status sha256]} (s3/get-object! conn bucket key)]
               (when-not (and (= 200 status) (= (s3/sha256-hex body) sha256))
                 (throw (ex-info "Completed HTTP/1.0 multipart probe has unexpected content"
@@ -707,7 +736,7 @@
 
 (defn multipart-workload
   [opts]
-  (let [verify-etag? (:verify-http1-etag opts)
+  (let [verify-etag? (or (:verify-http1-etag opts) (:verify-multipart-http-metrics opts))
         nodes (:nodes opts)
         _ (when (and verify-etag? (< (count (distinct nodes)) 2))
             (throw (ex-info "The HTTP/1.0 ETag multipart probe requires at least two nodes" {})))
