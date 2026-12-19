@@ -201,4 +201,15 @@ The first node receives all retention updates and the ordinary PUT. The other th
 
 ### Historical delete metadata regression
 
-On a disposable four-node EC 12+4 fixture for [rustfs/rustfs#10308](https://github.com/rustfs/rustfs/issues/10308), provide four S3 node URLs in `JEPSEN_DELETE_METADATA_ENDPOINTS` and the dedicated fixture bucket name, prefixed `jepsen-delete-residue-`, in `JEPSEN_DELETE_METADATA_BUCKET`. The preloaded `split-live-marker` and `inline-legacy-backups` objects represent the two reported states. Set the test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.historical-delete-metadata-test`. Every node must return the expected HEAD status before and after two DELETE attempts per key, and both DELETE attempts must return S3 `503 ServiceUnavailable`. The case does not create the disk fixture. Without the fixture inputs, only the checker unit assertions run.
+For [rustfs/rustfs#10308](https://github.com/rustfs/rustfs/issues/10308), use a disposable four-node EC 12+4 cluster with all drives online, a never-versioned bucket, and no bucket Object Lock. Set `JEPSEN_DELETE_METADATA_ENDPOINTS` to four distinct comma-separated S3 node URLs and `JEPSEN_DELETE_METADATA_BUCKET` to a dedicated bucket named `jepsen-delete-residue-<suffix>`. Set test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+
+Preload and verify these keys offline before each run. Use a single unprotected null generation except for the protected backups in the last row.
+
+| Key | Disk fixture | Initial HEAD | Each DELETE |
+| --- | --- | --- | --- |
+| `split-live-marker` | 11 matching external objects, one newer canonical null marker for the current bucket incarnation with its residual shard, four missing | 503 | 204 |
+| `inline-no-backups` | 10 matching inline objects, six missing | 404 | 204 |
+| `inline-matching-backups` | Same inline split with matching per-drive rollback backups on two live and all six missing drives | 404 | 204 |
+| `inline-legacy-backups` | Same backup layout with legal hold enabled in backup metadata | 404 | 503 ServiceUnavailable |
+
+Run `lein test rustfs.jepsen.historical-delete-metadata-test`. For each key, the test checks all peers before the first DELETE, rotates writes through the four peers twice and checks HEAD 404 and GET 404 NoSuchKey on every peer after each attempt. The test checks client-visible outcomes only. It cannot distinguish an absent inline fixture from a sub-quorum object by HEAD or verify physical cleanup. Without the endpoints, only checker assertions run.
