@@ -647,6 +647,63 @@
                   (throw cleanup)))))))
       (finally (s3/close-client! peer-conn)))))
 
+(defn- upload-multipart-parts!
+  "Create a multipart upload, verify ListParts returns empty before any part is
+  uploaded (#10678), upload the first part and verify ListParts reports it,
+  then upload the second part."
+  [conn bucket key {:keys [seed part1-size part2-size reverse-order?]} stage-atom upload-id-atom]
+  (let [p1 (s3/multipart-part-bytes seed 1 part1-size)
+        p2 (s3/multipart-part-bytes seed 2 part2-size)
+        [first-num first-bytes second-num second-bytes] (if reverse-order?
+                                                          [2 p2 1 p1]
+                                                          [1 p1 2 p2])]
+    (reset! stage-atom :create-multipart)
+    (let [uid (s3/create-multipart-upload! conn bucket key)]
+      (reset! upload-id-atom uid)
+      (reset! stage-atom :empty-list-parts)
+      (let [empty-parts (s3/list-parts! conn bucket key uid)]
+        (when (seq empty-parts)
+          (throw (ex-info "Empty multipart upload unexpectedly returned parts"
+                          {:key key :upload-id uid :parts empty-parts}))))
+      ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
+      (reset! stage-atom :upload-first-part)
+      (let [first-part (s3/upload-part! conn bucket key uid first-num first-bytes)]
+        (reset! stage-atom :first-part-list-parts)
+        (let [listed-parts (s3/list-parts! conn bucket key uid)
+              listed (first listed-parts)
+              expected-etag (s3/normalize-etag (:etag first-part))]
+          (when-not (and (= 1 (count listed-parts))
+                         (= first-num (:part-number listed))
+                         (= expected-etag (:etag listed))
+                         (or (nil? (:size listed))
+                             (= (alength first-bytes) (:size listed))))
+            (throw (ex-info "ListParts after first UploadPart did not match uploaded part"
+                            {:key key :upload-id uid :expected-part first-num
+                             :expected-etag expected-etag :expected-size (alength first-bytes)
+                             :parts listed-parts}))))
+        (reset! stage-atom :upload-second-part)
+        (let [second-part (s3/upload-part! conn bucket key uid second-num second-bytes)]
+          {:upload-id uid
+           :parts (if reverse-order? [second-part first-part] [first-part second-part])})))))
+
+(defn- multipart-op-error
+  [conn bucket op node upload-id stage terminal-stage ^Throwable e]
+  (let [{:keys [class status code message]} (s3/classify-exception e)
+        terminal? (= stage terminal-stage)
+        key (get-in op [:value :key])]
+    ;; Abort only when CompleteMultipartUpload was not attempted, or
+    ;; when it was definitely rejected. An indeterminate complete may
+    ;; already be the visible object; aborting it races the commit.
+    (when (and upload-id
+               (or (not terminal?)
+                   (and (= :complete-multipart terminal-stage)
+                        (#{:definite-fail :precondition :not-found} class))))
+      (try (s3/abort-multipart! conn bucket key upload-id) (catch Throwable _)))
+    (if terminal?
+      (assoc (handle-write-err op e) :coordinator node :stage stage)
+      (assoc op :type :fail :coordinator node :stage stage
+             :error [:multipart-before-complete class status code message]))))
+
 (defrecord MultipartClient [conn bucket node]
   client/Client
   (open! [this test node]
@@ -671,54 +728,33 @@
                             suppressed (assoc :suppressed-errors (mapv ex-message suppressed)))))))
 
       :complete-multipart
-      (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)
+      (let [key (get-in op [:value :key])
             upload-id (atom nil)
-            complete-attempted? (atom false)]
+            stage (atom :create-multipart)]
         (try
-          (let [uid (s3/create-multipart! conn bucket key)
-                _ (reset! upload-id uid)
-                ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
-                [r1 r2] (if reverse-order?
-                          (let [u2 (s3/upload-part! conn bucket key uid 2 p2)
-                                u1 (s3/upload-part! conn bucket key uid 1 p1)]
-                            [u1 u2])
-                          [(s3/upload-part! conn bucket key uid 1 p1)
-                           (s3/upload-part! conn bucket key uid 2 p2)])]
-            (reset! complete-attempted? true)
-            (let [res (s3/complete-multipart! conn bucket key uid [r1 r2])]
-              (assoc op :type :ok :value (merge (:value op) res))))
+          (let [{:keys [upload-id parts]} (upload-multipart-parts! conn bucket key (:value op) stage upload-id)]
+            (reset! stage :complete-multipart)
+            (let [res (s3/complete-multipart! conn bucket key upload-id parts)]
+              (assoc op :type :ok :coordinator node
+                     :value (merge (:value op) res {:empty-parts-count 0 :first-part-list-count 1}))))
           (catch Throwable e
-            (let [classified (s3/classify-exception e)
-                  cls (:class classified)]
-              ;; Abort only when CompleteMultipartUpload was not attempted, or
-              ;; when it was definitely rejected. An indeterminate complete may
-              ;; already be the visible object; aborting it races the commit.
-              (when (and @upload-id
-                         (or (not @complete-attempted?)
-                             (#{:definite-fail :precondition :not-found} cls)))
-                (try (s3/abort-multipart! conn bucket key @upload-id) (catch Throwable _)))
-              (if @complete-attempted?
-                (handle-write-err op e)
-                (assoc op :type :fail :error [:multipart-before-complete cls
-                                              (:status classified) (:code classified)
-                                              (:message classified)]))))))
+            (multipart-op-error conn bucket op node @upload-id @stage :complete-multipart e))))
 
       :abort-multipart
       ;; Upload real parts (targeting a live key!) then explicitly AbortMultipartUpload
       ;; to verify aborted assemblies never become visible and never clobber existing data.
-      (let [{:keys [key seed part1-size part2-size]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)]
+      (let [key (get-in op [:value :key])
+            upload-id (atom nil)
+            stage (atom :create-multipart)]
         (try
-          (let [uid (s3/create-multipart! conn bucket key)]
-            (s3/upload-part! conn bucket key uid 1 p1)
-            (s3/upload-part! conn bucket key uid 2 p2)
-            (s3/abort-multipart! conn bucket key uid)
-            (assoc op :type :ok :value (assoc (:value op) :upload-id uid :aborted? true)))
+          (let [{:keys [upload-id]} (upload-multipart-parts! conn bucket key (:value op) stage upload-id)]
+            (reset! stage :abort-multipart)
+            (s3/abort-multipart! conn bucket key upload-id)
+            (assoc op :type :ok :coordinator node
+                   :value (assoc (:value op) :upload-id upload-id :aborted? true
+                                 :empty-parts-count 0 :first-part-list-count 1)))
           (catch Throwable e
-            (handle-write-err op e))))
+            (multipart-op-error conn bucket op node @upload-id @stage :abort-multipart e))))
 
       (:get-object :final-get)
       (let [k (get-in op [:value :key])]
@@ -740,6 +776,10 @@
         nodes (:nodes opts)
         _ (when (and verify-etag? (< (count (distinct nodes)) 2))
             (throw (ex-info "The HTTP/1.0 ETag multipart probe requires at least two nodes" {})))
+        require-degraded? (or (:verify-degraded-empty-list-parts opts)
+                              (and (= #{:kill} (:faults opts))
+                                   (= [:one] (:kill-targets opts [:one]))
+                                   (>= (count (distinct nodes)) 3)))
         key-count (:key-count opts 3)
         seq-id (atom 0)
         ;; S3 and RustFS require every non-final part to be at least 5 MiB.
@@ -769,7 +809,9 @@
         final-gen (map (fn [i]
                          (gen/each-node
                           (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
-                       (range key-count))]
+                       (range key-count))
+        mp-checker (rcheck/multipart-checker
+                    {:require-degraded-empty-list-parts? require-degraded?})]
     {:client (MultipartClient. nil (:bucket opts) nil)
      :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
      :final-generator (if verify-etag?
@@ -777,9 +819,9 @@
                                     (gen/each-node (gen/once {:type :invoke :f :verify-http1-etag})))
                         final-gen)
      :checker (if verify-etag?
-                (checker/compose {:multipart (rcheck/multipart-checker)
+                (checker/compose {:multipart mp-checker
                                   :http1-etag (rcheck/multipart-http10-etag-checker nodes)})
-                (rcheck/multipart-checker))}))
+                mp-checker)}))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload

@@ -556,3 +556,98 @@
                  (core/rustfs-test (assoc opts :concurrency 3))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (core/rustfs-test (assoc opts :request-timeout-ms 5000))))))
+
+(deftest multipart-checker-degraded-empty-list-parts-regression-10678
+  (let [chk (rcheck/multipart-checker)
+        strict-chk (rcheck/multipart-checker {:require-degraded-empty-list-parts? true})
+        kill-one {:process :nemesis :type :info :f :kill :value :one}
+        killed-n4 {:process :nemesis :type :info :f :kill :value {"n4" :killed}}
+        start-all {:process :nemesis :type :info :f :start :value :all}
+        started-n4 {:process :nemesis :type :info :f :start :value {"n4" :started}}
+        ok-complete [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                     {:process 0 :type :ok :f :complete-multipart :coordinator "n1"
+                      :value {:key "mp-0" :expected-sha256 "fullhash"
+                              :empty-parts-count 0 :first-part-list-count 1}}]
+        ok-abort [{:process 1 :type :invoke :f :abort-multipart :value {:key "mp-0" :expected-sha256 "aborted"}}
+                  {:process 1 :type :ok :f :abort-multipart :coordinator "n2"
+                   :value {:key "mp-0" :expected-sha256 "aborted" :aborted? true
+                           :empty-parts-count 0 :first-part-list-count 1}}]
+        final-get {:process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}
+        fail-503-empty (fn [f]
+                         [{:process 0 :type :invoke :f f :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                          {:process 0 :type :fail :f f :coordinator "n1" :stage :empty-list-parts
+                           :value {:key "mp-0" :expected-sha256 "fullhash"}
+                           :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "unavailable"]}])]
+    (testing "accepts 200 empty ListParts -> UploadPart -> 1-part ListParts -> complete/abort under single-node outage"
+      (let [hist (mk-history (concat [kill-one killed-n4] ok-complete ok-abort [start-all started-n4 final-get]))
+            res (checker/check strict-chk nil hist {})]
+        (is (true? (:valid? res)))
+        (is (= 2 (:empty-list-parts-ok res)))
+        (is (= 2 (:degraded-empty-list-parts-ok res)))
+        (is (= 2 (:first-part-list-parts-ok res)))))
+
+    (testing "rejects 503 ServiceUnavailable on empty ListParts under single-node kill or drive fault"
+      (doseq [f [:complete-multipart :abort-multipart]]
+        (let [hist (mk-history (concat [kill-one killed-n4]
+                                       (fail-503-empty f)
+                                       [start-all started-n4]
+                                       ok-complete
+                                       [final-get]))
+              res (checker/check chk nil hist {})]
+          (is (false? (:valid? res)))
+          (is (= :degraded-empty-list-parts-503 (-> res :errors first :type)))))
+      (let [drive-hist (mk-history (concat [{:process :nemesis :type :info :f :fail-drive :value {:node "n4" :dir "/data1"}}]
+                                           (fail-503-empty :complete-multipart)
+                                           [{:process :nemesis :type :info :f :restore-drive :value [["n4" "/data1"]]}]
+                                           ok-complete
+                                           [final-get]))
+            res (checker/check chk nil drive-hist {})]
+        (is (false? (:valid? res)))
+        (is (= :degraded-empty-list-parts-503 (-> res :errors first :type)))))
+
+    (testing "rejects unexpected non-empty initial parts and failed post-first-part ListParts"
+      (let [nonempty (mk-history (concat [kill-one killed-n4
+                                          {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                          {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                                           :value {:key "mp-0"}
+                                           :error [:multipart-before-complete :indeterminate nil "ExceptionInfo" "non-empty"]}
+                                          start-all started-n4]
+                                         ok-complete
+                                         [final-get]))
+            first-part-fail (mk-history (concat [kill-one killed-n4
+                                                 {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                                 {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :first-part-list-parts
+                                                  :value {:key "mp-0"}
+                                                  :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "busy"]}
+                                                 start-all started-n4]
+                                                ok-complete
+                                                [final-get]))]
+        (is (= :unexpected-nonempty-list-parts (-> (checker/check chk nil nonempty {}) :errors first :type)))
+        (is (= :first-part-list-parts-failed (-> (checker/check chk nil first-part-fail {}) :errors first :type)))))
+
+    (testing "allows ConnectException on the killed node and 503 during quorum-breaking faults"
+      (let [down-conn-err [{:process 3 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                           {:process 3 :type :fail :f :complete-multipart :coordinator "n4" :stage :empty-list-parts
+                            :value {:key "mp-0"}
+                            :error [:multipart-before-complete :definite-fail nil "SdkClientException" "Connection refused"]}]
+            part-hist (mk-history (concat [{:process :nemesis :type :info :f :start-partition :value :random-halves}
+                                           {:process :nemesis :type :info :f :start-partition :value [:halves]}]
+                                          (fail-503-empty :complete-multipart)
+                                          [{:process :nemesis :type :info :f :stop-partition :value nil}
+                                           {:process :nemesis :type :info :f :stop-partition :value :network-healed}]
+                                          ok-complete
+                                          [final-get]))
+            two-killed (mk-history (concat [{:process :nemesis :type :info :f :kill :value {"n3" :killed "n4" :killed}}]
+                                           (fail-503-empty :complete-multipart)
+                                           [{:process :nemesis :type :info :f :start :value {"n3" :started "n4" :started}}]
+                                           ok-complete
+                                           [final-get]))
+            conn-hist (mk-history (concat [kill-one killed-n4] down-conn-err ok-complete [start-all started-n4 final-get]))]
+        (is (true? (:valid? (checker/check chk nil part-hist {}))))
+        (is (true? (:valid? (checker/check chk nil two-killed {}))))
+        (is (true? (:valid? (checker/check strict-chk nil conn-hist {}))))))
+
+    (testing "single-node kill multipart workload requires a degraded empty ListParts observation"
+      (let [healthy-only (mk-history (concat ok-complete [final-get]))
+            workload (workloads/multipart-workload {:nodes ["n1" "n2" "n3" "n4"] :faults #{:kill} :bucket "b"})]
+        (is (= :unknown (:valid? (checker/check (:checker workload) nil healthy-only {}))))))))

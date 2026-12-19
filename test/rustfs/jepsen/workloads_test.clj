@@ -1,11 +1,14 @@
 (ns rustfs.jepsen.workloads-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [jepsen.client :as client]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
-  (:import [java.nio.charset StandardCharsets]))
+  (:import [java.nio.charset StandardCharsets]
+           [software.amazon.awssdk.awscore.exception AwsErrorDetails]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defrecord ProbePeer [endpoint]
   java.io.Closeable
@@ -105,3 +108,120 @@
                                      {:f :verify-http1-etag :type :invoke})]
           (is (= expected (:type result))))
         (is (= [:metrics :complete :metrics :delete] @events))))))
+
+(defn- s3-503-exception
+  []
+  (-> (S3Exception/builder)
+      (.statusCode 503)
+      (.message "Service Unavailable")
+      (.awsErrorDetails (-> (AwsErrorDetails/builder)
+                            (.errorCode "ServiceUnavailable")
+                            (.errorMessage "Service Unavailable")
+                            (.build)))
+      (.build)))
+
+(deftest multipart-client-exercises-empty-and-single-part-list-parts
+  (doseq [[f reverse-order? expected-first] [[:complete-multipart false 1]
+                                             [:complete-multipart true 2]
+                                             [:abort-multipart false 1]]]
+    (testing (str f " reverse=" reverse-order?)
+      (let [events (atom [])
+            listed-calls (atom 0)
+            client (workloads/->MultipartClient :conn "bucket" :n1)
+            op {:type :invoke
+                :f f
+                :value {:key "mp-0"
+                        :seed 3
+                        :part1-size 64
+                        :part2-size 32
+                        :reverse-order? reverse-order?
+                        :expected-sha256 "expected"}}]
+        (with-redefs [s3/create-multipart-upload! (fn [_ _ k]
+                                                    (swap! events conj [:create k])
+                                                    "uid-1")
+                      s3/upload-part! (fn [_ _ _ uid part-num data]
+                                        (swap! events conj [:upload uid part-num (alength ^bytes data)])
+                                        {:part-number part-num
+                                         :etag (str "\"etag-" part-num "\"")})
+                      s3/list-parts! (fn [_ _ _ uid]
+                                       (let [n (swap! listed-calls inc)
+                                             parts (if (= 1 n)
+                                                     []
+                                                     [{:part-number expected-first
+                                                       :etag (str "etag-" expected-first)
+                                                       :size (if (= 1 expected-first) 64 32)}])]
+                                         (swap! events conj [:list-parts uid (count parts)])
+                                         parts))
+                      s3/complete-multipart! (fn [_ _ _ uid parts]
+                                               (swap! events conj [:complete uid (mapv :part-number parts)])
+                                               {:etag "final-etag" :version-id nil})
+                      s3/abort-multipart! (fn [_ _ _ uid]
+                                            (swap! events conj [:abort uid])
+                                            :aborted)]
+          (let [res (client/invoke! client {} op)]
+            (is (= :ok (:type res)))
+            (is (= :n1 (:coordinator res)))
+            (is (= 0 (get-in res [:value :empty-parts-count])))
+            (is (= 1 (get-in res [:value :first-part-list-count])))
+            (let [expected-second (if reverse-order? 1 2)
+                  expected-first-len (if reverse-order? 32 64)
+                  expected-second-len (if reverse-order? 64 32)
+                  finish (if (= :complete-multipart f)
+                           [:complete "uid-1" [1 2]]
+                           [:abort "uid-1"])]
+              (is (= [[:create "mp-0"]
+                      [:list-parts "uid-1" 0]
+                      [:upload "uid-1" expected-first expected-first-len]
+                      [:list-parts "uid-1" 1]
+                      [:upload "uid-1" expected-second expected-second-len]
+                      finish]
+                     @events)))))))))
+
+(deftest multipart-client-reports-empty-and-single-part-list-parts-failures
+  (let [client (workloads/->MultipartClient :conn "bucket" :n2)
+        base-op {:type :invoke
+                 :value {:key "mp-0" :seed 1 :part1-size 64 :part2-size 32 :reverse-order? false}}]
+    (doseq [f [:complete-multipart :abort-multipart]]
+      (testing (str f " fails with :empty-list-parts on 503 ServiceUnavailable and aborts")
+        (let [aborted (atom [])
+              uploaded? (atom false)]
+          (with-redefs [s3/create-multipart-upload! (constantly "uid-503")
+                        s3/list-parts! (fn [& _] (throw (s3-503-exception)))
+                        s3/upload-part! (fn [& _] (reset! uploaded? true))
+                        s3/abort-multipart! (fn [_ _ _ uid] (swap! aborted conj uid))]
+            (let [res (client/invoke! client {} (assoc base-op :f f))]
+              (is (= :fail (:type res)))
+              (is (= :n2 (:coordinator res)))
+              (is (= :empty-list-parts (:stage res)))
+              (is (= [:multipart-before-complete :indeterminate 503 "ServiceUnavailable"]
+                     (subvec (:error res) 0 4)))
+              (is (str/starts-with? (nth (:error res) 4) "Service Unavailable"))
+              (is (= ["uid-503"] @aborted))
+              (is (false? @uploaded?)))))))
+
+    (testing "unexpected non-empty parts on empty upload fails at :empty-list-parts"
+      (let [aborted (atom [])]
+        (with-redefs [s3/create-multipart-upload! (constantly "uid-nonempty")
+                      s3/list-parts! (constantly [{:part-number 1 :etag "ghost" :size 10}])
+                      s3/abort-multipart! (fn [_ _ _ uid] (swap! aborted conj uid))]
+          (let [res (client/invoke! client {} (assoc base-op :f :complete-multipart))]
+            (is (= :fail (:type res)))
+            (is (= :empty-list-parts (:stage res)))
+            (is (= "ExceptionInfo" (nth (:error res) 3)))
+            (is (= ["uid-nonempty"] @aborted))))))
+
+    (testing "missing or mismatched part after first UploadPart fails at :first-part-list-parts"
+      (let [aborted (atom [])
+            calls (atom 0)]
+        (with-redefs [s3/create-multipart-upload! (constantly "uid-mismatch")
+                      s3/upload-part! (constantly {:part-number 1 :etag "\"etag-1\""})
+                      s3/list-parts! (fn [& _]
+                                       (if (= 1 (swap! calls inc))
+                                         []
+                                         [{:part-number 1 :etag "wrong-etag" :size 64}]))
+                      s3/abort-multipart! (fn [_ _ _ uid] (swap! aborted conj uid))]
+          (let [res (client/invoke! client {} (assoc base-op :f :complete-multipart))]
+            (is (= :fail (:type res)))
+            (is (= :first-part-list-parts (:stage res)))
+            (is (= "ExceptionInfo" (nth (:error res) 3)))
+            (is (= ["uid-mismatch"] @aborted))))))))

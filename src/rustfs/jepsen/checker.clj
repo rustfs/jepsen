@@ -641,89 +641,316 @@
                 history)]
     (into completed (filter #(= :complete-multipart (:f %))) (vals open))))
 
+(def ^:private multipart-quorum-fault-pairs
+  {:start-partition :stop-partition
+   :start-asymmetric-partition :stop-asymmetric-partition
+   :crash-all :restart-all
+   :start-packet :stop-packet
+   :fill-disk :clear-disk-full
+   :slow-disk :restore-slow-disk
+   :corrupt-shard :heal-bitrot
+   :inject-silent-bitrot :check-silent-bitrot
+   :upgrade-node :restore-rolling-upgrade
+   :rollback-node :restore-rolling-upgrade
+   :swap-donor-shard :restore-donor-shard
+   :start-slow-lock-peer :stop-slow-lock-peer
+   :isolate-stale-node :rejoin-stale-node
+   :start-site-wan-partition :stop-site-wan-partition
+   :start-site-wan-clog :stop-site-wan-clog})
+
+(def ^:private multipart-quorum-fault-stops
+  (reduce-kv (fn [acc start-f stop-f]
+               (update acc stop-f (fnil conj #{}) start-f))
+             {}
+             multipart-quorum-fault-pairs))
+
+(def ^:private multipart-node-outage-faults
+  {:kill {:kind :start :state-key :killed :node-status :killed :pending :kill-pending :majority :kill-majority}
+   :start {:kind :stop :state-key :killed :node-status :started :pending :kill-pending :majority :kill-majority}
+   :pause {:kind :start :state-key :paused :node-status :paused :pending :pause-pending :majority :pause-majority}
+   :resume {:kind :stop :state-key :paused :node-status :resumed :pending :pause-pending :majority :pause-majority}})
+
+(defn- advance-node-outage-fault
+  [state value {:keys [kind state-key node-status pending majority]}]
+  (case kind
+    :start
+    (cond
+      (map? value)
+      (-> state
+          (update :quorum-faults disj pending)
+          (update state-key into (for [[n st] value :when (= node-status st)] n)))
+
+      (sequential? value)
+      (update state state-key into value)
+
+      (#{:majority :all} value)
+      (update state :quorum-faults conj majority)
+
+      :else
+      (update state :quorum-faults conj pending))
+
+    :stop
+    (cond
+      (map? value)
+      (-> state
+          (update :quorum-faults disj majority pending)
+          (update state-key #(apply disj % (for [[n st] value :when (= node-status st)] n))))
+
+      (sequential? value)
+      (-> state
+          (update :quorum-faults disj majority pending)
+          (update state-key #(apply disj % value)))
+
+      :else state)))
+
+(defn- advance-multipart-fault-state
+  [state {:keys [f value process]}]
+  (if-let [outage-spec (get multipart-node-outage-faults f)]
+    (advance-node-outage-fault state value outage-spec)
+    (cond
+      (#{:fail-drive :readonly-drive} f)
+      (if (and (map? value) (:node value))
+        (-> state
+            (update :quorum-faults disj :drive-pending)
+            (update :drives conj [(:node value) (:dir value)]))
+        (update state :quorum-faults conj :drive-pending))
+
+      (#{:restore-drive :restore-readonly-drive} f)
+      (cond
+        (sequential? value)
+        (-> state
+            (update :quorum-faults disj :drive-pending)
+            (update :drives #(apply disj % value)))
+
+        (or (some? value) (not= :nemesis process))
+        (-> state
+            (update :quorum-faults disj :drive-pending)
+            (assoc :drives #{}))
+
+        :else state)
+
+      (contains? multipart-quorum-fault-pairs f)
+      (update state :quorum-faults conj f)
+
+      (contains? multipart-quorum-fault-stops f)
+      (if (or (some? value) (not= :nemesis process))
+        (update state :quorum-faults #(apply disj % (get multipart-quorum-fault-stops f)))
+        state)
+
+      :else state)))
+
+(defn- multipart-fault-timeline
+  "Build a per-index fault snapshot vector for `history`."
+  [history]
+  (loop [ops (seq history)
+         state {:killed #{} :paused #{} :drives #{} :quorum-faults #{}}
+         timeline (transient [])]
+    (if-let [op (first ops)]
+      (let [state' (advance-multipart-fault-state state op)
+            unavailable (set/union (:killed state') (:paused state'))
+            degraded (into unavailable (map first) (:drives state'))]
+        (recur (next ops)
+               state'
+               (conj! timeline {:unavailable-nodes unavailable
+                                :degraded-nodes degraded
+                                :quorum-faults (:quorum-faults state')})))
+      (persistent! timeline))))
+
+(defn- multipart-list-parts-ops
+  "Return completed `:complete-multipart` and `:abort-multipart` ops with their vector bounds."
+  [history]
+  (first
+   (reduce (fn [[completed open] [pos {:keys [f process type] :as op}]]
+             (if-not (#{:complete-multipart :abort-multipart} f)
+               [completed open]
+               (case type
+                 :invoke [completed (assoc open process pos)]
+                 (:ok :info :fail)
+                 [(conj completed {:op op
+                                   :start-pos (get open process pos)
+                                   :end-pos pos})
+                  (dissoc open process)]
+                 [completed open])))
+           [[] {}]
+           (map-indexed vector history))))
+
+(defn- multipart-error-status-code
+  [err]
+  (when (vector? err)
+    (if (= :multipart-before-complete (first err))
+      [(nth err 2 nil) (nth err 3 nil)]
+      [(nth err 1 nil) (nth err 2 nil)])))
+
+(defn- inspect-multipart-list-parts
+  [history]
+  (let [timeline (multipart-fault-timeline history)
+        tracked (multipart-list-parts-ops history)]
+    (reduce (fn [acc {:keys [op start-pos end-pos]}]
+              (let [window (subvec timeline start-pos (inc end-pos))
+                    quorum-fault-active? (boolean (some #(seq (:quorum-faults %)) window))
+                    unavailable (apply set/union (map :unavailable-nodes window))
+                    degraded (apply set/union unavailable (map :degraded-nodes window))
+                    single-node-fault? (and (not quorum-fault-active?) (= 1 (count degraded)))
+                    healthy-or-single-node? (and (not quorum-fault-active?) (<= (count degraded) 1))
+                    coordinator (or (:coordinator op)
+                                    (:node op)
+                                    (get-in op [:value :coordinator])
+                                    (get-in op [:value :node]))
+                    coordinator-down? (and coordinator (contains? unavailable coordinator))
+                    stage (:stage op)
+                    idx (:index op end-pos)
+                    key (get-in op [:value :key])]
+                (cond
+                  (and (#{:fail :info} (:type op))
+                       (#{:empty-list-parts :first-part-list-parts} stage))
+                  (let [[status code] (multipart-error-status-code (:error op))
+                        service-unavailable? (or (= 503 status)
+                                                 (contains? #{"ServiceUnavailable" "SlowDown"} code))
+                        client-assertion? (= "ExceptionInfo" code)]
+                    (cond
+                      client-assertion?
+                      (update acc :errors conj
+                              {:type (if (= :empty-list-parts stage)
+                                       :unexpected-nonempty-list-parts
+                                       :first-part-list-parts-mismatch)
+                               :key key :index idx :coordinator coordinator
+                               :error (:error op)})
+
+                      (and healthy-or-single-node? (or (not coordinator-down?) service-unavailable?))
+                      (update acc :errors conj
+                              {:type (cond
+                                       (and (= :empty-list-parts stage) single-node-fault? service-unavailable?)
+                                       :degraded-empty-list-parts-503
+
+                                       (and (= :empty-list-parts stage) service-unavailable?)
+                                       :empty-list-parts-503
+
+                                       (= :empty-list-parts stage)
+                                       :empty-list-parts-failed
+
+                                       :else :first-part-list-parts-failed)
+                               :key key :index idx :coordinator coordinator
+                               :status status :code code
+                               :degraded-nodes (vec (sort degraded))})
+
+                      :else acc))
+
+                  (= :ok (:type op))
+                  (let [empty-cnt (get-in op [:value :empty-parts-count])
+                        first-cnt (get-in op [:value :first-part-list-count])
+                        acc' (cond-> acc
+                               (= 0 empty-cnt) (update :empty-list-parts-ok inc)
+                               (= 1 first-cnt) (update :first-part-list-parts-ok inc)
+                               (and (= 0 empty-cnt) single-node-fault? (not coordinator-down?))
+                               (update :degraded-empty-list-parts-ok inc))]
+                    (cond-> acc'
+                      (and (some? empty-cnt) (not (zero? empty-cnt)))
+                      (update :errors conj {:type :unexpected-nonempty-list-parts
+                                            :key key :index idx :count empty-cnt})
+
+                      (and (some? first-cnt) (not= 1 first-cnt))
+                      (update :errors conj {:type :first-part-list-parts-mismatch
+                                            :key key :index idx :count first-cnt})))
+
+                  :else acc)))
+            {:errors []
+             :empty-list-parts-ok 0
+             :degraded-empty-list-parts-ok 0
+             :first-part-list-parts-ok 0}
+            tracked)))
+
 (defn multipart-checker
   "Verifies that reads expose only complete assemblies submitted for the same
   key, never expose an explicitly aborted upload, never return stale assemblies
-  superseded before the read began, and agree across all nodes post-heal."
-  []
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [ops (multipart-operations history)
-            completes (group-by :key (for [{:keys [f type index start value]} ops
-                                           :when (= :complete-multipart f)]
-                                       {:key (:key value)
-                                        :sha256 (:expected-sha256 value)
-                                        :start start
-                                        :ack (when (= :ok type) index)}))
-            aborted-shas (reduce (fn [acc {:keys [f value]}]
-                                   (if (and (= :abort-multipart f) (:expected-sha256 value))
-                                     (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
-                                     acc))
-                                 {}
-                                 ops)
-            by-assembly (into {} (for [[key uploads] completes]
-                                   [key (group-by :sha256 uploads)]))
-            ack-bounds (into {} (for [[key uploads] completes
-                                      :let [acked (filter :ack uploads)]
-                                      :when (seq acked)]
-                                  [key {:acked acked
-                                        :first-ack (apply min (map :ack acked))
-                                        :last-start (apply max (map :start acked))}]))
-            reads (filter #(#{:get-object :final-get} (:f %)) ops)
-            final-gets (filter #(= :final-get (:f %)) reads)
-            final-keys (set (map #(get-in % [:value :key]) final-gets))
-            missing-keys (vec (sort (remove final-keys (keys ack-bounds))))
-            read-errors
-            (for [{:keys [f index value start]} reads
-                  :let [{:keys [key found? sha256]} value
-                        {:keys [acked first-ack last-start]} (get ack-bounds key)
-                        ;; Real-time freshness bound: even for mid-run :get-object,
-                        ;; any acknowledged complete finishing strictly before this
-                        ;; read started rules out assemblies that finished earlier.
-                        prior-acked (filter #(< (:ack %) start) acked)
-                        cutoff (if (= :final-get f)
-                                 last-start
-                                 (when (seq prior-acked)
-                                   (apply max (map :start prior-acked))))
-                        visible? (fn [{:keys [start ack]}]
-                                   (and (< start index)
-                                        (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
-                        aborted-hit? (and found?
-                                          (contains? (get aborted-shas key) sha256)
-                                          (not-any? visible? (get-in by-assembly [key sha256])))
-                        error (cond
-                                (and first-ack (< first-ack start) (not found?))
-                                :lost-completed-multipart
+  superseded before the read began, agree across all nodes post-heal, and
+  keep ListParts available on empty and single-part uploads under single-node faults."
+  ([] (multipart-checker {}))
+  ([{:keys [require-degraded-empty-list-parts?] :or {require-degraded-empty-list-parts? false}}]
+   (reify checker/Checker
+     (check [_ _test history _opts]
+       (let [ops (multipart-operations history)
+             completes (group-by :key (for [{:keys [f type index start value]} ops
+                                            :when (= :complete-multipart f)]
+                                        {:key (:key value)
+                                         :sha256 (:expected-sha256 value)
+                                         :start start
+                                         :ack (when (= :ok type) index)}))
+             aborted-shas (reduce (fn [acc {:keys [f value]}]
+                                    (if (and (= :abort-multipart f) (:expected-sha256 value))
+                                      (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
+                                      acc))
+                                  {}
+                                  ops)
+             by-assembly (into {} (for [[key uploads] completes]
+                                    [key (group-by :sha256 uploads)]))
+             ack-bounds (into {} (for [[key uploads] completes
+                                       :let [acked (filter :ack uploads)]
+                                       :when (seq acked)]
+                                   [key {:acked acked
+                                         :first-ack (apply min (map :ack acked))
+                                         :last-start (apply max (map :start acked))}]))
+             reads (filter #(#{:get-object :final-get} (:f %)) ops)
+             final-gets (filter #(= :final-get (:f %)) reads)
+             final-keys (set (map #(get-in % [:value :key]) final-gets))
+             missing-keys (vec (sort (remove final-keys (keys ack-bounds))))
+             read-errors
+             (for [{:keys [f index value start]} reads
+                   :let [{:keys [key found? sha256]} value
+                         {:keys [acked first-ack last-start]} (get ack-bounds key)
+                         ;; Real-time freshness bound: even for mid-run :get-object,
+                         ;; any acknowledged complete finishing strictly before this
+                         ;; read started rules out assemblies that finished earlier.
+                         prior-acked (filter #(< (:ack %) start) acked)
+                         cutoff (if (= :final-get f)
+                                  last-start
+                                  (when (seq prior-acked)
+                                    (apply max (map :start prior-acked))))
+                         visible? (fn [{:keys [start ack]}]
+                                    (and (< start index)
+                                         (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
+                         aborted-hit? (and found?
+                                           (contains? (get aborted-shas key) sha256)
+                                           (not-any? visible? (get-in by-assembly [key sha256])))
+                         error (cond
+                                 (and first-ack (< first-ack start) (not found?))
+                                 :lost-completed-multipart
 
-                                aborted-hit?
-                                :aborted-multipart-visible
+                                 aborted-hit?
+                                 :aborted-multipart-visible
 
-                                (and found? (not-any? visible? (get-in by-assembly [key sha256])))
-                                (cond
-                                  (= :final-get f) :stale-or-corrupt-final-multipart
-                                  (and cutoff (some #(< (:start %) index) (get-in by-assembly [key sha256])))
-                                  :stale-multipart-read
-                                  :else :partial-or-corrupt-multipart-read))]
-                  :when error]
-              {:type error :key key :index index
-               :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
-                                       (get completes key))
-               :actual-sha256 sha256})
-            cross-node-errors
-            (for [[k ops'] (group-by #(get-in % [:value :key]) final-gets)
-                  :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
-                  :when (> (count obs) 1)]
-              {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
-            errors (vec (concat read-errors cross-node-errors))]
-        {:valid? (cond
-                   (seq errors) false
-                   (or (empty? ack-bounds) (seq missing-keys)) :unknown
-                   :else true)
-         :completed-keys (count ack-bounds)
-         :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
-         :final-gets (count final-gets)
-         :missing-final-gets missing-keys
-         :errors errors}))))
+                                 (and found? (not-any? visible? (get-in by-assembly [key sha256])))
+                                 (cond
+                                   (= :final-get f) :stale-or-corrupt-final-multipart
+                                   (and cutoff (some #(< (:start %) index) (get-in by-assembly [key sha256])))
+                                   :stale-multipart-read
+                                   :else :partial-or-corrupt-multipart-read))]
+                   :when error]
+               {:type error :key key :index index
+                :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
+                                        (get completes key))
+                :actual-sha256 sha256})
+             cross-node-errors
+             (for [[k ops'] (group-by #(get-in % [:value :key]) final-gets)
+                   :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
+                   :when (> (count obs) 1)]
+               {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
+             list-parts-audit (inspect-multipart-list-parts history)
+             errors (vec (concat read-errors cross-node-errors (:errors list-parts-audit)))]
+         {:valid? (cond
+                    (seq errors) false
+                    (or (empty? ack-bounds)
+                        (seq missing-keys)
+                        (and require-degraded-empty-list-parts?
+                             (zero? (:degraded-empty-list-parts-ok list-parts-audit)))) :unknown
+                    :else true)
+          :completed-keys (count ack-bounds)
+          :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
+          :final-gets (count final-gets)
+          :missing-final-gets missing-keys
+          :empty-list-parts-ok (:empty-list-parts-ok list-parts-audit)
+          :degraded-empty-list-parts-ok (:degraded-empty-list-parts-ok list-parts-audit)
+          :first-part-list-parts-ok (:first-part-list-parts-ok list-parts-audit)
+          :errors errors})))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & ListObjectsV2 Convergence Checker
