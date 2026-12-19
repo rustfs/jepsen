@@ -1,8 +1,12 @@
 (ns rustfs.jepsen.workloads-test
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as tools-cli]
+            [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
@@ -163,6 +167,17 @@
             (is (= :n1 (:coordinator res)))
             (is (= 0 (get-in res [:value :empty-parts-count])))
             (is (= 1 (get-in res [:value :first-part-list-count])))
+            (let [empty-s (get-in res [:value :empty-list-parts-start-nanos])
+                  empty-e (get-in res [:value :empty-list-parts-end-nanos])
+                  first-s (get-in res [:value :first-part-list-parts-start-nanos])
+                  first-e (get-in res [:value :first-part-list-parts-end-nanos])]
+              (is (number? empty-s))
+              (is (number? empty-e))
+              (is (<= empty-s empty-e))
+              (is (number? first-s))
+              (is (number? first-e))
+              (is (<= first-s first-e))
+              (is (<= empty-e first-s)))
             (let [expected-second (if reverse-order? 1 2)
                   expected-first-len (if reverse-order? 32 64)
                   expected-second-len (if reverse-order? 64 32)
@@ -224,4 +239,45 @@
             (is (= :fail (:type res)))
             (is (= :first-part-list-parts (:stage res)))
             (is (= "ExceptionInfo" (nth (:error res) 3)))
-            (is (= ["uid-mismatch"] @aborted))))))))
+            (is (= ["uid-mismatch"] @aborted))))))
+
+    (testing "nil or mismatched part :size after first UploadPart fails at :first-part-list-parts"
+      (doseq [bad-size [nil 63]]
+        (let [aborted (atom [])
+              calls (atom 0)]
+          (with-redefs [s3/create-multipart-upload! (constantly "uid-bad-size")
+                        s3/upload-part! (constantly {:part-number 1 :etag "\"etag-1\""})
+                        s3/list-parts! (fn [& _]
+                                         (if (= 1 (swap! calls inc))
+                                           []
+                                           [{:part-number 1 :etag "etag-1" :size bad-size}]))
+                        s3/abort-multipart! (fn [_ _ _ uid] (swap! aborted conj uid))]
+            (let [res (client/invoke! client {} (assoc base-op :f :complete-multipart))]
+              (is (= :fail (:type res)))
+              (is (= :first-part-list-parts (:stage res)))
+              (is (= "ExceptionInfo" (nth (:error res) 3)))
+              (is (<= (get-in res [:value :first-part-list-parts-start-nanos])
+                      (get-in res [:value :first-part-list-parts-end-nanos])))
+              (is (= ["uid-bad-size"] @aborted)))))))))
+
+(deftest verify-degraded-empty-list-parts-cli-option-test
+  (let [default-parsed (tools-cli/parse-opts [] core/cli-opts)
+        flag-parsed (tools-cli/parse-opts ["--verify-degraded-empty-list-parts" "--faults" "none"] core/cli-opts)
+        healthy-history (h/history
+                         [{:index 0 :time 0 :process 0 :type :invoke :f :complete-multipart
+                           :value {:key "mp-0" :expected-sha256 "h"}}
+                          {:index 1 :time 1000000 :process 0 :type :ok :f :complete-multipart
+                           :coordinator "n1"
+                           :value {:key "mp-0" :expected-sha256 "h"
+                                   :empty-parts-count 0 :first-part-list-count 1
+                                   :empty-list-parts-start-nanos 200000
+                                   :empty-list-parts-end-nanos 800000}}
+                          {:index 2 :time 2000000 :process 1 :type :invoke :f :final-get :value {:key "mp-0"}}
+                          {:index 3 :time 3000000 :process 1 :type :ok :f :final-get
+                           :value {:key "mp-0" :found? true :sha256 "h"}}])]
+    (is (empty? (:errors default-parsed)))
+    (is (false? (get-in default-parsed [:options :verify-degraded-empty-list-parts])))
+    (is (empty? (:errors flag-parsed)))
+    (is (true? (get-in flag-parsed [:options :verify-degraded-empty-list-parts])))
+    (let [w (workloads/multipart-workload (assoc (:options flag-parsed) :nodes ["n1" "n2" "n3" "n4"] :bucket "b"))]
+      (is (= :unknown (:valid? (checker/check (:checker w) nil healthy-history {})))))))

@@ -10,6 +10,7 @@
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
+            [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
@@ -647,11 +648,19 @@
                   (throw cleanup)))))))
       (finally (s3/close-client! peer-conn)))))
 
+(defn- current-time-nanos
+  "Monotonic timestamp aligned with Jepsen's history `:time` origin when running
+  under `jepsen.core/run!`, falling back to `System/nanoTime` in isolated tests."
+  []
+  (if (some? util/*relative-time-origin*)
+    (util/relative-time-nanos)
+    (System/nanoTime)))
+
 (defn- upload-multipart-parts!
   "Create a multipart upload, verify ListParts returns empty before any part is
   uploaded (#10678), upload the first part and verify ListParts reports it,
   then upload the second part."
-  [conn bucket key {:keys [seed part1-size part2-size reverse-order?]} stage-atom upload-id-atom]
+  [conn bucket key {:keys [seed part1-size part2-size reverse-order?]} stage-atom stage-times-atom upload-id-atom]
   (let [p1 (s3/multipart-part-bytes seed 1 part1-size)
         p2 (s3/multipart-part-bytes seed 2 part2-size)
         [first-num first-bytes second-num second-bytes] (if reverse-order?
@@ -661,7 +670,11 @@
     (let [uid (s3/create-multipart-upload! conn bucket key)]
       (reset! upload-id-atom uid)
       (reset! stage-atom :empty-list-parts)
-      (let [empty-parts (s3/list-parts! conn bucket key uid)]
+      (swap! stage-times-atom assoc :empty-list-parts-start-nanos (current-time-nanos))
+      (let [empty-parts (try
+                          (s3/list-parts! conn bucket key uid)
+                          (finally
+                            (swap! stage-times-atom assoc :empty-list-parts-end-nanos (current-time-nanos))))]
         (when (seq empty-parts)
           (throw (ex-info "Empty multipart upload unexpectedly returned parts"
                           {:key key :upload-id uid :parts empty-parts}))))
@@ -669,14 +682,17 @@
       (reset! stage-atom :upload-first-part)
       (let [first-part (s3/upload-part! conn bucket key uid first-num first-bytes)]
         (reset! stage-atom :first-part-list-parts)
-        (let [listed-parts (s3/list-parts! conn bucket key uid)
+        (swap! stage-times-atom assoc :first-part-list-parts-start-nanos (current-time-nanos))
+        (let [listed-parts (try
+                             (s3/list-parts! conn bucket key uid)
+                             (finally
+                               (swap! stage-times-atom assoc :first-part-list-parts-end-nanos (current-time-nanos))))
               listed (first listed-parts)
               expected-etag (s3/normalize-etag (:etag first-part))]
           (when-not (and (= 1 (count listed-parts))
                          (= first-num (:part-number listed))
                          (= expected-etag (:etag listed))
-                         (or (nil? (:size listed))
-                             (= (alength first-bytes) (:size listed))))
+                         (= (long (alength first-bytes)) (:size listed)))
             (throw (ex-info "ListParts after first UploadPart did not match uploaded part"
                             {:key key :upload-id uid :expected-part first-num
                              :expected-etag expected-etag :expected-size (alength first-bytes)
@@ -684,13 +700,16 @@
         (reset! stage-atom :upload-second-part)
         (let [second-part (s3/upload-part! conn bucket key uid second-num second-bytes)]
           {:upload-id uid
+           :stage-times @stage-times-atom
            :parts (if reverse-order? [second-part first-part] [first-part second-part])})))))
 
 (defn- multipart-op-error
-  [conn bucket op node upload-id stage terminal-stage ^Throwable e]
+  [conn bucket op node upload-id stage stage-times terminal-stage ^Throwable e]
   (let [{:keys [class status code message]} (s3/classify-exception e)
         terminal? (= stage terminal-stage)
-        key (get-in op [:value :key])]
+        key (get-in op [:value :key])
+        op' (cond-> op
+              (seq stage-times) (update :value merge stage-times))]
     ;; Abort only when CompleteMultipartUpload was not attempted, or
     ;; when it was definitely rejected. An indeterminate complete may
     ;; already be the visible object; aborting it races the commit.
@@ -700,8 +719,8 @@
                         (#{:definite-fail :precondition :not-found} class))))
       (try (s3/abort-multipart! conn bucket key upload-id) (catch Throwable _)))
     (if terminal?
-      (assoc (handle-write-err op e) :coordinator node :stage stage)
-      (assoc op :type :fail :coordinator node :stage stage
+      (assoc (handle-write-err op' e) :coordinator node :stage stage)
+      (assoc op' :type :fail :coordinator node :stage stage
              :error [:multipart-before-complete class status code message]))))
 
 (defrecord MultipartClient [conn bucket node]
@@ -730,31 +749,37 @@
       :complete-multipart
       (let [key (get-in op [:value :key])
             upload-id (atom nil)
-            stage (atom :create-multipart)]
+            stage (atom :create-multipart)
+            stage-times (atom {})]
         (try
-          (let [{:keys [upload-id parts]} (upload-multipart-parts! conn bucket key (:value op) stage upload-id)]
+          (let [{:keys [upload-id parts stage-times]}
+                (upload-multipart-parts! conn bucket key (:value op) stage stage-times upload-id)]
             (reset! stage :complete-multipart)
             (let [res (s3/complete-multipart! conn bucket key upload-id parts)]
               (assoc op :type :ok :coordinator node
-                     :value (merge (:value op) res {:empty-parts-count 0 :first-part-list-count 1}))))
+                     :value (merge (:value op) res stage-times
+                                   {:empty-parts-count 0 :first-part-list-count 1}))))
           (catch Throwable e
-            (multipart-op-error conn bucket op node @upload-id @stage :complete-multipart e))))
+            (multipart-op-error conn bucket op node @upload-id @stage @stage-times :complete-multipart e))))
 
       :abort-multipart
       ;; Upload real parts (targeting a live key!) then explicitly AbortMultipartUpload
       ;; to verify aborted assemblies never become visible and never clobber existing data.
       (let [key (get-in op [:value :key])
             upload-id (atom nil)
-            stage (atom :create-multipart)]
+            stage (atom :create-multipart)
+            stage-times (atom {})]
         (try
-          (let [{:keys [upload-id]} (upload-multipart-parts! conn bucket key (:value op) stage upload-id)]
+          (let [{:keys [upload-id stage-times]}
+                (upload-multipart-parts! conn bucket key (:value op) stage stage-times upload-id)]
             (reset! stage :abort-multipart)
             (s3/abort-multipart! conn bucket key upload-id)
             (assoc op :type :ok :coordinator node
-                   :value (assoc (:value op) :upload-id upload-id :aborted? true
-                                 :empty-parts-count 0 :first-part-list-count 1)))
+                   :value (merge (:value op) stage-times
+                                 {:upload-id upload-id :aborted? true
+                                  :empty-parts-count 0 :first-part-list-count 1})))
           (catch Throwable e
-            (multipart-op-error conn bucket op node @upload-id @stage :abort-multipart e))))
+            (multipart-op-error conn bucket op node @upload-id @stage @stage-times :abort-multipart e))))
 
       (:get-object :final-get)
       (let [k (get-in op [:value :key])]
