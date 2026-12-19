@@ -1,5 +1,5 @@
 (ns rustfs.jepsen.replacement-timeout
-  "Exercise automatic recovery with the generic heal deadline set to zero."
+  "Exercise automatic recovery across the generic deadline and a legacy remount."
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -8,6 +8,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.nemesis :as nemesis]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
@@ -80,6 +81,32 @@
            {:empty-replacement? true})))
        node))
 
+(defn- remount! [test node]
+  (get (c/on-nodes
+        test [node]
+        (fn [test node]
+          (c/su
+           (rdb/stop-node! test node)
+           (when-not (= replacement-mount (mount-source!))
+             (throw (ex-info "Refusing to rebind a non-fixture drive." {:node node})))
+           (let [identity! #(hash-map :mount (parse-long (str/trim (c/exec :findmnt :-nro :ID :-M drive)))
+                                      :root (str/trim (c/exec :stat :-c "%d:%i" drive))
+                                      :marker (str/trim (c/exec :cat (str drive "/.rustfs.sys/healing.bin"))))
+                 before (identity!)
+                 hold (str/trim (c/exec :mktemp :-d))]
+             ;; Allocate the bind mount before unmounting so Linux cannot reuse the old ID.
+             (try
+               (c/exec :mount :--bind drive hold)
+               (try
+                 (c/exec :umount drive)
+                 (c/exec :mount :--move hold drive)
+                 (catch Exception e
+                   (c/exec :umount hold)
+                   (throw e)))
+               (finally (c/exec :rmdir hold)))
+             {:before before :after (identity!)}))))
+       node))
+
 (defn- target-records [cluster slot]
   (when (true? (get cluster "definitive"))
     (filterv #(= [slot] (get % "targetSlots")) (get cluster "records"))))
@@ -93,7 +120,7 @@
          (number? verified-at)
          (pos? verified-at))))
 
-(defn- wait-for-proof! [test witness target]
+(defn- wait-for-record! [test witness target legacy?]
   (let [slot (str (str/lower-case (topo/endpoint-url target (:s3-port test))) drive)
         timeout-ms (:request-timeout-ms test 5000)
         http (admin/make-http-client timeout-ms)
@@ -120,9 +147,11 @@
                         :cluster-reason (get cluster "reason")
                         :records records :transport-error (:transport-error response)}]
           (cond
-            terminal (assoc evidence :error :unrecoverable)
-            proof (assoc evidence :proof proof)
-            (>= (System/nanoTime) deadline) (assoc evidence :error :completion-not-observed)
+            (and legacy? terminal) (assoc evidence :timeout terminal)
+            (and legacy? proof) (assoc evidence :error :legacy-did-not-time-out)
+            (and terminal (not (:upgrade-from-binary test))) (assoc evidence :error :unrecoverable)
+            (and proof (not terminal)) (assoc evidence :proof proof)
+            (>= (System/nanoTime) deadline) (assoc evidence :error :record-not-observed)
             :else (do (Thread/sleep 500) (recur)))))
       (finally (admin/close-http-client! http)))))
 
@@ -136,6 +165,11 @@
       (case f
         :seed (do
                 (s3/ensure-bucket! conn bucket :versioned? false)
+                (when (:upgrade-from-binary test)
+                  ;; Keep serial legacy reconstruction busy past the one-second deadline.
+                  (let [small (s3/deterministic-payload-bytes 10284 1024)]
+                    (dotimes [n 2048]
+                      (s3/put-object! conn bucket (str "bulk/" n) small))))
                 (doseq [[key bytes] payloads]
                   (s3/put-object! conn bucket key bytes))
                 {:written-keys (vec (keys payloads))})
@@ -143,7 +177,7 @@
                    [key (:sha256 (s3/get-object! conn bucket key))])))
       (finally (s3/close-client! conn)))))
 
-(defrecord ReplacementTimeoutClient []
+(defrecord ReplacementTimeoutClient [staged]
   client/Client
   (open! [this _test _node] this)
   (setup! [_ _test])
@@ -155,62 +189,114 @@
             :before-shards [true (shard-digests! test node original-mount)]
             :swap-drive (let [result (swap-drive! test node)] [(:empty-replacement? result) result])
             :degraded-read (let [result (observe-s3! test node f)] [(= expected-hashes result) result])
-            :restart (do
-                       (c/on-nodes test [node] (fn [test node] (c/su (rdb/start-node! test node))))
-                       (rdb/wait-ready! test node)
-                       [true nil])
-            :replacement-proof (let [result (wait-for-proof! test witness target)] [(:proof result) result])
+            :legacy-timeout (let [binary (nemesis/swap-node-binary! test node :old staged)
+                                  result (wait-for-record! test witness target true)]
+                              [(= "Heal task timeout" (get-in result [:timeout "reason"]))
+                               (assoc result :binary binary)])
+            :remount [true (remount! test node)]
+            :restart (if (:upgrade-from-binary test)
+                       [true (nemesis/swap-node-binary! test node :new staged)]
+                       (do
+                         (c/on-nodes test [node] (fn [test node] (c/su (rdb/start-node! test node))))
+                         (rdb/wait-ready! test node)
+                         [true nil]))
+            :replacement-proof (let [result (wait-for-record! test witness target false)] [(:proof result) result])
             :replacement-shards [true (shard-digests! test node replacement-mount)]
             :recovered-read (let [result (observe-s3! test node f)] [(= expected-hashes result) result]))]
       (assoc op :type (if success? :ok :fail) :value evidence)))
   (teardown! [_ _test])
   (close! [_ _test]))
 
-(defn- plan [[target witness :as nodes]]
-  (into [{:f :seed :node witness}
-         {:f :before-shards :node target}
-         {:f :swap-drive :node target}
-         {:f :degraded-read :node witness}
-         {:f :restart :node target}
-         {:f :replacement-proof :node witness}
-         {:f :replacement-shards :node target}]
-        (for [node nodes] {:f :recovered-read :node node})))
+(defn- plan [[target witness :as nodes] upgrade?]
+  (vec (concat [{:f :seed :node witness}
+                {:f :before-shards :node target}
+                {:f :swap-drive :node target}
+                {:f :degraded-read :node witness}]
+               (when upgrade?
+                 [{:f :legacy-timeout :node target}
+                  {:f :remount :node target}])
+               [{:f :restart :node target}
+                {:f :replacement-proof :node witness}
+                {:f :replacement-shards :node target}]
+               (for [node nodes] {:f :recovered-read :node node}))))
 
-(defn- workload-checker [nodes]
+(defn- verified-handoff? [observations]
+  (let [legacy (get-in observations [:legacy-timeout 0 :value])
+        {:keys [before after]} (get-in observations [:remount 0 :value])
+        {:keys [proof records slot] :as recovery} (get-in observations [:replacement-proof 0 :value])
+        old-sha (get-in legacy [:binary :binary-sha256])
+        new-sha (get-in observations [:restart 0 :value :binary-sha256])
+        old (:timeout legacy)
+        id (get old "taskId")
+        prior (some #(when (= id (get % "taskId")) %) records)
+        successor (get prior "successorTaskId")]
+    (and (not (str/blank? old-sha)) (not (str/blank? new-sha)) (not= old-sha new-sha)
+         (true? (:cluster-definitive? legacy))
+         (true? (:cluster-definitive? recovery))
+         (= "unrecoverable" (get old "state"))
+         (= "Heal task timeout" (get old "reason"))
+         (nil? (get old "verifiedAt"))
+         (nil? (get old "successorTaskId"))
+         (not (str/blank? id))
+         (= id (get old "generation") (get prior "generation"))
+         (= (:slot legacy) slot)
+         (= [slot] (get old "targetSlots") (get prior "targetSlots") (get proof "targetSlots"))
+         (= "pool_0_set_0" (get old "setDiskId") (get prior "setDiskId") (get proof "setDiskId"))
+         (= (str "pool_0_set_0:" id) (:marker before) (:marker after))
+         (not (str/blank? (:root before)))
+         (= (:root before) (:root after))
+         (pos-int? (:mount before)) (pos-int? (:mount after))
+         (not= (:mount before) (:mount after))
+         (= "transferred" (get prior "state"))
+         (nil? (get prior "verifiedAt"))
+         (not= id successor)
+         (= successor (get proof "taskId") (get proof "generation"))
+         (completed-record? proof)
+         (nil? (get proof "successorTaskId"))
+         (= #{prior proof} (set records)))))
+
+(defn- workload-checker [expected upgrade?]
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [expected (plan nodes)
-            events (filterv #(= :ok (:type %)) history)
+      (let [events (filterv #(= :ok (:type %)) history)
             actual (mapv #(select-keys % [:f :node]) events)
             observations (group-by :f events)
             originals (get-in observations [:before-shards 0 :value])
             repaired (get-in observations [:replacement-shards 0 :value])
+            reads (concat (:degraded-read observations) (:recovered-read observations))
+            exact-reads? (every? #(= expected-hashes (:value %)) reads)
             same-shards? (and (= (set (keys payloads)) (set (keys originals)))
                               (= originals repaired))]
-        {:valid? (and (= expected actual) same-shards?)
+        {:valid? (boolean (and (= expected actual) same-shards? exact-reads?
+                               (or (not upgrade?) (verified-handoff? observations))))
          :same-shards? same-shards?
          :expected expected
          :successful actual
          :replacement (some #(when (= :replacement-proof (:f %)) (:value %))
                             (remove #(= :invoke (:type %)) history))}))))
 
-(defn workload [{:keys [nodes topology pools faults rustfs-env]}]
+(defn workload [{:keys [nodes topology pools faults rustfs-env local-binary upgrade-from-binary]}]
   (when-not (and (= :4x1 topology) (= 1 pools) (empty? faults) (= 4 (count nodes)))
     (throw (ex-info "Use --topology 4x1 --pools 1 --faults none for replacement timeout."
                     {:topology topology :pools pools :faults faults})))
-  (let [required-env {:RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS drive
-                      :RUSTFS_HEAL_TASK_TIMEOUT_SECS "0"
-                      :RUSTFS_STORAGE_CLASS_STANDARD "EC:2"}]
+  (when (and upgrade-from-binary (or (str/blank? upgrade-from-binary) (str/blank? local-binary)))
+    (throw (ex-info "The remount scenario needs both --upgrade-from-binary and --local-binary." {})))
+  (let [upgrade? (some? upgrade-from-binary)
+        steps (plan nodes upgrade?)
+        required-env (cond-> {:RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS drive
+                              :RUSTFS_HEAL_TASK_TIMEOUT_SECS (if upgrade? "1" "0")
+                              :RUSTFS_STORAGE_CLASS_STANDARD "EC:2"}
+                       upgrade? (assoc :RUSTFS_HEAL_PAGE_PARALLEL_ENABLE "false"))]
     (doseq [[k value] required-env
             :let [override (find rustfs-env k)]
             :when (and override (not= value (val override)))]
       (throw (ex-info "A RustFS environment override conflicts with the replacement timeout fixture."
                       {:variable k :required value})))
-    {:client (->ReplacementTimeoutClient)
+    {:client (->ReplacementTimeoutClient (atom #{}))
      :db-fixture (fixture)
      :db-env required-env
      :phased-generator-fn (fn [_test _nemesis _recovery]
                             (gen/clients
                              (apply gen/phases
-                                    (map #(gen/once (assoc % :type :invoke)) (plan nodes)))))
-     :checker (workload-checker nodes)}))
+                                    (map #(gen/once (assoc % :type :invoke)) steps))))
+     :checker (workload-checker steps upgrade?)}))
