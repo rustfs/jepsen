@@ -254,6 +254,18 @@
               :access-key "ak" :secret-key "sk"})
             (is (= "POST" (:method @captured)))
             (is (= "/rustfs/admin/v3/ilm/transition/run" (:path @captured)))
+            ;; Verify Admin v4 Console Bucket Settings batch permission query (#10673)
+            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]]
+              (let [checks (admin/bucket-settings-permission-checks "jepsen" cors-action)
+                    resp (admin/query-account-permissions!
+                          {:http http :endpoint ep :checks checks
+                           :access-key "ak" :secret-key "sk"})]
+                (is (= 200 (:status resp)))
+                (is (= "POST" (:method @captured)))
+                (is (= "/rustfs/admin/v4/account/permissions" (:path @captured)))
+                (is (str/includes? (:body @captured) (str "\"id\":\"3\",\"action\":\"" cors-action "\"")))
+                (is (str/includes? (:body @captured) "\"id\":\"6\",\"action\":\"admin:SetBucketQuota\""))
+                (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))))
             (finally
               (admin/close-http-client! http))))
         (finally
