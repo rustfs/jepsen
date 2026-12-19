@@ -437,7 +437,10 @@
       (when-let [fixture (:workload-db-fixture test)]
         (db/setup! fixture test node))
       (c/su
-       (install-release! test)
+       ;; A remounted timeout must originate on an entirely legacy cluster.
+       (install-release! (if (and (= :replacement-timeout (:workload test)) (:upgrade-from-binary test))
+                           (-> test (assoc :local-binary (:upgrade-from-binary test)) (dissoc :candidate-sha256))
+                           test))
        (prepare-drives! test node)
        (when (:expansion-gate? test)
          (let [topology (:topology test)
