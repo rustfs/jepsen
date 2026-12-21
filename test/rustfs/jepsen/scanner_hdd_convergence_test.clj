@@ -1,0 +1,296 @@
+(ns rustfs.jepsen.scanner-hdd-convergence-test
+  "Unit tests for RustFS Issue #10746 (Scanner fails to complete on Docker
+  running on traditional HDD):
+    1. Orphan erasure payload / missing-`xl.meta` fault injection & cleanup helpers.
+    2. Positive convergence: healthy objects certified, monotonic scanner cycle
+       advancement, zero stuck `bucket_failure_debt`, zero `.usage-cache.bin.bkp`
+       timeout loops, and foreground S3 `put`/`get` SLA satisfaction under
+       `:slow-disk` / orphan residue.
+    3. Negative detection: flags stuck `bucket_failure_debt`, non-advancing or
+       regressive scanner certification, `.bkp` timeout loops, uncertified/mismatched
+       usage, and foreground S3 `put`/`get` SLA or error-rate breaches."
+  (:require [clojure.test :refer [deftest is testing]]
+            [jepsen.checker :as checker]
+            [jepsen.client :as client]
+            [jepsen.control :as c]
+            [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.scanner-checkers :as sc]
+            [rustfs.jepsen.scanner-workloads :as sw]
+            [rustfs.jepsen.workloads :as workloads]))
+
+(defn- mk-history
+  [ops]
+  (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
+
+(defn- mk-fg-ops
+  "Generate paired `:invoke`/`:ok` (or `:fail`) foreground `:put` and `:get` ops."
+  [phase start-ns count-ok latency-ms & {:keys [fail-count op-kinds]
+                                        :or {fail-count 0 op-kinds [:put :get]}}]
+  (let [total (+ count-ok fail-count)
+        lat-ns (long (* (double latency-ms) 1e6))]
+    (vec
+     (mapcat (fn [i]
+               (let [t0 (+ start-ns (* i 10000000))
+                     t1 (+ t0 lat-ns)
+                     proc (mod i 2)
+                     f (nth op-kinds (mod i (count op-kinds)))
+                     ok? (< i count-ok)]
+                 [{:process proc :type :invoke :f f :phase phase :time t0}
+                  {:process proc :type (if ok? :ok :fail) :f f :phase phase
+                   :time t1 :latency-ns lat-ns}]))
+             (range total)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Orphan Erasure Payload / Missing xl.meta Fault Helper Tests
+;; ---------------------------------------------------------------------------
+
+(deftest orphan-erasure-payload-fault-helper-test
+  (let [test {:nodes ["n1"] :topology :3x2}]
+    (testing "creates an orphan part.1 without xl.meta when no existing victim directory exists"
+      (let [scripts (atom [])]
+        (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                      c/exec (fn [_ _ script]
+                               (swap! scripts conj script)
+                               "0|1|/var/lib/rustfs/data1/bkt/orphan-residue/unhealable-0/00000000-0000-0000-0000-000000000001/part.1")]
+          (let [res (rnem/inject-orphan-erasure-payload-on-node! test "n1" 1 "bkt")]
+            (is (true? (:injected? res)))
+            (is (false? (:xl-meta-removed? res)))
+            (is (true? (:orphan-part-created? res)))
+            (is (= "/var/lib/rustfs/data1/bkt/orphan-residue/unhealable-0" (:orphan-dir res)))
+            (is (= "/var/lib/rustfs/data1/bkt/orphan-residue/unhealable-0/00000000-0000-0000-0000-000000000001/part.1"
+                   (:part-path res)))
+            (is (= 1 (count @scripts)))))))
+
+    (testing "removes xl.meta from an existing object directory while leaving part.* shards"
+      (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [_ _ _]
+                             "1|0|/var/lib/rustfs/data1/bkt/victim/0/part.1")]
+        (let [res (rnem/inject-orphan-erasure-payload-on-node!
+                   test "n1" 1 "bkt" {:orphan-key "victim/0"})]
+          (is (true? (:injected? res)))
+          (is (true? (:xl-meta-removed? res)))
+          (is (false? (:orphan-part-created? res)))
+          (is (= "/var/lib/rustfs/data1/bkt/victim/0/part.1" (:part-path res))))))
+
+    (testing "cleanup removes only the targeted orphan directory"
+      (let [execs (atom [])]
+        (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                      c/exec (fn [& args] (swap! execs conj (vec args)) "")]
+          (let [res (rnem/cleanup-orphan-erasure-payload-on-node! test "n1" 1 "bkt")]
+            (is (true? (:cleaned? res)))
+            (is (= [[:rm :-rf "--" "/var/lib/rustfs/data1/bkt/orphan-residue/unhealable-0"]]
+                   @execs))))))
+
+    (testing "rejects unsafe orphan-key paths targeting system metadata or parent traversal"
+      (doseq [bad ["../etc/passwd" "/abs/path" ".rustfs.sys/usage" "dir/format.json" "" "bad key!"]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid orphan-key"
+                              (rnem/inject-orphan-erasure-payload-on-node!
+                               test "n1" 1 "bkt" {:orphan-key bad})))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid orphan-key"
+                              (rnem/cleanup-orphan-erasure-payload-on-node!
+                               test "n1" 1 "bkt" {:orphan-key bad})))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Scanner HDD Convergence & Foreground S3 SLA Checker Tests (#10746)
+;; ---------------------------------------------------------------------------
+
+(deftest scanner-hdd-convergence-checker-positive-test
+  (let [chk (sc/scanner-hdd-convergence-checker {:sla-put-p99-ms 100.0
+                                                 :sla-get-p99-ms 80.0
+                                                 :sla-p99-ratio 2.0})
+        base-ops (mk-fg-ops :baseline 0 10 20.0)
+        fault-ops (mk-fg-ops :scanner-fault 1000000000 12 30.0)
+        verify-val {:usage-state :certified
+                    :expected-objects 4
+                    :observed-objects 4
+                    :bucket-failure-debt 0
+                    :bkp-timeout-loops 0
+                    :bkp-timeout-loop? false
+                    :last-usage-save-result "saved"
+                    :cycle-observations [{:epoch 1 :cycle 2}
+                                         {:epoch 1 :cycle 3}
+                                         {:epoch 1 :cycle 4}]}]
+    (testing "passes when healthy objects are certified, cycles advance monotonically, debt/bkp clear, and S3 SLA holds"
+      (let [hist (mk-history (concat base-ops fault-ops
+                                     [{:process 0 :type :ok :f :scanner-hdd-verify :value verify-val}]))
+            res (checker/check chk {} hist {})]
+        (is (true? (:valid? res)))
+        (is (empty? (:errors res)))
+        (is (empty? (:missing-evidence res)))
+        (is (= :scanner-fault (:fg-phase res)))))
+
+    (testing "accepts epoch rollover with monotonic lexicographical advancement"
+      (let [rollover (assoc verify-val :cycle-observations [{:epoch 1 :cycle 5} {:epoch 2 :cycle 1}])
+            hist (mk-history (concat base-ops fault-ops
+                                     [{:process 0 :type :ok :f :scanner-hdd-verify :value rollover}]))
+            res (checker/check chk {} hist {})]
+        (is (true? (:valid? res)))
+        (is (empty? (:errors res)))))
+
+    (testing "aggregates :scanner-hdd-sample observations with :scanner-hdd-verify"
+      (let [hist (mk-history (concat fault-ops
+                                     [{:process 0 :type :ok :f :scanner-hdd-sample
+                                       :value {:epoch 1 :cycle 1 :bucket-failure-debt 1 :bkp-timeout-loops 0}}
+                                      {:process 0 :type :ok :f :scanner-hdd-sample
+                                       :value {:epoch 1 :cycle 2 :bucket-failure-debt 0 :bkp-timeout-loops 0}}
+                                      {:process 0 :type :ok :f :scanner-hdd-verify
+                                       :value (assoc (dissoc verify-val :cycle-observations)
+                                                     :final-epoch 1 :final-cycle 3)}]))
+            res (checker/check chk {} hist {})]
+        (is (true? (:valid? res)))
+        (is (= [[1 1] [1 2] [1 3]] (:cycle-observations res)))))))
+
+(deftest scanner-hdd-convergence-checker-negative-and-anti-vacuity-test
+  (let [chk (sc/scanner-hdd-convergence-checker {:sla-put-p99-ms 100.0
+                                                 :sla-get-p99-ms 80.0
+                                                 :sla-p99-ratio 1.5
+                                                 :max-fg-error-rate 0.0})
+        base-ops (mk-fg-ops :baseline 0 10 20.0)
+        good-fault-ops (mk-fg-ops :scanner-fault 1000000000 10 25.0)
+        good-val {:usage-state :certified
+                  :expected-objects 4
+                  :observed-objects 4
+                  :bucket-failure-debt 0
+                  :bkp-timeout-loops 0
+                  :bkp-timeout-loop? false
+                  :last-usage-save-result "saved"
+                  :cycle-observations [{:epoch 1 :cycle 2} {:epoch 1 :cycle 4}]}]
+    (testing "flags stuck bucket_failure_debt"
+      (let [hist (mk-history (concat good-fault-ops
+                                     [{:process 0 :type :ok :f :scanner-hdd-verify
+                                       :value (assoc good-val :bucket-failure-debt 3)}]))
+            res (checker/check chk {} hist {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :stuck-bucket-failure-debt (:type %)) (:errors res)))))
+
+    (testing "flags non-advancing scanner certification and cycle regression"
+      (let [stalled-hist (mk-history (concat good-fault-ops
+                                             [{:process 0 :type :ok :f :scanner-hdd-verify
+                                               :value (assoc good-val :cycle-observations [{:epoch 1 :cycle 2}
+                                                                                           {:epoch 1 :cycle 2}])}]))
+            regressed-hist (mk-history (concat good-fault-ops
+                                               [{:process 0 :type :ok :f :scanner-hdd-verify
+                                                 :value (assoc good-val :cycle-observations [{:epoch 1 :cycle 4}
+                                                                                             {:epoch 1 :cycle 3}])}]))]
+        (is (false? (:valid? (checker/check chk {} stalled-hist {}))))
+        (is (some #(= :scanner-cycle-certification-stalled (:type %))
+                  (:errors (checker/check chk {} stalled-hist {}))))
+        (is (false? (:valid? (checker/check chk {} regressed-hist {}))))
+        (is (some #(= :scanner-cycle-regressed (:type %))
+                  (:errors (checker/check chk {} regressed-hist {}))))))
+
+    (testing "flags .usage-cache.bin.bkp timeout loops"
+      (doseq [bad [(assoc good-val :bkp-timeout-loops 4)
+                   (assoc good-val :bkp-timeout-loop? true)
+                   (assoc good-val :last-usage-save-result "bkp_timeout")]]
+        (let [hist (mk-history (concat good-fault-ops
+                                       [{:process 0 :type :ok :f :scanner-hdd-verify :value bad}]))
+              res (checker/check chk {} hist {})]
+          (is (false? (:valid? res)))
+          (is (some #(= :usage-cache-bkp-timeout-loop (:type %)) (:errors res))))))
+
+    (testing "flags uncertified usage and healthy object count mismatch"
+      (doseq [[bad err-type] [[(assoc good-val :usage-state :partial) :usage-not-certified]
+                              [(assoc good-val :observed-objects 2) :usage-count-mismatch]
+                              [(assoc good-val :expected-objects 0 :observed-objects 0) :vacuous-healthy-objects]]]
+        (let [hist (mk-history (concat good-fault-ops
+                                       [{:process 0 :type :ok :f :scanner-hdd-verify :value bad}]))
+              res (checker/check chk {} hist {})]
+          (is (false? (:valid? res)))
+          (is (some #(= err-type (:type %)) (:errors res))))))
+
+    (testing "flags foreground S3 put/get latency SLA breaches, ratio breach, and error-rate breach"
+      (let [slow-puts (mk-fg-ops :scanner-fault 1000000000 8 150.0 :op-kinds [:put])
+            fast-gets (mk-fg-ops :scanner-fault 2000000000 8 20.0 :op-kinds [:get])
+            slow-gets (mk-fg-ops :scanner-fault 2000000000 8 120.0 :op-kinds [:get])
+            fast-puts (mk-fg-ops :scanner-fault 1000000000 8 20.0 :op-kinds [:put])
+            err-puts (mk-fg-ops :scanner-fault 1000000000 4 20.0 :fail-count 4 :op-kinds [:put])
+            res-put (checker/check chk {} (mk-history (concat base-ops slow-puts fast-gets
+                                                              [{:process 0 :type :ok :f :scanner-hdd-verify :value good-val}])) {})
+            res-get (checker/check chk {} (mk-history (concat base-ops fast-puts slow-gets
+                                                              [{:process 0 :type :ok :f :scanner-hdd-verify :value good-val}])) {})
+            res-err (checker/check chk {} (mk-history (concat err-puts fast-gets
+                                                              [{:process 0 :type :ok :f :scanner-hdd-verify :value good-val}])) {})]
+        (is (false? (:valid? res-put)))
+        (is (some #(= :foreground-put-sla-breach (:type %)) (:errors res-put)))
+        (is (some #(= :foreground-sla-p99-ratio-breach (:type %)) (:errors res-put)))
+        (is (false? (:valid? res-get)))
+        (is (some #(= :foreground-get-sla-breach (:type %)) (:errors res-get)))
+        (is (false? (:valid? res-err)))
+        (is (some #(= :foreground-s3-error-rate-breach (:type %)) (:errors res-err)))))
+
+    (testing "returns :unknown on missing evidence or missing foreground operations"
+      (is (= :unknown (:valid? (checker/check chk {} (mk-history []) {}))))
+      (is (= :unknown (:valid? (checker/check chk {}
+                                              (mk-history [{:process 0 :type :ok :f :scanner-hdd-verify :value good-val}])
+                                              {}))))
+      (is (= :unknown (:valid? (checker/check chk {}
+                                              (mk-history (concat good-fault-ops
+                                                                  [{:process 0 :type :ok :f :scanner-hdd-verify
+                                                                    :value (assoc good-val :admin-unavailable? true)}]))
+                                              {})))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Workload Wiring & Client Probe Tests
+;; ---------------------------------------------------------------------------
+
+(deftest scanner-hdd-convergence-workload-client-test
+  (testing ":scanner-hdd-convergence is registered in cli-workloads without altering 9-item scanner-workloads"
+    (is (= 9 (count workloads/scanner-workloads)))
+    (is (contains? core/cli-workloads :scanner-hdd-convergence)))
+
+  (testing "workload client executes setup!, timed :put/:get, :scanner-hdd-sample, and :scanner-hdd-verify cleanly"
+    (let [test-cfg {:nodes ["n1"] :topology :3x2 :s3-port 9000 :bucket "hdd-bkt"
+                    :access-key "ak" :secret-key "sk"
+                    :sla-put-p99-ms 250.0 :sla-get-p99-ms 250.0}
+          w ((get core/cli-workloads :scanner-hdd-convergence) test-cfg)
+          cycle-num (atom 1)]
+      (with-redefs [s3/make-client (constantly :fake-s3)
+                    s3/close-client! (constantly nil)
+                    s3/ensure-bucket! (constantly :ok)
+                    s3/put-object! (fn [_ _ k _ & _] {:sha256 (str "sha-" k) :version-id "v1"})
+                    s3/get-object! (fn [_ _ k & _] {:sha256 (str "sha-" k) :body "ok"})
+                    s3/list-objects! (fn [_ _ & _] (mapv #(hash-map :key (str "hdd/healthy-" %)) (range 4)))
+                    rnem/inject-orphan-erasure-payload-on-node! (fn [_ node idx bkt]
+                                                                  {:node node :drive-idx idx :bucket bkt :injected? true})
+                    admin/make-http-client (constantly :fake-http)
+                    admin/close-http-client! (constantly nil)
+                    admin/admin-request!
+                    (fn [{:keys [path]}]
+                      (if (= path (:scanner-status admin/paths))
+                        (let [cyc (swap! cycle-num inc)]
+                          {:status 200
+                           :body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":" cyc
+                                      ",\"usage_freshness\":{\"bucket_failure_debt\":0"
+                                      ",\"bkp_timeout_loops\":0"
+                                      ",\"last_usage_save_result\":\"saved\"}"
+                                      ",\"usage_publication\":{\"scanner_epoch\":1}}}")})
+                        {:status 200
+                         :body "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"objects_count\":4}}}"}))]
+        (let [cl (client/open! (:client w) test-cfg "n1")]
+          (client/setup! cl test-cfg)
+          (let [put-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :put :phase :scanner-fault
+                                                    :value {:key "hdd/healthy-0" :body "data"}})
+                get-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :get :phase :scanner-fault
+                                                    :value {:key "hdd/healthy-0"}})
+                samp-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-sample})
+                ver-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-verify})
+                chk-res (checker/check (:checker w) test-cfg
+                                       (mk-history [{:process 0 :type :invoke :f :put :phase :scanner-fault}
+                                                    (assoc put-op :process 0)
+                                                    {:process 0 :type :invoke :f :get :phase :scanner-fault}
+                                                    (assoc get-op :process 0)
+                                                    samp-op
+                                                    ver-op])
+                                       {})]
+            (is (= :ok (:type put-op)))
+            (is (= :ok (:type get-op)))
+            (is (true? (:orphan-residue-injected? (:value ver-op))))
+            (is (= :certified (:usage-state (:value ver-op))))
+            (is (= 0 (:bucket-failure-debt (:value ver-op))))
+            (is (= 0 (:bkp-timeout-loops (:value ver-op))))
+            (is (true? (:valid? chk-res)))))))))

@@ -5,7 +5,9 @@
   Every checker rejects non-2xx Admin HTTP responses or missing verification
   evidence as `:valid? :unknown` (never a vacuous `true`!), while failing closed
   (`:valid? false`) on any observed invariant violation."
-  (:require [jepsen.checker :as checker]))
+  (:require [clojure.string :as str]
+            [jepsen.checker :as checker]
+            [rustfs.jepsen.sla-checker :as sla]))
 
 (def ^:private required-evidence
   {:scanner-checkpoint-verify [:cycle-state :checkpoint-resumed-after-failover? :checkpoint-advanced-after-fault?
@@ -300,3 +302,206 @@
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
               (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))
+
+;; ---------------------------------------------------------------------------
+;; S8. HDD Slow-Disk & Orphan Payload Convergence + Foreground SLA (Issue #10746)
+;; ---------------------------------------------------------------------------
+
+(defn- normalize-cycle-point
+  [pt]
+  (cond
+    (map? pt) (when (number? (:cycle pt))
+                [(long (or (:epoch pt) 0)) (long (:cycle pt))])
+    (number? pt) [0 (long pt)]
+    :else nil))
+
+(defn- resolve-cycle-points
+  [history v]
+  (let [sample-pts (->> history
+                        (filter #(and (= :scanner-hdd-sample (:f %))
+                                      (= :ok (:type %))
+                                      (map? (:value %))))
+                        (keep #(normalize-cycle-point (:value %)))
+                        vec)
+        explicit-pts (when (seq (:cycle-observations v))
+                       (vec (keep normalize-cycle-point (:cycle-observations v))))
+        pair-pts (when (and (number? (:baseline-cycle v))
+                            (number? (:final-cycle v)))
+                   [[(long (or (:baseline-epoch v) 0)) (long (:baseline-cycle v))]
+                    [(long (or (:final-epoch v) 0)) (long (:final-cycle v))]])]
+    (cond
+      (seq explicit-pts) explicit-pts
+      (seq sample-pts) (if-let [end-pt (when (number? (:final-cycle v))
+                                         [(long (or (:final-epoch v) 0)) (long (:final-cycle v))])]
+                         (conj sample-pts end-pt)
+                         sample-pts)
+      (seq pair-pts) pair-pts
+      :else [])))
+
+(defn- cycle-regressed?
+  [pts]
+  (some (fn [[a b]] (neg? (compare b a))) (partition 2 1 pts)))
+
+(defn- bkp-timeout-loop-detected?
+  [v max-bkp-timeouts]
+  (let [save-res (some-> (:last-usage-save-result v) str/lower-case)
+        deferred (some-> (:last-deferred-reason v) str/lower-case)]
+    (or (true? (:bkp-timeout-loop? v))
+        (> (long (or (:bkp-timeout-loops v) 0)) (long max-bkp-timeouts))
+        (and save-res (or (str/includes? save-res "bkp_timeout")
+                          (= "timeout" save-res)))
+        (and deferred (str/includes? deferred "bkp") (str/includes? deferred "timeout")))))
+
+(defn scanner-hdd-convergence-checker
+  "Verify Scanner convergence and foreground S3 SLA under HDD `:slow-disk` and
+  unhealable orphan erasure payload / missing-`xl.meta` residue (rustfs/rustfs#10746):
+    1. Scanner cycle certification advances monotonically without stalling or
+       regressing, and certifies all expected healthy objects (`:usage-state :certified`).
+    2. `bucket_failure_debt` converges to zero (no infinite retry debt).
+    3. No `.usage-cache.bin.bkp` timeout / retry loop occurs.
+    4. Foreground S3 `:put` and `:get` operations satisfy latency and error-rate
+       SLA bounds in the target phase (and optional ratio against `:baseline`)."
+  ([] (scanner-hdd-convergence-checker {}))
+  ([opts]
+   (reify checker/Checker
+     (check [_ test history _checker-opts]
+       (let [cfg (merge {:sla-put-p99-ms 500.0
+                         :sla-get-p99-ms 500.0
+                         :sla-p99-ratio nil
+                         :max-fg-error-rate 0.0
+                         :max-bkp-timeouts 0
+                         :target-phase nil}
+                        (select-keys (or test {})
+                                     [:sla-put-p99-ms :sla-get-p99-ms :sla-p99-ratio
+                                      :max-fg-error-rate :max-bkp-timeouts :target-phase])
+                        opts)
+             final-op (last-verification history :scanner-hdd-verify)
+             v (when (= :ok (:type final-op)) (:value final-op))
+             cycle-pts (when v (resolve-cycle-points history v))
+             phases (sla/analyze-phase-ops history)
+             fg-phase-key (or (:target-phase cfg)
+                              (cond
+                                (contains? phases :scanner-fault) :scanner-fault
+                                (contains? phases :scanner-active) :scanner-active
+                                :else :default))
+             fg-phase (get phases fg-phase-key)
+             put-stats (get-in fg-phase [:by-op :put])
+             get-stats (get-in fg-phase [:by-op :get])
+             baseline-phase (:baseline phases)
+             scanner-missing (cond-> []
+                               (or (not= :ok (:type final-op))
+                                   (not (map? v))
+                                   (:admin-unavailable? v))
+                               (conj :scanner-hdd-verify)
+
+                               (and v (< (count cycle-pts) 2))
+                               (conj :cycle-observations)
+
+                               (and v (not (contains? #{:certified :partial :usage-not-durable} (:usage-state v))))
+                               (conj :usage-state)
+
+                               (and v (not (evidence-value? :expected-objects (:expected-objects v))))
+                               (conj :expected-objects)
+
+                               (and v (not (evidence-value? :observed-objects (:observed-objects v))))
+                               (conj :observed-objects)
+
+                               (and v (not (evidence-value? :bucket-failure-debt (:bucket-failure-debt v))))
+                               (conj :bucket-failure-debt)
+
+                               (and v (not (evidence-value? :bkp-timeout-loops (:bkp-timeout-loops v))))
+                               (conj :bkp-timeout-loops))
+             fg-missing (cond-> []
+                          (zero? (long (:total-ops put-stats 0))) (conj :foreground-put-ops)
+                          (zero? (long (:total-ops get-stats 0))) (conj :foreground-get-ops))
+             missing (into scanner-missing fg-missing)
+             base-p99 (double (get-in baseline-phase [:latency-ms :p99] 0.0))
+             fg-p99 (double (get-in fg-phase [:latency-ms :p99] 0.0))
+             p99-ratio (when (and (pos? base-p99) (pos? fg-p99))
+                         (/ fg-p99 base-p99))
+             debt-series (:bucket-failure-debt-series v)
+             errors
+             (cond-> []
+               (and (>= (count cycle-pts) 2) (cycle-regressed? cycle-pts))
+               (conj {:type :scanner-cycle-regressed :observations cycle-pts})
+
+               (and (>= (count cycle-pts) 2)
+                    (not (cycle-regressed? cycle-pts))
+                    (not (pos? (compare (peek cycle-pts) (first cycle-pts)))))
+               (conj {:type :scanner-cycle-certification-stalled :observations cycle-pts})
+
+               (and v (contains? #{:partial :usage-not-durable} (:usage-state v)))
+               (conj {:type :usage-not-certified :usage-state (:usage-state v)})
+
+               (and v (number? (:expected-objects v)) (<= (long (:expected-objects v)) 0))
+               (conj {:type :vacuous-healthy-objects :expected-objects (:expected-objects v)})
+
+               (and v (= :certified (:usage-state v))
+                    (number? (:expected-objects v)) (number? (:observed-objects v))
+                    (not (== (:expected-objects v) (:observed-objects v))))
+               (conj {:type :usage-count-mismatch
+                      :expected (:expected-objects v)
+                      :observed (:observed-objects v)})
+
+               (and v (or (pos? (long (or (:bucket-failure-debt v) 0)))
+                          (and (seq debt-series) (pos? (long (last debt-series))))))
+               (conj {:type :stuck-bucket-failure-debt
+                      :debt (:bucket-failure-debt v)
+                      :series debt-series})
+
+               (and v (bkp-timeout-loop-detected? v (:max-bkp-timeouts cfg)))
+               (conj {:type :usage-cache-bkp-timeout-loop
+                      :bkp-timeout-loops (:bkp-timeout-loops v)
+                      :bkp-timeout-loop? (:bkp-timeout-loop? v)
+                      :last-usage-save-result (:last-usage-save-result v)})
+
+               (and (pos? (long (:total-ops put-stats 0)))
+                    (> (double (:error-rate put-stats 0.0)) (double (:max-fg-error-rate cfg))))
+               (conj {:type :foreground-s3-error-rate-breach
+                      :op :put
+                      :phase fg-phase-key
+                      :error-rate (:error-rate put-stats)
+                      :max-error-rate (:max-fg-error-rate cfg)})
+
+               (and (pos? (long (:total-ops get-stats 0)))
+                    (> (double (:error-rate get-stats 0.0)) (double (:max-fg-error-rate cfg))))
+               (conj {:type :foreground-s3-error-rate-breach
+                      :op :get
+                      :phase fg-phase-key
+                      :error-rate (:error-rate get-stats)
+                      :max-error-rate (:max-fg-error-rate cfg)})
+
+               (let [put-p99 (get-in put-stats [:latency-ms :p99])]
+                 (and (number? put-p99) (number? (:sla-put-p99-ms cfg))
+                      (> (double put-p99) (double (:sla-put-p99-ms cfg)))))
+               (conj {:type :foreground-put-sla-breach
+                      :phase fg-phase-key
+                      :p99-ms (get-in put-stats [:latency-ms :p99])
+                      :limit-ms (:sla-put-p99-ms cfg)})
+
+               (let [get-p99 (get-in get-stats [:latency-ms :p99])]
+                 (and (number? get-p99) (number? (:sla-get-p99-ms cfg))
+                      (> (double get-p99) (double (:sla-get-p99-ms cfg)))))
+               (conj {:type :foreground-get-sla-breach
+                      :phase fg-phase-key
+                      :p99-ms (get-in get-stats [:latency-ms :p99])
+                      :limit-ms (:sla-get-p99-ms cfg)})
+
+               (and p99-ratio (number? (:sla-p99-ratio cfg))
+                    (> p99-ratio (double (:sla-p99-ratio cfg))))
+               (conj {:type :foreground-sla-p99-ratio-breach
+                      :phase fg-phase-key
+                      :baseline-p99-ms base-p99
+                      :phase-p99-ms fg-p99
+                      :ratio p99-ratio
+                      :limit (:sla-p99-ratio cfg)}))]
+         {:valid? (cond
+                    (seq errors) false
+                    (seq missing) :unknown
+                    :else true)
+          :missing-evidence missing
+          :fg-phase fg-phase-key
+          :cycle-observations cycle-pts
+          :put-stats put-stats
+          :get-stats get-stats
+          :errors errors})))))
