@@ -19,6 +19,7 @@
 (deftest scanner-admin-routes-and-registry-test
   (is (= 9 (count workloads/scanner-workloads)))
   (is (= "/rustfs/admin/v3/scanner/status" (:scanner-status admin/paths)))
+  (is (= "/rustfs/admin/v3/accountinfo" (:account-info admin/paths)))
   (is (= "/rustfs/admin/v3/datausageinfo" (:data-usage admin/paths)))
   (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/paths))))
 
@@ -398,3 +399,186 @@
             (is (= s3-is-deleted? state-has-deleted?))
             (when s3-is-deleted?
               (is (true? (get-in ver-op [:value :repl-delete-converged?]))))))))))
+
+(deftest scanner-usage-poll-triad-non-regression-test
+  (let [chk (sc/scanner-usage-convergence-checker)
+        verify-base {:usage-state :certified
+                     :expected-objects 6
+                     :observed-objects 6
+                     :bucket-failure-debt 0
+                     :readonly-tmp-restore-ok? true
+                     :legacy-floor-self-healed? true
+                     :ilm-decrement-reflected? true
+                     :certified-bucket-quota-503s 0}
+        verify-op {:process 0 :type :ok :f :scanner-usage-verify :value verify-base}]
+
+    (testing ":scanner-usage-poll queries the User-Facing API Triad and tolerates absent optional fields"
+      (let [{:keys [client]} ((sw/scanner-workloads :scanner-usage-convergence) {:bucket "fixture"})
+            c (assoc client :node "n1" :state (atom {}))
+            seen-paths (atom [])]
+        (with-redefs [admin/admin-request!
+                      (fn [{:keys [path]}]
+                        (swap! seen-paths conj path)
+                        (cond
+                          (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                          {:status 200
+                           :body (str "{\"snapshot_view\":true,\"buckets_count\":1,"
+                                      "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":4,\"bucket_incarnation\":\"inc-1\"}},"
+                                      "\"observed_buckets\":{\"fixture\":{\"objects\":4,\"size\":40,\"completed_at\":1000}},"
+                                      "\"unmeasured_buckets\":[]}")}
+
+                          (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                          {:status 200
+                           :body (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
+                                      "\"usage_value_state\":\"certified\",\"objects\":4,\"size\":40,"
+                                      "\"scan_progress\":{\"stage\":\"completed\",\"updated_at\":1000,\"objects\":4,\"size\":40,\"sources_observed\":1,\"sources_total\":1}}]}")}
+
+                          (= path "/rustfs/admin/v3/info")
+                          {:status 200 :body "{\"buckets\":{\"count\":1},\"objects\":{\"count\":4},\"usage\":{\"size\":40}}"}
+
+                          :else {:status 200 :body "{}"}))]
+          (let [op (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll})]
+            (is (= :ok (:type op)))
+            (is (some #{"/rustfs/admin/v3/datausageinfo?view=snapshot"} @seen-paths))
+            (is (some #{"/rustfs/admin/v3/accountinfo?view=snapshot"} @seen-paths))
+            (is (some #{"/rustfs/admin/v3/info"} @seen-paths))
+            (is (== 4 (get-in op [:value :bucket-usage "objects_count"])))
+            (is (false? (get-in op [:value :account-bucket "initial_scan"])))
+            (is (== 4 (get-in op [:value :server-info :objects "count"])))))
+
+        ;; Backward-compatibility: older synthetic fixture without accountinfo/info fields
+        (with-redefs [admin/admin-request!
+                      (fn [{:keys [path]}]
+                        (if (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                          {:status 200 :body "{\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":6}}}"}
+                          {:status 404 :body ""}))]
+          (let [op (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll})
+                res (checker/check chk {:bucket "fixture"} (mk-history [op verify-op]) {})]
+            (is (= :ok (:type op)))
+            (is (true? (:valid? res)))))))
+
+    (testing "passes when non-quiescent observed_usage survives live scan_progress resets and promotes to certified"
+      (let [ops [{:process 0 :type :ok :f :scanner-usage-poll
+                  :value {:bucket "fixture"
+                          :bucket-usage nil
+                          :account-bucket {"name" "fixture" "initial_scan" true
+                                           "scan_progress" {"stage" "scanning"}}
+                          :account-buckets [{"name" "fixture" "initial_scan" true}]
+                          :data-usage {:buckets-usage {} :unmeasured-buckets ["fixture"] :buckets-count 1}
+                          :server-info {:objects {"error" "data usage snapshot unavailable"}
+                                        :usage {"error" "data usage snapshot unavailable"}}}}
+                 {:process 0 :type :ok :f :scanner-usage-poll
+                  :value {:bucket "fixture"
+                          :bucket-usage nil
+                          :account-bucket {"name" "fixture" "initial_scan" true
+                                           "observed_usage" {"objects" 10 "size" 100 "completed_at" 1000}
+                                           "scan_progress" {"stage" "scanning" "objects" 2 "partial" true}}
+                          :account-buckets [{"name" "fixture" "initial_scan" true
+                                             "observed_usage" {"objects" 10 "size" 100 "completed_at" 1000}}]
+                          :data-usage {:buckets-usage {}
+                                       :observed-buckets {"fixture" {"objects" 10 "size" 100 "completed_at" 1000}}
+                                       :unmeasured-buckets ["fixture"]
+                                       :buckets-count 1}
+                          :server-info {:objects {"error" "data usage snapshot unavailable"}
+                                        :usage {"error" "data usage snapshot unavailable"}}}}
+                 {:process 0 :type :ok :f :scanner-usage-poll
+                  :value {:bucket "fixture"
+                          :bucket-usage {"usage_value_state" "certified" "objects_count" 10 "bucket_incarnation" "inc-1"}
+                          :account-bucket {"name" "fixture" "initial_scan" false "objects" 10 "usage_value_state" "certified"}
+                          :account-buckets [{"name" "fixture" "initial_scan" false "objects" 10 "usage_value_state" "certified"}]
+                          :data-usage {:buckets-usage {"fixture" {"usage_value_state" "certified" "objects_count" 10 "bucket_incarnation" "inc-1"}}
+                                       :buckets-count 1}
+                          :server-info {:objects {"count" 10} :usage {"size" 100}}}}
+                 {:process 1 :type :ok :f :scanner-delete :value {:key "usage/p-0/k-1"}}
+                 {:process 0 :type :ok :f :scanner-usage-poll
+                  :value {:bucket "fixture"
+                          :bucket-usage {"usage_value_state" "carried" "objects_count" 10 "bucket_incarnation" "inc-1"}
+                          :account-bucket {"name" "fixture" "initial_scan" false "objects" 10 "usage_value_state" "carried"
+                                           "scan_progress" {"stage" "scanning"}}
+                          :account-buckets [{"name" "fixture" "initial_scan" false "objects" 10 "usage_value_state" "carried"}]
+                          :data-usage {:buckets-usage {"fixture" {"usage_value_state" "carried" "objects_count" 10 "bucket_incarnation" "inc-1"}}
+                                       :buckets-count 1}
+                          :server-info {:objects {"count" 10} :usage {"size" 100}}}}
+                 {:process 0 :type :ok :f :scanner-usage-poll
+                  :value {:bucket "fixture"
+                          :bucket-usage {"usage_value_state" "certified" "objects_count" 6 "bucket_incarnation" "inc-1"}
+                          :account-bucket {"name" "fixture" "initial_scan" false "objects" 6 "usage_value_state" "certified"
+                                           "scan_progress" {"stage" "completed" "objects" 6}}
+                          :account-buckets [{"name" "fixture" "initial_scan" false "objects" 6 "usage_value_state" "certified"}]
+                          :data-usage {:buckets-usage {"fixture" {"usage_value_state" "certified" "objects_count" 6 "bucket_incarnation" "inc-1"}}
+                                       :buckets-count 1}
+                          :server-info {:objects {"count" 6} :usage {"size" 60}}}}
+                 verify-op]
+            res (checker/check chk {:bucket "fixture"} (mk-history ops) {})]
+        (is (true? (:valid? res)) (pr-str res))
+        (is (empty? (:errors res)))))
+
+    (testing "catches :initial-scan-regression-under-live-writes when certified regresses to initial_scan=true or observed_usage disappears"
+      (let [completed-poll {:process 0 :type :ok :f :scanner-usage-poll
+                            :value {:bucket "fixture"
+                                    :bucket-usage {"usage_value_state" "certified" "objects_count" 8 "bucket_incarnation" "inc-1"}
+                                    :account-bucket {"name" "fixture" "initial_scan" false "objects" 8 "usage_value_state" "certified"}}}
+            observed-poll {:process 0 :type :ok :f :scanner-usage-poll
+                           :value {:bucket "fixture"
+                                   :bucket-usage nil
+                                   :bucket-incarnation "inc-1"
+                                   :account-bucket {"name" "fixture" "initial_scan" true
+                                                    "observed_usage" {"objects" 8 "size" 80 "completed_at" 1000}}}}
+            regress-initial-true {:process 0 :type :ok :f :scanner-usage-poll
+                                  :value {:bucket "fixture"
+                                          :bucket-usage nil
+                                          :account-bucket {"name" "fixture" "initial_scan" true
+                                                           "scan_progress" {"stage" "scanning"}}}}
+            regress-lost-both {:process 0 :type :ok :f :scanner-usage-poll
+                               :value {:bucket "fixture"
+                                       :bucket-usage nil
+                                       :account-bucket {"name" "fixture" "initial_scan" false
+                                                        "scan_progress" {"stage" "scanning"}}}}
+            new-incarnation {:process 0 :type :ok :f :scanner-usage-poll
+                             :value {:bucket "fixture"
+                                     :bucket-usage nil
+                                     :bucket-incarnation "inc-2"
+                                     :account-bucket {"name" "fixture" "initial_scan" true
+                                                      "scan_progress" {"stage" "scanning"}}}}]
+        (doseq [bad-poll [regress-initial-true regress-lost-both]]
+          (let [res (checker/check chk {:bucket "fixture"} (mk-history [completed-poll bad-poll verify-op]) {})]
+            (is (false? (:valid? res)))
+            (is (some #(= :initial-scan-regression-under-live-writes (:type %)) (:errors res)))))
+        (let [res (checker/check chk {:bucket "fixture"} (mk-history [observed-poll regress-lost-both verify-op]) {})]
+          (is (false? (:valid? res)))
+          (is (some #(= :initial-scan-regression-under-live-writes (:type %)) (:errors res))))
+        (let [res (checker/check chk {:bucket "fixture"} (mk-history [completed-poll new-incarnation verify-op]) {})]
+          (is (true? (:valid? res)) "new bucket incarnation must not trigger false regression"))))
+
+    (testing "catches :server-info-usage-unavailable-after-complete-coverage only when all visible buckets are certified/carried"
+      (let [observed-only-poll {:process 0 :type :ok :f :scanner-usage-poll
+                                :value {:bucket "fixture"
+                                        :bucket-usage {"usage_value_state" "carried" "objects_count" 5}
+                                        :account-buckets [{"name" "fixture" "initial_scan" false "objects" 5}
+                                                          {"name" "other" "initial_scan" true
+                                                           "observed_usage" {"objects" 2 "size" 20 "completed_at" 1000}}]
+                                        :data-usage {:buckets-usage {"fixture" {"usage_value_state" "carried" "objects_count" 5}}
+                                                     :observed-buckets {"other" {"objects" 2 "size" 20 "completed_at" 1000}}
+                                                     :unmeasured-buckets ["other"]
+                                                     :buckets-count 2}
+                                        :server-info {:objects {"error" "data usage snapshot unavailable"}
+                                                      :usage {"error" "data usage snapshot unavailable"}}}}
+            certified-obj-err {:process 0 :type :ok :f :scanner-usage-poll
+                               :value {:bucket "fixture"
+                                       :bucket-usage {"usage_value_state" "certified" "objects_count" 5}
+                                       :account-buckets [{"name" "fixture" "initial_scan" false "objects" 5}
+                                                         {"name" "other" "initial_scan" false "objects" 2}]
+                                       :data-usage {:buckets-usage {"fixture" {"usage_value_state" "certified" "objects_count" 5}
+                                                                    "other" {"usage_value_state" "certified" "objects_count" 2}}
+                                                    :buckets-count 2}
+                                       :server-info {:objects {"error" "data usage snapshot unavailable"}
+                                                     :usage {"size" 70}}}}
+            certified-usage-err (assoc-in certified-obj-err [:value :server-info]
+                                          {:objects {"count" 7}
+                                           :usage {"error" "data usage snapshot unavailable"}})]
+        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [observed-only-poll verify-op]) {})))
+            "uncertified observed buckets keep /info fail-closed under #10828")
+        (doseq [bad-poll [certified-obj-err certified-usage-err]]
+          (let [res (checker/check chk {:bucket "fixture"} (mk-history [bad-poll verify-op]) {})]
+            (is (false? (:valid? res)))
+            (is (some #(= :server-info-usage-unavailable-after-complete-coverage (:type %)) (:errors res)))))))))
