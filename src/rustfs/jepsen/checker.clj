@@ -1573,6 +1573,11 @@
             tag-verifies (ok-by-f :versioned-tag-restart-verify)
             ec2-ops (ok-by-f :ec2-split-slowtail-probe)
             final-verifies (ok-by-f :overwrite-final-verify)
+            restart (first (filter #(true? (get-in % [:value :restarted?]))
+                                   (ok-by-f :overwrite-restart-barrier)))
+            restart-observed? (and restart
+                                   (every? #(< (:index %) (:index restart)) witnessed-ops)
+                                   (every? #(< (:index restart) (:index %)) (concat tag-verifies final-verifies)))
 
             witnessed-errors
             (for [op witnessed-ops
@@ -1728,6 +1733,17 @@
 
             final-errors
             (concat
+             ;; Agreement alone cannot rule out every reader resurrecting the aborted write.
+             (for [probe witnessed-ops
+                   :let [{:keys [key v1-sha256]} (:value probe)]
+                   op final-verifies
+                   :let [{:keys [endpoint objects]} (:value op)
+                         actual (get objects key)]
+                   :when (or (not (true? (:found? actual)))
+                             (nil? v1-sha256)
+                             (not= v1-sha256 (:sha256 actual)))]
+               {:type :healed-overwrite-lost-after-restart
+                :endpoint endpoint :key key :expected v1-sha256 :actual (:sha256 actual)})
              (for [op final-verifies
                    :let [{:keys [endpoint residual-backup-files residual-receipt-files]} (:value op)
                          bkp-cnt (residue-count residual-backup-files)
@@ -1754,6 +1770,7 @@
         {:valid? (cond
                    (seq errors) false
                    (or (empty? witnessed-ops)
+                       (not restart-observed?)
                        (not residue-checked?)
                        (empty? skew-ops)
                        (empty? consec-ops)
