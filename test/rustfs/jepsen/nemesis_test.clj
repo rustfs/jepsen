@@ -159,6 +159,49 @@
       (is (= rdb/daemon-user (first @launch)))
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
 
+(deftest expansion-checks-mounted-candidate-on-every-setup
+  (let [calls (atom [])
+        mounted (atom true)
+        digest (atom "pinned")
+        test {:local-binary "/fixture/rustfs" :expansion-gate? true :candidate-sha256 "pinned"}]
+    (with-redefs [c/upload (fn [source target] (swap! calls conj [:upload source target]))
+                  c/exec (fn [cmd & _]
+                           (swap! calls conj cmd)
+                           (case cmd
+                             :mountpoint (if @mounted "mounted" "upload")
+                             :sha256sum (str @digest "  " rdb/binary-path)
+                             :test nil
+                             :chmod nil))]
+      (rdb/install-release! test)
+      (is (= [:mountpoint :sha256sum :test] @calls))
+      (reset! calls [])
+      (reset! digest "changed")
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SHA-256" (rdb/install-release! test)))
+      (is (= [:mountpoint :sha256sum] @calls))
+      (reset! calls [])
+      (reset! digest "pinned")
+      (reset! mounted false)
+      (rdb/install-release! test)
+      (is (= [:mountpoint [:upload "/fixture/rustfs" rdb/binary-path] :sha256sum :chmod] @calls))
+      (reset! calls [])
+      (rdb/install-release! (dissoc test :candidate-sha256))
+      (is (= [[:upload "/fixture/rustfs" rdb/binary-path] :chmod] @calls)))))
+
+(deftest expansion-restart-matches-rustfs-after-shell-exec
+  (let [test {:nodes ["n1" "n2"] :topology :2x2 :s3-port 9000 :expansion-gate? true}
+        launch (atom nil)]
+    ;; Capture the real start-stop-daemon arguments produced by Jepsen.
+    (with-redefs [rdb/write-credentials! (constantly nil)
+                  rdb/data-device-ids! (constantly ["1" "2"])
+                  c/exec (fn [& [_ command args]]
+                           (when (= :start-stop-daemon command)
+                             (reset! launch args)))]
+      (is (= :started (db/start! (rdb/db) test "n1")))
+      (let [options (set (partition 2 1 (flatten @launch)))]
+        (is (contains? options [:--pidfile rdb/pid-file]))
+        (is (contains? options [:--exec rdb/binary-path]))
+        (is (contains? options [:--startas "/bin/sh"]))))))
+
 (deftest new-storage-and-network-chaos-nemeses-test
   (testing "supported-faults includes all 20 fault injectors"
     (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
