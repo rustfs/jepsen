@@ -736,3 +736,67 @@
       (fn [client _]
         (is (thrown? SdkClientException
                      (s3/delete-objects! client "slow-bkt" [{:key "slow-k"}] :timeout-ms 150)))))))
+
+(deftest post-object-sigv4-policy-lifetime-wire-test
+  (testing "build-sigv4-post-form signs against signed-at UTC day across midnight and submits over HTTP (#10856)"
+    (let [signed-at (Instant/parse "2026-12-22T23:50:00Z")
+          expires-at (Instant/parse "2026-12-23T05:50:00Z")
+          form (s3/build-sigv4-post-form
+                {:bucket "skew-bkt"
+                 :key "logs/aged.log"
+                 :payload "aged-post-body"
+                 :access-key "ak-test"
+                 :secret-key "sk-test"
+                 :region "us-east-1"
+                 :signed-at signed-at
+                 :expires-at expires-at
+                 :success-action-status 204})]
+      (is (= "20261222T235000Z" (:amz-date form)))
+      (is (= "20261222" (:date-stamp form)))
+      (is (= "ak-test/20261222/us-east-1/s3/aws4_request" (:credential form)))
+      (is (str/includes? (:policy-json form) "\"expiration\":\"2026-12-23T05:50:00Z\""))
+      (is (str/includes? (:policy-json form) "{\"x-amz-date\":\"20261222T235000Z\"}"))
+      (is (= 64 (count (:signature form)))))
+    (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+          captured (atom nil)]
+      (.createContext srv "/"
+                      (reify HttpHandler
+                        (handle [_ exch]
+                          (let [body-str (String. (.readAllBytes (.getRequestBody exch)) StandardCharsets/UTF_8)
+                                ctype (.getFirst (.getRequestHeaders exch) "Content-Type")
+                                path (.getRawPath (.getRequestURI exch))]
+                            (reset! captured {:method (.getRequestMethod exch)
+                                              :path path
+                                              :content-type ctype
+                                              :body body-str})
+                            (if (str/includes? body-str "logs/future.log")
+                              (xml-response! exch 403 "<Error><Code>RequestTimeTooSkewed</Code></Error>")
+                              (do (.sendResponseHeaders exch 204 -1)
+                                  (.close exch)))))))
+      (.start srv)
+      (try
+        (let [http (admin/make-http-client 2000)
+              ep (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+              now (Instant/now)]
+          (try
+            (let [aged (s3/post-object-form!
+                        {:http http :endpoint ep :bucket "skew-bkt" :key "logs/aged.log"
+                         :payload "aged-ok" :access-key "ak" :secret-key "sk"
+                         :signed-at (.minusSeconds now 3600)
+                         :expires-at (.plusSeconds now 18000)})]
+              (is (= 204 (:status aged)))
+              (is (= "POST" (:method @captured)))
+              (is (= "/skew-bkt" (:path @captured)))
+              (is (str/starts-with? (str (:content-type @captured)) "multipart/form-data; boundary="))
+              (is (str/includes? (:body @captured) "aged-ok")))
+            (let [future-resp (s3/post-object-form!
+                               {:http http :endpoint ep :bucket "skew-bkt" :key "logs/future.log"
+                                :payload "future-bad" :access-key "ak" :secret-key "sk"
+                                :signed-at (.plusSeconds now 1200)
+                                :expires-at (.plusSeconds now 7200)})]
+              (is (= 403 (:status future-resp)))
+              (is (= "RequestTimeTooSkewed" (:error-code future-resp))))
+            (finally
+              (admin/close-http-client! http))))
+        (finally
+          (.stop srv 0))))))

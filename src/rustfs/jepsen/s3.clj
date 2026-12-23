@@ -15,9 +15,12 @@
            [java.net ConnectException InetSocketAddress Socket SocketTimeoutException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
-           [java.time Duration Instant]
+           [java.time Duration Instant ZoneOffset]
+           [java.time.format DateTimeFormatter]
            [java.util Base64]
            [java.util.zip CRC32]
+           [javax.crypto Mac]
+           [javax.crypto.spec SecretKeySpec]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
            [software.amazon.awssdk.core ResponseBytes]
@@ -1880,3 +1883,108 @@
                   :steps @steps}
           anomalies (detect-expect-100-continue-anomalies result)]
       (assoc result :ok? (empty? anomalies) :anomalies anomalies))))
+
+(def ^:private post-amz-date-fmt
+  (.withZone (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") ZoneOffset/UTC))
+
+(def ^:private post-day-fmt
+  (.withZone (DateTimeFormatter/ofPattern "yyyyMMdd") ZoneOffset/UTC))
+
+(def ^:private post-iso-expiry-fmt
+  (.withZone (DateTimeFormatter/ofPattern "yyyy-MM-dd'T'HH:mm:ss'Z'") ZoneOffset/UTC))
+
+(defn- post-hmac-sha256-hex
+  ^String [^bytes key ^String data]
+  (let [mac (Mac/getInstance "HmacSHA256")]
+    (.init mac (SecretKeySpec. key "HmacSHA256"))
+    (apply str (map #(format "%02x" (bit-and % 0xff))
+                    (.doFinal mac (.getBytes data StandardCharsets/UTF_8))))))
+
+(defn- json-escape-post
+  ^String [^String s]
+  (-> s
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")))
+
+(defn build-sigv4-post-form
+  "Build a SigV4 browser POST (`PostObject`) multipart/form-data payload with explicit
+  `:signed-at` and `:expires-at` instants so distributed tests can verify aged (>15m)
+  unexpired policies as well as expired and future-skewed forms (`rustfs/rustfs#10856`)."
+  [{:keys [bucket key payload access-key secret-key region signed-at expires-at
+           session-token success-action-status boundary]
+    :or {region "us-east-1"
+         boundary "----RustfsJepsenPost10856"}}]
+  (let [^Instant signed-inst (or signed-at (Instant/now))
+        ^Instant expires-inst (or expires-at (.plusSeconds signed-inst 3600))
+        amz-date (.format post-amz-date-fmt signed-inst)
+        day (.format post-day-fmt signed-inst)
+        expiration (.format post-iso-expiry-fmt expires-inst)
+        credential (str access-key "/" day "/" region "/s3/aws4_request")
+        conds (cond-> [["bucket" bucket]
+                       ["key" key]
+                       ["x-amz-algorithm" "AWS4-HMAC-SHA256"]
+                       ["x-amz-credential" credential]
+                       ["x-amz-date" amz-date]]
+                success-action-status (conj ["success_action_status" (str success-action-status)])
+                session-token (conj ["x-amz-security-token" session-token]))
+        cond-json (str/join "," (map (fn [[k v]]
+                                       (str "{\"" (json-escape-post k) "\":\"" (json-escape-post v) "\"}"))
+                                     conds))
+        policy-json (str "{\"expiration\":\"" expiration "\",\"conditions\":[" cond-json "]}")
+        policy-b64 (.encodeToString (Base64/getEncoder) (.getBytes policy-json StandardCharsets/UTF_8))
+        signing-key (admin/sigv4-derive-key-bytes secret-key day region "s3")
+        signature (post-hmac-sha256-hex signing-key policy-b64)
+        fields (cond-> [["key" key]
+                        ["policy" policy-b64]
+                        ["x-amz-algorithm" "AWS4-HMAC-SHA256"]
+                        ["x-amz-credential" credential]
+                        ["x-amz-date" amz-date]
+                        ["x-amz-signature" signature]]
+                 success-action-status (conj ["success_action_status" (str success-action-status)])
+                 session-token (conj ["x-amz-security-token" session-token]))
+        payload-bytes (if (bytes? payload)
+                        ^bytes payload
+                        (.getBytes (str (or payload "")) StandardCharsets/UTF_8))
+        baos (ByteArrayOutputStream.)]
+    (doseq [[fname fval] fields]
+      (.write baos (.getBytes (str "--" boundary "\r\n"
+                                   "Content-Disposition: form-data; name=\"" fname "\"\r\n\r\n"
+                                   fval "\r\n")
+                              StandardCharsets/UTF_8)))
+    (.write baos (.getBytes (str "--" boundary "\r\n"
+                                 "Content-Disposition: form-data; name=\"file\"; filename=\"upload.bin\"\r\n"
+                                 "Content-Type: application/octet-stream\r\n\r\n")
+                            StandardCharsets/UTF_8))
+    (.write baos payload-bytes)
+    (.write baos (.getBytes (str "\r\n--" boundary "--\r\n") StandardCharsets/UTF_8))
+    {:boundary boundary
+     :content-type (str "multipart/form-data; boundary=" boundary)
+     :amz-date amz-date
+     :date-stamp day
+     :expiration expiration
+     :credential credential
+     :policy-json policy-json
+     :policy-b64 policy-b64
+     :signature signature
+     :body (.toByteArray baos)}))
+
+(defn post-object-form!
+  "Submit a SigV4 `PostObject` multipart form built via `build-sigv4-post-form` to
+  `POST {endpoint}/{bucket}` and return `{:status :body :error-code :form}`."
+  [{:keys [http endpoint bucket timeout-ms] :or {timeout-ms 10000} :as opts}]
+  (let [form (build-sigv4-post-form opts)
+        base (str/replace (str endpoint) #"/+$" "")
+        url (str base "/" bucket)
+        ^java.net.http.HttpClient cli (or http (admin/make-http-client timeout-ms))
+        req (-> (java.net.http.HttpRequest/newBuilder (URI/create url))
+                (.timeout (Duration/ofMillis timeout-ms))
+                (.header "Content-Type" (:content-type form))
+                (.POST (java.net.http.HttpRequest$BodyPublishers/ofByteArray ^bytes (:body form)))
+                (.build))
+        resp (.send cli req (java.net.http.HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+        body (.body resp)
+        err-code (second (re-find #"<Code>([^<]+)</Code>" (str body)))]
+    {:status (.statusCode resp)
+     :body body
+     :error-code err-code
+     :form form}))
