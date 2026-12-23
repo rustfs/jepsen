@@ -20,7 +20,7 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | `register` | Bounded Knossos per key | Linearizable PUT / GET / DELETE and conditional CAS, strict HTTP 200 payload corruption detection, explicit success and conflict samples |
 | `append` | Elle `list-append` + `append-coverage-checker` | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item), non-vacuous append coverage, strict HTTP 200 payload parsing |
 | `versioned` | `versioned-checker` | Non-empty unique `VersionId`, zero lost/resurrected versions, single `isLatest`, exact SHA-256 (including `:info` PUTs), hard version delete, cross-node `ListObjectVersions` convergence |
-| `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
+| `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, empty `ListParts` (`0` parts, `#10678`) and single-part `ListParts` (`1` part) availability under single-node faults, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
 | `list` | `list-consistency-checker` | Complete cross-node `ListObjectsV2` convergence over overwrites & nested prefixes, zero deleted resurrections, zero phantom or duplicate keys |
 
 ## Storage Engine Chaos Workloads (`--suite storage`)

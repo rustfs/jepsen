@@ -641,89 +641,684 @@
                 history)]
     (into completed (filter #(= :complete-multipart (:f %))) (vals open))))
 
+(def ^:private default-boot-readiness-ms 15000)
+
+(def ^:private multipart-quorum-fault-pairs
+  {:start-partition :stop-partition
+   :start-asymmetric-partition :stop-asymmetric-partition
+   :crash-all :restart-all
+   :start-packet :stop-packet
+   :fill-disk :clear-disk-full
+   :slow-disk :restore-slow-disk
+   :corrupt-shard :heal-bitrot
+   :inject-silent-bitrot :check-silent-bitrot
+   :upgrade-node :restore-rolling-upgrade
+   :rollback-node :restore-rolling-upgrade
+   :swap-donor-shard :restore-donor-shard
+   :start-slow-lock-peer :stop-slow-lock-peer
+   :isolate-stale-node :rejoin-stale-node
+   :start-site-wan-partition :stop-site-wan-partition
+   :start-site-wan-clog :stop-site-wan-clog})
+
+(def ^:private multipart-quorum-fault-stops
+  (reduce-kv (fn [acc start-f stop-f]
+               (update acc stop-f (fnil conj #{}) start-f))
+             {}
+             multipart-quorum-fault-pairs))
+
+(def ^:private multipart-node-outage-faults
+  {:kill   {:kind :start :state-key :killed :inflight-key :shutting-down :pending-key :pending-kills  :node-status :killed  :majority :kill-majority  :boot? false}
+   :start  {:kind :stop  :state-key :killed :inflight-key :shutting-down :pending-key :pending-kills  :node-status :started :majority :kill-majority  :boot? true}
+   :pause  {:kind :start :state-key :paused :inflight-key :pausing       :pending-key :pending-pauses :node-status :paused  :majority :pause-majority :boot? false}
+   :resume {:kind :stop  :state-key :paused :inflight-key :pausing       :pending-key :pending-pauses :node-status :resumed :majority :pause-majority :boot? false}})
+
+(defn- op-coordinator
+  [op]
+  (or (:coordinator op)
+      (:node op)
+      (get-in op [:value :coordinator])
+      (get-in op [:value :node])))
+
+(defn- multipart-topology-tolerance
+  [test]
+  (let [spec (or (get topo/topologies (:topology test))
+                 (when (and (number? (:nodes test)) (number? (:drives-per-node test)))
+                   (topo/topology-spec :custom (:nodes test) (:drives-per-node test) ""))
+                 (:4x4 topo/topologies))
+        set-size (:set-size spec)
+        required-quorum (max (:write-quorum spec) (:read-quorum spec))
+        site-nodes (or (:nodes-per-site spec) (:nodes spec))
+        pools (long (max 1 (or (:pools test) 1)))
+        cluster-nodes (cond
+                        (and (sequential? (:nodes test)) (seq (:nodes test)))
+                        (count (distinct (:nodes test)))
+
+                        (number? (:nodes test))
+                        (long (:nodes test))
+
+                        (:dual-site? spec)
+                        (:nodes spec)
+
+                        :else
+                        (* (:nodes spec) pools))
+        per-node-per-set (max 1 (quot (+ set-size site-nodes -1) site-nodes))
+        max-drive-faults (max 0 (- set-size required-quorum))
+        max-node-faults (min (:max-tolerable-node-faults spec)
+                             (max 0 (- site-nodes (:lock-quorum spec))))]
+    {:site-nodes site-nodes
+     :cluster-nodes cluster-nodes
+     :per-node-per-set per-node-per-set
+     :max-drive-faults max-drive-faults
+     :max-node-faults max-node-faults}))
+
+(defn- node-outage-target-bound
+  "Worst-case node count selected by `jepsen.nemesis.combined/db-nodes` for
+  a symbolic target spec on `cluster-nodes`."
+  [value {:keys [cluster-nodes]}]
+  (case value
+    :one 1
+    :minority (quot (long cluster-nodes) 2)
+    :minority-third (quot (max 0 (dec (long cluster-nodes))) 3)
+    nil))
+
+(defn- pair-nemesis-targets
+  "Map each non-completion nemesis `:kill`/`:pause`/`:start`/`:resume` index to
+  the target node set reported by its matching completion map, when present."
+  [history]
+  (first
+   (reduce (fn [[paired open] [pos {:keys [process f value exception]}]]
+             (if-not (and (= :nemesis process)
+                          (contains? multipart-node-outage-faults f))
+               [paired open]
+               (let [{:keys [node-status]} (get multipart-node-outage-faults f)]
+                 (cond
+                   exception
+                   [paired (dissoc open f)]
+
+                   (map? value)
+                   (let [targets (into #{} (for [[n st] value :when (= node-status st)] n))]
+                     [(if-let [inv-pos (get open f)]
+                        (assoc paired inv-pos targets)
+                        paired)
+                      (dissoc open f)])
+
+                   :else
+                   [paired (assoc open f pos)]))))
+           [{} {}]
+           (map-indexed vector history))))
+
+(defn- advance-node-outage-fault
+  [state pos op tolerance paired-targets
+   {:keys [kind state-key inflight-key pending-key node-status majority boot?]}]
+  (let [{:keys [value exception time]} op
+        paired? (contains? paired-targets pos)]
+    (case kind
+      :start
+      (cond
+        exception
+        (-> state
+            (assoc inflight-key #{})
+            (assoc pending-key 0)
+            (update :quorum-faults disj majority))
+
+        (map? value)
+        (let [targets (into #{} (for [[n st] value :when (= node-status st)] n))]
+          (-> state
+              (assoc inflight-key #{})
+              (assoc pending-key 0)
+              (update :quorum-faults disj majority)
+              (update state-key into targets)
+              (update :booting #(apply dissoc % targets))))
+
+        paired?
+        (let [targets (get paired-targets pos)
+              bound (node-outage-target-bound value tolerance)
+              bounded-target? (or (sequential? value)
+                                  (set? value)
+                                  (and (some? bound)
+                                       (<= bound (:max-node-faults tolerance))))]
+          (cond-> (-> state
+                      (update inflight-key into targets)
+                      (update :booting #(apply dissoc % targets)))
+            (not bounded-target?) (update :quorum-faults conj majority)))
+
+        (or (sequential? value) (set? value))
+        (-> state
+            (update state-key into value)
+            (update :booting #(apply dissoc % value)))
+
+        (some? (node-outage-target-bound value tolerance))
+        (let [bound (node-outage-target-bound value tolerance)]
+          (if (<= bound (:max-node-faults tolerance))
+            (update state pending-key (fnil + 0) bound)
+            (update state :quorum-faults conj majority)))
+
+        :else
+        (update state :quorum-faults conj majority))
+
+      :stop
+      (cond
+        exception state
+
+        (map? value)
+        (let [recovered (into #{} (for [[n st] value :when (= node-status st)] n))
+              newly-booting (if boot? (set/intersection (:killed state) recovered) #{})]
+          (cond-> (-> state
+                      (assoc inflight-key #{})
+                      (assoc pending-key 0)
+                      (update :quorum-faults disj majority)
+                      (update state-key #(apply disj % recovered)))
+            (seq newly-booting) (update :booting merge (zipmap newly-booting (repeat time)))))
+
+        (and (not paired?) (or (sequential? value) (set? value)))
+        (let [recovered (set value)
+              newly-booting (if boot? (set/intersection (:killed state) recovered) #{})]
+          (cond-> (-> state
+                      (assoc inflight-key #{})
+                      (assoc pending-key 0)
+                      (update :quorum-faults disj majority)
+                      (update state-key #(apply disj % recovered)))
+            (seq newly-booting) (update :booting merge (zipmap newly-booting (repeat time)))))
+
+        :else state))))
+
+(defn- advance-multipart-fault-state
+  [state pos op tolerance paired-targets has-clock-offsets?]
+  (let [{:keys [f value process type exception time]} op]
+    (if-let [outage-spec (get multipart-node-outage-faults f)]
+      (advance-node-outage-fault state pos op tolerance paired-targets outage-spec)
+      (cond
+        (#{:fail-drive :readonly-drive} f)
+        (cond
+          exception
+          (update state :pending-drives #(max 0 (dec (or % 0))))
+
+          (and (map? value) (:node value))
+          (-> state
+              (update :pending-drives #(max 0 (dec (or % 0))))
+              (update :drives conj [(:node value) (:dir value)]))
+
+          :else
+          (update state :pending-drives (fnil inc 0)))
+
+        (#{:restore-drive :restore-readonly-drive} f)
+        (cond
+          (sequential? value)
+          (-> state
+              (assoc :pending-drives 0)
+              (update :drives #(apply disj % value)))
+
+          (or (some? value) (not= :nemesis process))
+          (-> state
+              (assoc :pending-drives 0)
+              (assoc :drives #{}))
+
+          :else state)
+
+        (= :crash-all f)
+        (cond-> (update state :quorum-faults conj :crash-all)
+          (map? value)
+          (-> (update :killed into (for [[n st] value :when (= :killed st)] n))
+              (update :booting #(apply dissoc % (keys value)))))
+
+        (= :restart-all f)
+        (if (or (map? value) (not= :nemesis process))
+          (let [started (if (map? value)
+                          (into #{} (for [[n st] value :when (= :started st)] n))
+                          (:killed state))
+                newly-booting (set/intersection (:killed state) started)]
+            (cond-> (-> state
+                        (update :quorum-faults disj :crash-all)
+                        (update :killed #(apply disj % started)))
+              (seq newly-booting) (update :booting merge (zipmap newly-booting (repeat time)))))
+          state)
+
+        (= :wait-cluster-ready f)
+        (if (= :all-nodes-ready value)
+          (assoc state :booting {})
+          state)
+
+        (#{:bump-clock :strobe-clock} f)
+        (if (and (map? value) (not exception))
+          (update state :clock-skewed-nodes into (keys value))
+          state)
+
+        (= :reset-clock f)
+        (if (and (not exception)
+                 (or (contains? op :clock-offsets)
+                     (not= :nemesis process)
+                     (not has-clock-offsets?)))
+          (if (sequential? value)
+            (update state :clock-skewed-nodes #(apply disj % value))
+            (assoc state :clock-skewed-nodes #{}))
+          state)
+
+        (= :jump-clock f)
+        (cond
+          exception
+          (assoc state :clock-jump-pending? false)
+
+          (map? value)
+          (cond-> (assoc state :clock-jump-pending? false)
+            (:node value) (update :clock-skewed-nodes conj (:node value))
+            (sequential? (:nodes value)) (update :clock-skewed-nodes into (:nodes value)))
+
+          :else
+          (assoc state :clock-jump-pending? true))
+
+        (= :restore-clock-jump f)
+        (cond
+          (sequential? value)
+          (-> state
+              (assoc :clock-jump-pending? false)
+              (update :clock-skewed-nodes #(apply disj % value)))
+
+          (or (some? value) (not= :nemesis process))
+          (-> state
+              (assoc :clock-jump-pending? false)
+              (assoc :clock-skewed-nodes #{}))
+
+          :else state)
+
+        (contains? multipart-quorum-fault-pairs f)
+        (update state :quorum-faults conj f)
+
+        (contains? multipart-quorum-fault-stops f)
+        (if (or (some? value) (not= :nemesis process))
+          (update state :quorum-faults #(apply disj % (get multipart-quorum-fault-stops f)))
+          state)
+
+        (and (not= :nemesis process) (= :ok type))
+        (if-let [coord (op-coordinator op)]
+          (update state :booting dissoc coord)
+          state)
+
+        :else state))))
+
+(defn- multipart-fault-timeline
+  "Build a per-index fault snapshot vector for `history`."
+  [test history]
+  (let [tolerance (multipart-topology-tolerance test)
+        paired-targets (pair-nemesis-targets history)
+        has-clock-offsets? (boolean (some #(and (= :reset-clock (:f %))
+                                                (contains? % :clock-offsets))
+                                          history))
+        init-state {:killed #{}
+                    :paused #{}
+                    :shutting-down #{}
+                    :pausing #{}
+                    :booting {}
+                    :pending-kills 0
+                    :pending-pauses 0
+                    :drives #{}
+                    :pending-drives 0
+                    :quorum-faults #{}
+                    :clock-skewed-nodes #{}
+                    :clock-jump-pending? false}]
+    (loop [pos 0
+           ops (seq history)
+           state init-state
+           timeline (transient [])]
+      (if-let [op (first ops)]
+        (let [state' (advance-multipart-fault-state
+                      state pos op tolerance paired-targets has-clock-offsets?)
+              confirmed-unavailable (set/union (:killed state') (:paused state'))
+              confirmed-degraded (into (:killed state') (map first) (:drives state'))
+              inflight-unavailable (set/union (:shutting-down state') (:pausing state'))
+              pause-active? (boolean (or (seq (:paused state'))
+                                         (seq (:pausing state'))
+                                         (pos? (:pending-pauses state'))))]
+          (recur (inc pos)
+                 (next ops)
+                 state'
+                 (conj! timeline {:time (:time op)
+                                  :confirmed-unavailable confirmed-unavailable
+                                  :confirmed-degraded confirmed-degraded
+                                  :inflight-unavailable inflight-unavailable
+                                  :pause-active? pause-active?
+                                  :booting (:booting state')
+                                  :pending-nodes (+ (:pending-kills state') (:pending-pauses state'))
+                                  :drives (:drives state')
+                                  :pending-drives (:pending-drives state')
+                                  :quorum-faults (:quorum-faults state')
+                                  :clock-skew-active? (boolean (or (:clock-jump-pending? state')
+                                                                   (seq (:clock-skewed-nodes state'))))})))
+        (persistent! timeline)))))
+
+(defn- active-booting-nodes
+  [snap check-time boot-window-ns]
+  (into #{}
+        (keep (fn [[node boot-t]]
+                (when (or (nil? boot-t)
+                          (nil? check-time)
+                          (< (- (long check-time) (long boot-t)) (long boot-window-ns)))
+                  node)))
+        (:booting snap)))
+
+(defn- snapshot-within-tolerance?
+  [snap {:keys [per-node-per-set max-drive-faults max-node-faults]} check-time boot-window-ns]
+  (let [booting (active-booting-nodes snap check-time boot-window-ns)
+        unavailable-nodes (set/union (:confirmed-unavailable snap)
+                                     (:inflight-unavailable snap)
+                                     booting)
+        total-nodes (+ (count unavailable-nodes) (:pending-nodes snap))
+        remaining-drives (count (remove #(contains? unavailable-nodes (first %)) (:drives snap)))
+        total-drives (+ (* total-nodes per-node-per-set)
+                        remaining-drives
+                        (:pending-drives snap))]
+    (and (empty? (:quorum-faults snap))
+         (<= total-nodes max-node-faults)
+         (<= total-drives max-drive-faults))))
+
+(defn- snapshot-coordinator-unavailable?
+  [snap coordinator check-time boot-window-ns]
+  (boolean
+   (and coordinator
+        (or (contains? (:confirmed-unavailable snap) coordinator)
+            (contains? (:inflight-unavailable snap) coordinator)
+            (contains? (active-booting-nodes snap check-time boot-window-ns) coordinator)))))
+
+(defn- timeline-time-bounds
+  "Compute per-index monotonic effective timestamps (`eff-times`) and the
+  effective timestamp of the next non-nil entry (`next-eff-times`, or
+  `Long/MAX_VALUE` when none follows)."
+  [timeline]
+  (let [total (count timeline)
+        eff-vec (persistent!
+                 (first
+                  (reduce (fn [[acc max-t] snap]
+                            (if-let [t (:time snap)]
+                              (let [t' (long t)
+                                    eff (if (some? max-t) (max (long max-t) t') t')]
+                                [(conj! acc eff) eff])
+                              [(conj! acc nil) max-t]))
+                          [(transient []) nil]
+                          timeline)))
+        next-rev (persistent!
+                  (first
+                   (reduce (fn [[acc next-t] i]
+                             (let [eff (nth eff-vec i)]
+                               [(conj! acc next-t)
+                                (if (some? eff) eff next-t)]))
+                           [(transient []) Long/MAX_VALUE]
+                           (range (dec total) -1 -1))))]
+    {:eff-times eff-vec
+     :next-eff-times (vec (rseq next-rev))}))
+
+(defn- timeline-window-for-nanos
+  "Return the sub-slice of `timeline` within `[start-pos, end-pos]` whose
+  monotonic effective interval overlaps `[t-start, t-end]`."
+  [timeline {:keys [eff-times next-eff-times]} start-pos end-pos t-start t-end]
+  (let [op-window (subvec timeline start-pos (inc end-pos))]
+    (if (or (nil? t-start)
+            (nil? t-end)
+            (some #(nil? (:time %)) op-window))
+      op-window
+      (let [lo (min (long t-start) (long t-end))
+            hi (max (long t-start) (long t-end))]
+        (vec
+         (for [i (range start-pos (inc end-pos))
+               :let [snap (nth timeline i)
+                     raw-t (long (:time snap))
+                     eff-t (long (nth eff-times i))
+                     start-t (min raw-t eff-t)
+                     end-t (long (nth next-eff-times i))]
+               :when (cond
+                       (= start-t end-t) (<= lo start-t hi)
+                       (< lo hi)         (and (< start-t hi) (> end-t lo))
+                       :else             (and (<= start-t lo)
+                                              (or (> end-t lo) (= end-t Long/MAX_VALUE))))]
+           snap))))))
+
+(defn- multipart-list-parts-ops
+  "Return completed `:complete-multipart` and `:abort-multipart` ops with their vector bounds."
+  [history]
+  (first
+   (reduce (fn [[completed open] [pos {:keys [f process type] :as op}]]
+             (if-not (#{:complete-multipart :abort-multipart} f)
+               [completed open]
+               (case type
+                 :invoke [completed (assoc open process pos)]
+                 (:ok :info :fail)
+                 [(conj completed {:op op
+                                   :start-pos (get open process pos)
+                                   :end-pos pos})
+                  (dissoc open process)]
+                 [completed open])))
+           [[] {}]
+           (map-indexed vector history))))
+
+(defn- multipart-error-parts
+  [err]
+  (when (vector? err)
+    (if (= :multipart-before-complete (first err))
+      {:class (nth err 1 nil)
+       :status (nth err 2 nil)
+       :code (nth err 3 nil)}
+      {:class (first err)
+       :status (nth err 1 nil)
+       :code (nth err 2 nil)})))
+
+(defn- inspect-multipart-list-parts
+  [test history]
+  (let [tolerance (multipart-topology-tolerance test)
+        boot-window-ns (long (* 1000000 (long (or (:boot-readiness-ms test) default-boot-readiness-ms))))
+        timeline (multipart-fault-timeline test history)
+        time-bounds (timeline-time-bounds timeline)
+        tracked (multipart-list-parts-ops history)]
+    (reduce (fn [acc {:keys [op start-pos end-pos]}]
+              (let [v (:value op)
+                    stage (:stage op)
+                    empty-start (or (:empty-list-parts-start-nanos v) (:empty-list-parts-start-nanos op))
+                    empty-end (or (:empty-list-parts-end-nanos v) (:empty-list-parts-end-nanos op))
+                    first-start (or (:first-part-list-parts-start-nanos v) (:first-part-list-parts-start-nanos op))
+                    first-end (or (:first-part-list-parts-end-nanos v) (:first-part-list-parts-end-nanos op))
+                    [stage-start stage-end] (case stage
+                                              :empty-list-parts [empty-start empty-end]
+                                              :first-part-list-parts [first-start first-end]
+                                              [nil nil])
+                    op-window (subvec timeline start-pos (inc end-pos))
+                    stage-window (if (and stage-start stage-end)
+                                   (let [w (timeline-window-for-nanos timeline time-bounds start-pos end-pos stage-start stage-end)]
+                                     (if (seq w) w op-window))
+                                   op-window)
+                    empty-window (if (and empty-start empty-end)
+                                   (timeline-window-for-nanos timeline time-bounds start-pos end-pos empty-start empty-end)
+                                   op-window)
+                    coordinator (op-coordinator op)
+                    idx (:index op end-pos)
+                    key (:key v)]
+                (cond
+                  (and (#{:fail :info} (:type op))
+                       (#{:empty-list-parts :first-part-list-parts} stage))
+                  (let [{:keys [class status code]} (multipart-error-parts (:error op))
+                        service-unavailable? (or (= 503 status)
+                                                 (contains? #{"ServiceUnavailable" "SlowDown"} code))
+                        client-assertion? (= "ExceptionInfo" code)
+                        timeout-error? (or (#{408 504} status)
+                                           (contains? #{"RequestTimeout" "GatewayTimeout"
+                                                        "ApiCallTimeoutException" "ApiCallAttemptTimeoutException"
+                                                        "SocketTimeoutException" "TimeoutException"}
+                                                      code)
+                                           (and (nil? status)
+                                                (= :indeterminate class)
+                                                (not client-assertion?)))
+                        clock-skew-error? (and (= 403 status) (= "RequestTimeTooSkewed" code))
+                        clock-skew-active? (boolean (some :clock-skew-active? stage-window))
+                        pause-active? (boolean (some :pause-active? stage-window))
+                        ref-time (fn [snap]
+                                   (if (and stage-start (:time snap))
+                                     (max (long stage-start) (long (:time snap)))
+                                     (or (:time snap) stage-end (:time op))))
+                        within-tolerance? (and (seq stage-window)
+                                               (every? #(snapshot-within-tolerance? % tolerance (ref-time %) boot-window-ns)
+                                                       stage-window))
+                        coordinator-down? (boolean (some #(snapshot-coordinator-unavailable? % coordinator (ref-time %) boot-window-ns)
+                                                         stage-window))
+                        degraded (apply set/union (map :confirmed-degraded stage-window))]
+                    (cond
+                      client-assertion?
+                      (update acc :errors conj
+                              {:type (if (= :empty-list-parts stage)
+                                       :unexpected-nonempty-list-parts
+                                       :first-part-list-parts-mismatch)
+                               :key key :index idx :coordinator coordinator
+                               :error (:error op)})
+
+                      (and clock-skew-error? clock-skew-active?)
+                      acc
+
+                      ;; SIGSTOP (:pause/:pausing) stalls RemoteDisk::list_dir until RPC/client timeout
+                      ;; (DiskError::Timeout is non-ignored); keep strict #10678 checks on :kill/:drive.
+                      (and pause-active? (or service-unavailable? timeout-error?))
+                      acc
+
+                      (and within-tolerance? (not coordinator-down?))
+                      (update acc :errors conj
+                              {:type (cond
+                                       (and (= :empty-list-parts stage) (pos? (count degraded)) service-unavailable?)
+                                       :degraded-empty-list-parts-503
+
+                                       (and (= :empty-list-parts stage) service-unavailable?)
+                                       :empty-list-parts-503
+
+                                       (= :empty-list-parts stage)
+                                       :empty-list-parts-failed
+
+                                       :else :first-part-list-parts-failed)
+                               :key key :index idx :coordinator coordinator
+                               :status status :code code
+                               :degraded-nodes (vec (sort degraded))})
+
+                      :else acc))
+
+                  (= :ok (:type op))
+                  (let [empty-cnt (:empty-parts-count v)
+                        first-cnt (:first-part-list-count v)
+                        ref-time (fn [snap]
+                                   (if (and empty-start (:time snap))
+                                     (max (long empty-start) (long (:time snap)))
+                                     (or (:time snap) empty-end (:time op))))
+                        degraded-empty-ok? (and (= 0 empty-cnt)
+                                                (seq empty-window)
+                                                (every? (fn [snap]
+                                                          (let [t (ref-time snap)]
+                                                            (and (snapshot-within-tolerance? snap tolerance t boot-window-ns)
+                                                                 (pos? (count (:confirmed-degraded snap)))
+                                                                 (not (snapshot-coordinator-unavailable? snap coordinator t boot-window-ns)))))
+                                                        empty-window))
+                        acc' (cond-> acc
+                               (= 0 empty-cnt) (update :empty-list-parts-ok inc)
+                               (= 1 first-cnt) (update :first-part-list-parts-ok inc)
+                               degraded-empty-ok? (update :degraded-empty-list-parts-ok inc))]
+                    (cond-> acc'
+                      (and (some? empty-cnt) (not (zero? empty-cnt)))
+                      (update :errors conj {:type :unexpected-nonempty-list-parts
+                                            :key key :index idx :count empty-cnt})
+
+                      (and (some? first-cnt) (not= 1 first-cnt))
+                      (update :errors conj {:type :first-part-list-parts-mismatch
+                                            :key key :index idx :count first-cnt})))
+
+                  :else acc)))
+            {:errors []
+             :empty-list-parts-ok 0
+             :degraded-empty-list-parts-ok 0
+             :first-part-list-parts-ok 0}
+            tracked)))
+
 (defn multipart-checker
   "Verifies that reads expose only complete assemblies submitted for the same
   key, never expose an explicitly aborted upload, never return stale assemblies
-  superseded before the read began, and agree across all nodes post-heal."
-  []
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [ops (multipart-operations history)
-            completes (group-by :key (for [{:keys [f type index start value]} ops
-                                           :when (= :complete-multipart f)]
-                                       {:key (:key value)
-                                        :sha256 (:expected-sha256 value)
-                                        :start start
-                                        :ack (when (= :ok type) index)}))
-            aborted-shas (reduce (fn [acc {:keys [f value]}]
-                                   (if (and (= :abort-multipart f) (:expected-sha256 value))
-                                     (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
-                                     acc))
-                                 {}
-                                 ops)
-            by-assembly (into {} (for [[key uploads] completes]
-                                   [key (group-by :sha256 uploads)]))
-            ack-bounds (into {} (for [[key uploads] completes
-                                      :let [acked (filter :ack uploads)]
-                                      :when (seq acked)]
-                                  [key {:acked acked
-                                        :first-ack (apply min (map :ack acked))
-                                        :last-start (apply max (map :start acked))}]))
-            reads (filter #(#{:get-object :final-get} (:f %)) ops)
-            final-gets (filter #(= :final-get (:f %)) reads)
-            final-keys (set (map #(get-in % [:value :key]) final-gets))
-            missing-keys (vec (sort (remove final-keys (keys ack-bounds))))
-            read-errors
-            (for [{:keys [f index value start]} reads
-                  :let [{:keys [key found? sha256]} value
-                        {:keys [acked first-ack last-start]} (get ack-bounds key)
-                        ;; Real-time freshness bound: even for mid-run :get-object,
-                        ;; any acknowledged complete finishing strictly before this
-                        ;; read started rules out assemblies that finished earlier.
-                        prior-acked (filter #(< (:ack %) start) acked)
-                        cutoff (if (= :final-get f)
-                                 last-start
-                                 (when (seq prior-acked)
-                                   (apply max (map :start prior-acked))))
-                        visible? (fn [{:keys [start ack]}]
-                                   (and (< start index)
-                                        (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
-                        aborted-hit? (and found?
-                                          (contains? (get aborted-shas key) sha256)
-                                          (not-any? visible? (get-in by-assembly [key sha256])))
-                        error (cond
-                                (and first-ack (< first-ack start) (not found?))
-                                :lost-completed-multipart
+  superseded before the read began, agree across all nodes post-heal, and
+  keep ListParts available on empty and single-part uploads under tolerated faults."
+  ([] (multipart-checker {}))
+  ([{:keys [require-degraded-empty-list-parts?] :or {require-degraded-empty-list-parts? false}}]
+   (reify checker/Checker
+     (check [_ test history _opts]
+       (let [ops (multipart-operations history)
+             completes (group-by :key (for [{:keys [f type index start value]} ops
+                                            :when (= :complete-multipart f)]
+                                        {:key (:key value)
+                                         :sha256 (:expected-sha256 value)
+                                         :start start
+                                         :ack (when (= :ok type) index)}))
+             aborted-shas (reduce (fn [acc {:keys [f value]}]
+                                    (if (and (= :abort-multipart f) (:expected-sha256 value))
+                                      (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
+                                      acc))
+                                  {}
+                                  ops)
+             by-assembly (into {} (for [[key uploads] completes]
+                                    [key (group-by :sha256 uploads)]))
+             ack-bounds (into {} (for [[key uploads] completes
+                                       :let [acked (filter :ack uploads)]
+                                       :when (seq acked)]
+                                   [key {:acked acked
+                                         :first-ack (apply min (map :ack acked))
+                                         :last-start (apply max (map :start acked))}]))
+             reads (filter #(#{:get-object :final-get} (:f %)) ops)
+             final-gets (filter #(= :final-get (:f %)) reads)
+             final-keys (set (map #(get-in % [:value :key]) final-gets))
+             missing-keys (vec (sort (remove final-keys (keys ack-bounds))))
+             read-errors
+             (for [{:keys [f index value start]} reads
+                   :let [{:keys [key found? sha256]} value
+                         {:keys [acked first-ack last-start]} (get ack-bounds key)
+                         ;; Real-time freshness bound: even for mid-run :get-object,
+                         ;; any acknowledged complete finishing strictly before this
+                         ;; read started rules out assemblies that finished earlier.
+                         prior-acked (filter #(< (:ack %) start) acked)
+                         cutoff (if (= :final-get f)
+                                  last-start
+                                  (when (seq prior-acked)
+                                    (apply max (map :start prior-acked))))
+                         visible? (fn [{:keys [start ack]}]
+                                    (and (< start index)
+                                         (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
+                         aborted-hit? (and found?
+                                           (contains? (get aborted-shas key) sha256)
+                                           (not-any? visible? (get-in by-assembly [key sha256])))
+                         error (cond
+                                 (and first-ack (< first-ack start) (not found?))
+                                 :lost-completed-multipart
 
-                                aborted-hit?
-                                :aborted-multipart-visible
+                                 aborted-hit?
+                                 :aborted-multipart-visible
 
-                                (and found? (not-any? visible? (get-in by-assembly [key sha256])))
-                                (cond
-                                  (= :final-get f) :stale-or-corrupt-final-multipart
-                                  (and cutoff (some #(< (:start %) index) (get-in by-assembly [key sha256])))
-                                  :stale-multipart-read
-                                  :else :partial-or-corrupt-multipart-read))]
-                  :when error]
-              {:type error :key key :index index
-               :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
-                                       (get completes key))
-               :actual-sha256 sha256})
-            cross-node-errors
-            (for [[k ops'] (group-by #(get-in % [:value :key]) final-gets)
-                  :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
-                  :when (> (count obs) 1)]
-              {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
-            errors (vec (concat read-errors cross-node-errors))]
-        {:valid? (cond
-                   (seq errors) false
-                   (or (empty? ack-bounds) (seq missing-keys)) :unknown
-                   :else true)
-         :completed-keys (count ack-bounds)
-         :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
-         :final-gets (count final-gets)
-         :missing-final-gets missing-keys
-         :errors errors}))))
+                                 (and found? (not-any? visible? (get-in by-assembly [key sha256])))
+                                 (cond
+                                   (= :final-get f) :stale-or-corrupt-final-multipart
+                                   (and cutoff (some #(< (:start %) index) (get-in by-assembly [key sha256])))
+                                   :stale-multipart-read
+                                   :else :partial-or-corrupt-multipart-read))]
+                   :when error]
+               {:type error :key key :index index
+                :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
+                                        (get completes key))
+                :actual-sha256 sha256})
+             cross-node-errors
+             (for [[k ops'] (group-by #(get-in % [:value :key]) final-gets)
+                   :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
+                   :when (> (count obs) 1)]
+               {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
+             list-parts-audit (inspect-multipart-list-parts test history)
+             errors (vec (concat read-errors cross-node-errors (:errors list-parts-audit)))]
+         {:valid? (cond
+                    (seq errors) false
+                    (or (empty? ack-bounds)
+                        (seq missing-keys)
+                        (and require-degraded-empty-list-parts?
+                             (zero? (:degraded-empty-list-parts-ok list-parts-audit)))) :unknown
+                    :else true)
+          :completed-keys (count ack-bounds)
+          :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
+          :final-gets (count final-gets)
+          :missing-final-gets missing-keys
+          :empty-list-parts-ok (:empty-list-parts-ok list-parts-audit)
+          :degraded-empty-list-parts-ok (:degraded-empty-list-parts-ok list-parts-audit)
+          :first-part-list-parts-ok (:first-part-list-parts-ok list-parts-audit)
+          :errors errors})))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & ListObjectsV2 Convergence Checker

@@ -736,3 +736,33 @@
       (fn [client _]
         (is (thrown? SdkClientException
                      (s3/delete-objects! client "slow-bkt" [{:key "slow-k"}] :timeout-ms 150)))))))
+
+(deftest list-parts-asserts-non-truncated-response
+  (testing "list-parts! returns parts only when IsTruncated is explicitly false"
+    (with-s3-server
+      (fn [exchange _ _]
+        (xml-response!
+         exchange 200
+         (str "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+              "<Bucket>bkt</Bucket><Key>mp</Key><UploadId>uid-1</UploadId>"
+              "<IsTruncated>false</IsTruncated>"
+              "<Part><PartNumber>1</PartNumber><ETag>\"etag-1\"</ETag><Size>64</Size></Part>"
+              "</ListPartsResult>")))
+      (fn [client _]
+        (is (= [{:part-number 1 :etag "etag-1" :size 64}]
+               (s3/list-parts! client "bkt" "mp" "uid-1"))))))
+
+  (testing "list-parts! throws when IsTruncated is true or omitted"
+    (doseq [xml [(str "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                      "<Bucket>bkt</Bucket><Key>mp</Key><UploadId>uid-1</UploadId>"
+                      "<IsTruncated>true</IsTruncated>"
+                      "</ListPartsResult>")
+                 (str "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                      "<Bucket>bkt</Bucket><Key>mp</Key><UploadId>uid-1</UploadId>"
+                      "</ListPartsResult>")]]
+      (with-s3-server
+        (fn [exchange _ _]
+          (xml-response! exchange 200 xml))
+        (fn [client _]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"IsTruncated"
+                                (s3/list-parts! client "bkt" "mp" "uid-1"))))))))
