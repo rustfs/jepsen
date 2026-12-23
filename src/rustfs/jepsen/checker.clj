@@ -688,14 +688,38 @@
         set-size (:set-size spec)
         required-quorum (max (:write-quorum spec) (:read-quorum spec))
         site-nodes (or (:nodes-per-site spec) (:nodes spec))
+        pools (long (max 1 (or (:pools test) 1)))
+        cluster-nodes (cond
+                        (and (sequential? (:nodes test)) (seq (:nodes test)))
+                        (count (distinct (:nodes test)))
+
+                        (number? (:nodes test))
+                        (long (:nodes test))
+
+                        (:dual-site? spec)
+                        (:nodes spec)
+
+                        :else
+                        (* (:nodes spec) pools))
         per-node-per-set (max 1 (quot (+ set-size site-nodes -1) site-nodes))
         max-drive-faults (max 0 (- set-size required-quorum))
         max-node-faults (min (:max-tolerable-node-faults spec)
                              (max 0 (- site-nodes (:lock-quorum spec))))]
     {:site-nodes site-nodes
+     :cluster-nodes cluster-nodes
      :per-node-per-set per-node-per-set
      :max-drive-faults max-drive-faults
      :max-node-faults max-node-faults}))
+
+(defn- node-outage-target-bound
+  "Worst-case node count selected by `jepsen.nemesis.combined/db-nodes` for
+  a symbolic target spec on `cluster-nodes`."
+  [value {:keys [cluster-nodes]}]
+  (case value
+    :one 1
+    :minority (quot (long cluster-nodes) 2)
+    :minority-third (quot (max 0 (dec (long cluster-nodes))) 3)
+    nil))
 
 (defn- pair-nemesis-targets
   "Map each non-completion nemesis `:kill`/`:pause`/`:start`/`:resume` index to
@@ -748,14 +772,11 @@
 
         paired?
         (let [targets (get paired-targets pos)
-              bounded-minority? (and (#{:minority :minority-third} value)
-                                     (let [d (if (= :minority value) 2 3)
-                                           bound (max 1 (quot (dec (:site-nodes tolerance)) d))]
-                                       (<= bound (:max-node-faults tolerance))))
-              bounded-target? (or (= :one value)
-                                  bounded-minority?
-                                  (sequential? value)
-                                  (set? value))]
+              bound (node-outage-target-bound value tolerance)
+              bounded-target? (or (sequential? value)
+                                  (set? value)
+                                  (and (some? bound)
+                                       (<= bound (:max-node-faults tolerance))))]
           (cond-> (-> state
                       (update inflight-key into targets)
                       (update :booting #(apply dissoc % targets)))
@@ -766,12 +787,8 @@
             (update state-key into value)
             (update :booting #(apply dissoc % value)))
 
-        (= :one value)
-        (update state pending-key (fnil inc 0))
-
-        (#{:minority :minority-third} value)
-        (let [d (if (= :minority value) 2 3)
-              bound (max 1 (quot (dec (:site-nodes tolerance)) d))]
+        (some? (node-outage-target-bound value tolerance))
+        (let [bound (node-outage-target-bound value tolerance)]
           (if (<= bound (:max-node-faults tolerance))
             (update state pending-key (fnil + 0) bound)
             (update state :quorum-faults conj majority)))
@@ -946,8 +963,11 @@
         (let [state' (advance-multipart-fault-state
                       state pos op tolerance paired-targets has-clock-offsets?)
               confirmed-unavailable (set/union (:killed state') (:paused state'))
-              confirmed-degraded (into confirmed-unavailable (map first) (:drives state'))
-              inflight-unavailable (set/union (:shutting-down state') (:pausing state'))]
+              confirmed-degraded (into (:killed state') (map first) (:drives state'))
+              inflight-unavailable (set/union (:shutting-down state') (:pausing state'))
+              pause-active? (boolean (or (seq (:paused state'))
+                                         (seq (:pausing state'))
+                                         (pos? (:pending-pauses state'))))]
           (recur (inc pos)
                  (next ops)
                  state'
@@ -955,6 +975,7 @@
                                   :confirmed-unavailable confirmed-unavailable
                                   :confirmed-degraded confirmed-degraded
                                   :inflight-unavailable inflight-unavailable
+                                  :pause-active? pause-active?
                                   :booting (:booting state')
                                   :pending-nodes (+ (:pending-kills state') (:pending-pauses state'))
                                   :drives (:drives state')
@@ -997,30 +1018,57 @@
             (contains? (:inflight-unavailable snap) coordinator)
             (contains? (active-booting-nodes snap check-time boot-window-ns) coordinator)))))
 
+(defn- timeline-time-bounds
+  "Compute per-index monotonic effective timestamps (`eff-times`) and the
+  effective timestamp of the next non-nil entry (`next-eff-times`, or
+  `Long/MAX_VALUE` when none follows)."
+  [timeline]
+  (let [total (count timeline)
+        eff-vec (persistent!
+                 (first
+                  (reduce (fn [[acc max-t] snap]
+                            (if-let [t (:time snap)]
+                              (let [t' (long t)
+                                    eff (if (some? max-t) (max (long max-t) t') t')]
+                                [(conj! acc eff) eff])
+                              [(conj! acc nil) max-t]))
+                          [(transient []) nil]
+                          timeline)))
+        next-rev (persistent!
+                  (first
+                   (reduce (fn [[acc next-t] i]
+                             (let [eff (nth eff-vec i)]
+                               [(conj! acc next-t)
+                                (if (some? eff) eff next-t)]))
+                           [(transient []) Long/MAX_VALUE]
+                           (range (dec total) -1 -1))))]
+    {:eff-times eff-vec
+     :next-eff-times (vec (rseq next-rev))}))
+
 (defn- timeline-window-for-nanos
   "Return the sub-slice of `timeline` within `[start-pos, end-pos]` whose
-  `[t_i, t_{i+1})` interval overlaps `[t-start, t-end]`."
-  [timeline start-pos end-pos t-start t-end]
+  monotonic effective interval overlaps `[t-start, t-end]`."
+  [timeline {:keys [eff-times next-eff-times]} start-pos end-pos t-start t-end]
   (let [op-window (subvec timeline start-pos (inc end-pos))]
     (if (or (nil? t-start)
             (nil? t-end)
             (some #(nil? (:time %)) op-window))
       op-window
       (let [lo (min (long t-start) (long t-end))
-            hi (max (long t-start) (long t-end))
-            total (count timeline)
-            overlapping (vec
-                         (for [i (range start-pos (inc end-pos))
-                               :let [snap (nth timeline i)
-                                     t-i (long (:time snap))
-                                     t-next (if (< (inc i) total)
-                                              (long (:time (nth timeline (inc i))))
-                                              Long/MAX_VALUE)]
-                               :when (if (< lo hi)
-                                       (and (< t-i hi) (> t-next lo))
-                                       (and (<= t-i lo) (> t-next lo)))]
-                           snap))]
-        overlapping))))
+            hi (max (long t-start) (long t-end))]
+        (vec
+         (for [i (range start-pos (inc end-pos))
+               :let [snap (nth timeline i)
+                     raw-t (long (:time snap))
+                     eff-t (long (nth eff-times i))
+                     start-t (min raw-t eff-t)
+                     end-t (long (nth next-eff-times i))]
+               :when (cond
+                       (= start-t end-t) (<= lo start-t hi)
+                       (< lo hi)         (and (< start-t hi) (> end-t lo))
+                       :else             (and (<= start-t lo)
+                                              (or (> end-t lo) (= end-t Long/MAX_VALUE))))]
+           snap))))))
 
 (defn- multipart-list-parts-ops
   "Return completed `:complete-multipart` and `:abort-multipart` ops with their vector bounds."
@@ -1040,18 +1088,23 @@
            [[] {}]
            (map-indexed vector history))))
 
-(defn- multipart-error-status-code
+(defn- multipart-error-parts
   [err]
   (when (vector? err)
     (if (= :multipart-before-complete (first err))
-      [(nth err 2 nil) (nth err 3 nil)]
-      [(nth err 1 nil) (nth err 2 nil)])))
+      {:class (nth err 1 nil)
+       :status (nth err 2 nil)
+       :code (nth err 3 nil)}
+      {:class (first err)
+       :status (nth err 1 nil)
+       :code (nth err 2 nil)})))
 
 (defn- inspect-multipart-list-parts
   [test history]
   (let [tolerance (multipart-topology-tolerance test)
         boot-window-ns (long (* 1000000 (long (or (:boot-readiness-ms test) default-boot-readiness-ms))))
         timeline (multipart-fault-timeline test history)
+        time-bounds (timeline-time-bounds timeline)
         tracked (multipart-list-parts-ops history)]
     (reduce (fn [acc {:keys [op start-pos end-pos]}]
               (let [v (:value op)
@@ -1066,11 +1119,11 @@
                                               [nil nil])
                     op-window (subvec timeline start-pos (inc end-pos))
                     stage-window (if (and stage-start stage-end)
-                                   (let [w (timeline-window-for-nanos timeline start-pos end-pos stage-start stage-end)]
+                                   (let [w (timeline-window-for-nanos timeline time-bounds start-pos end-pos stage-start stage-end)]
                                      (if (seq w) w op-window))
                                    op-window)
                     empty-window (if (and empty-start empty-end)
-                                   (timeline-window-for-nanos timeline start-pos end-pos empty-start empty-end)
+                                   (timeline-window-for-nanos timeline time-bounds start-pos end-pos empty-start empty-end)
                                    op-window)
                     coordinator (op-coordinator op)
                     idx (:index op end-pos)
@@ -1078,12 +1131,21 @@
                 (cond
                   (and (#{:fail :info} (:type op))
                        (#{:empty-list-parts :first-part-list-parts} stage))
-                  (let [[status code] (multipart-error-status-code (:error op))
+                  (let [{:keys [class status code]} (multipart-error-parts (:error op))
                         service-unavailable? (or (= 503 status)
                                                  (contains? #{"ServiceUnavailable" "SlowDown"} code))
                         client-assertion? (= "ExceptionInfo" code)
+                        timeout-error? (or (#{408 504} status)
+                                           (contains? #{"RequestTimeout" "GatewayTimeout"
+                                                        "ApiCallTimeoutException" "ApiCallAttemptTimeoutException"
+                                                        "SocketTimeoutException" "TimeoutException"}
+                                                      code)
+                                           (and (nil? status)
+                                                (= :indeterminate class)
+                                                (not client-assertion?)))
                         clock-skew-error? (and (= 403 status) (= "RequestTimeTooSkewed" code))
                         clock-skew-active? (boolean (some :clock-skew-active? stage-window))
+                        pause-active? (boolean (some :pause-active? stage-window))
                         ref-time (fn [snap]
                                    (if (and stage-start (:time snap))
                                      (max (long stage-start) (long (:time snap)))
@@ -1104,6 +1166,11 @@
                                :error (:error op)})
 
                       (and clock-skew-error? clock-skew-active?)
+                      acc
+
+                      ;; SIGSTOP (:pause/:pausing) stalls RemoteDisk::list_dir until RPC/client timeout
+                      ;; (DiskError::Timeout is non-ignored); keep strict #10678 checks on :kill/:drive.
+                      (and pause-active? (or service-unavailable? timeout-error?))
                       acc
 
                       (and within-tolerance? (not coordinator-down?))
