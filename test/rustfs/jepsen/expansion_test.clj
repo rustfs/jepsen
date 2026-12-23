@@ -6,6 +6,7 @@
             [jepsen.generator.context :as ctx]
             [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
+            [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as db]
@@ -17,6 +18,7 @@
            [java.security MessageDigest]
            [java.util HexFormat]
            [software.amazon.awssdk.awscore.exception AwsErrorDetails]
+           [software.amazon.awssdk.http SdkHttpResponse]
            [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (deftest explicit-expansion-policy-and-product-contract
@@ -190,6 +192,27 @@
     (is (expansion/rejected-by-policy? :retained-ec-drift "peer node n2 has different storage class EC:2"))
     (is (expansion/rejected-by-policy? :stripe-width-drift "mismatch in RUSTFS_ERASURE_SET_DRIVE_COUNT (8 vs 4)"))))
 
+(deftest live-canaries-rotate-by-invocation-with-the-normal-deadline
+  (let [nodes ["n1" "n2" "n3"]
+        state (atom {:retained ["n1"] :canary-nodes nodes :pre-commit-joining #{"n2" "n3"}})
+        test {:bucket "jepsen" :s3-port 9000 :concurrency 2}
+        puts (atom [])
+        clock (atom 0)]
+    (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                  util/relative-time-nanos #(swap! clock inc)
+                  s3/put-object! (fn [conn _ key body]
+                                   (swap! puts conj (:timeout-ms conn))
+                                   {:version-id key :sha256 (s3/sha256-hex body)})
+                  s3/get-object! (fn [_ _ key & {:keys [version-id]}]
+                                   (swap! clock + 100)
+                                   {:version-id version-id :sha256 (s3/sha256-hex (str "canary-payload:" key))})]
+      (let [run #(-> (#'expansion/canary! test state {:value {:index %}}) :record)
+            records (mapv run [3 6 9 12 15 18])]
+        (is (= (concat nodes nodes) (map :target-node records)))
+        (is (= (repeat 6 5000) @puts))
+        (is (= [1 2] ((juxt :put-start :put-end) (first records))))
+        (is (= 6 (count (:canaries @state))))))))
+
 (deftest cross-node-canaries-and-direct-payload
   (testing "canary-target-node spreads round-robin across coordinator, retained peers, and joining nodes"
     (let [nodes ["n1" "n2" "n3" "n4"]
@@ -236,6 +259,64 @@
   (is (thrown? clojure.lang.ExceptionInfo
                (db/parse-expansion-config "RUSTFS_VOLUMES=a\nRUSTFS_VOLUMES=b"))))
 
+(deftest direct-expansion-validates-persisted-stripe-width
+  (doseq [[topology scenario width] [[:2x2 :direct-append "4"]
+                                     [:3x2 :fault-config-write-ro "6"]
+                                     [:3x2 :fault-retry-idempotency "6"]
+                                     [:4x8 :direct-append "16"]
+                                     [:1x1 :direct-append nil]]]
+    (testing (str topology " " scenario)
+      (let [nodes (mapv #(str "n" (inc %)) (range (expansion/required-nodes topology scenario)))
+            test {:topology topology :nodes nodes :s3-port 9000 :expansion-mode :hot
+                  :expansion-scenario scenario :expansion-policy (expansion/policy topology scenario)}
+            {:keys [before after retained]} (#'expansion/target-config test)
+            original (zipmap retained (repeat {:RUSTFS_VOLUMES before}))
+            persisted (cond-> {:RUSTFS_VOLUMES after}
+                        width (assoc :RUSTFS_ERASURE_SET_DRIVE_COUNT width))
+            expected (zipmap nodes (repeat persisted))
+            run (fn [observed]
+                  (with-redefs [expansion/hot-expand! (constantly {"newGeneration" 1})
+                                expansion/snapshot! (fn [_ _ _ ns _ _]
+                                                      (zipmap ns (repeat {"topologyGeneration" 1})))
+                                expansion/format-snapshot! (constantly {})
+                                expansion/require-formats! (constantly nil)
+                                expansion/process-snapshot! (fn [_ ns] (zipmap ns (repeat 1)))
+                                expansion/versioned-evidence! (constantly :verified)
+                                c/on-nodes (fn [_ ns _] (if (= retained ns) original observed))]
+                    (#'expansion/append! (atom []) test nil (atom {}))))]
+        (is (= expected (get-in (run expected) [:expanded :startup])))
+        (doseq [wrong [(assoc persisted :RUSTFS_ERASURE_SET_DRIVE_COUNT "8")
+                       (assoc persisted :RUSTFS_STORAGE_CLASS_STANDARD "EC:1")
+                       (assoc persisted :RUSTFS_VOLUMES before)]]
+          (is (thrown? clojure.lang.ExceptionInfo (run (assoc expected (last nodes) wrong)))))
+        (when width
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (run (update expected (first nodes) dissoc :RUSTFS_ERASURE_SET_DRIVE_COUNT)))))))))
+
+(deftest direct-expansion-preserves-policy-through-restart-and-retirement
+  (let [nodes ["n1" "n2" "n3" "n4"]
+        test {:topology :2x2 :nodes nodes :s3-port 9000 :active-expansion-nodes (atom nodes)
+              :expansion-mode :hot :expansion-scenario :direct-append :expansion-policy {}}
+        {:keys [after joining added] :as target} (expansion/target-config test)
+        state (atom {:target target :expanded {:formats {}}})
+        expected {:RUSTFS_ERASURE_SET_DRIVE_COUNT "4"}
+        events (atom [])
+        observe (fn [nodes volumes config]
+                  (swap! events conj [nodes volumes config])
+                  {:formats {} :processes (zipmap nodes (repeat (count @events)))})]
+    (with-redefs [expansion/rolling-restart! (fn [_ _ _ ns volumes _ config & _]
+                                              {:restarted (observe ns volumes config)})
+                  expansion/restart! (constantly nil)
+                  expansion/retirement! (fn [_ _ _ _ ns volumes _ config]
+                                          {:surviving (observe ns volumes config)})
+                  expansion/evidence! (fn [_ _ _ ns volumes _ config] (observe ns volumes config))
+                  expansion/versioned-evidence! (constantly :verified)]
+      (#'expansion/verify-restart! (atom []) test nil state)
+      (#'expansion/retire! (atom []) test nil state)
+      (is (= [[nodes after expected] [nodes after expected]
+              [joining added expected] [joining added expected]]
+             @events)))))
+
 (deftest partial-reload-does-not-pass
   (let [complete {"reloaded" true "zeroDowntime" true "maintenanceExited" true
                   "aborted" false "transitionKind" "expand" "previousPoolCount" 1M
@@ -250,6 +331,86 @@
                         (assoc-in complete ["peerResults" 1 "success"] false)]]
       (is (not (expansion/successful-reload? incomplete 1 2 "expand"))))))
 
+(deftest injected-fault-must-stop-the-exit-at-the-intended-preflight-check
+  (let [peer "peer `n2:9000` is unreachable for hot-reload: transport timeout"
+        config (str "local startup configuration file `" db/expansion-config-file
+                    "` does not exist or is not writable; cannot persist topology")
+        rejection (fn [cause]
+                    {:status 412
+                     :body (str "<Error><Code>PreconditionFailed</Code><Message>"
+                                "Failed to exit pool maintenance: hot-reload aborted because preflight checks failed: "
+                                cause "</Message></Error>")})
+        check (fn [fault response]
+                (#'expansion/preflight-fault! {:s3-port 9000} fault
+                                              (if (= :peer-commit-drop fault) "n2" "n1") response))]
+    (is (= {:fault :peer-commit-drop :stage :preflight :reason :peer-unreachable :endpoint "n2:9000"
+            :initial-status 412 :victim "n2"}
+           (check :peer-commit-drop (rejection peer))))
+    (is (= {:fault :config-write-ro :stage :preflight :reason :config-not-writable :path db/expansion-config-file
+            :initial-status 412 :victim "n1"}
+           (check :config-write-ro (rejection config))))
+    (doseq [[fault cause] [[:peer-commit-drop peer] [:config-write-ro config]]
+            response [(assoc (rejection cause) :status 500)
+                      (assoc (rejection cause) :status 403)
+                      {:status 200 :body "{}"}
+                      (rejection (if (= fault :peer-commit-drop) config peer))
+                      (rejection (str "configuration drift; " cause))
+                      (update (rejection cause) :body clojure.string/replace "preflight" "commit")
+                      (update (rejection cause) :body clojure.string/replace "PreconditionFailed" "InternalError")]]
+      (is (thrown? clojure.lang.ExceptionInfo (check fault response)) (pr-str [fault response])))
+    (doseq [[fault cause] [[:peer-commit-drop "peer `n3:9000` is unreachable"]
+                           [:peer-commit-drop "peer `n2:9001` is unreachable"]
+                           [:peer-commit-drop "peer `n2:9000` configuration mismatch"]
+                           [:config-write-ro "local startup configuration file `/other` is not writable"]
+                           [:config-write-ro (str "local startup configuration file `" db/expansion-config-file "` is writable")]]]
+      (is (thrown? clojure.lang.ExceptionInfo (check fault (rejection cause)))))))
+
+(deftest aborted-preflight-cannot-leave-a-partial-cutover
+  (let [entered {"activePoolCount" 1M "activeVolumes" ["a"] "activePools" [{"cmdLine" "a"}] "topologyGeneration" 7M}
+        check #(#'expansion/unchanged-before-retry? entered %)]
+    (is (check entered))
+    (doseq [change [{"pendingCommit" {"epoch" 7M}} {"topologyGeneration" 8M}
+                    {"activePoolCount" 2M} {"activeVolumes" ["b"]} {"activePools" [{"cmdLine" "b"}]}]]
+      (is (not (check (merge entered change)))))))
+
+(deftest both-replays-must-be-verified-noops-at-the-committed-generation
+  (let [base {"processPid" 44M "activeVolumes" ["a" "b"] "activePools" [{"cmdLine" "a"} {"cmdLine" "b"}]}
+        committed (assoc base "newGeneration" 7M)
+        peer {"isLocal" true "success" true "configPersistedVerified" true "generation" 7M}
+        noop (assoc base "reloaded" false "aborted" false "maintenanceExited" true "zeroDowntime" true
+                    "transitionKind" "noop" "configPersistedVerified" true "peerResults" [peer]
+                    "previousGeneration" 7M "newGeneration" 7M "previousPoolCount" 2M "newPoolCount" 2M)
+        final (assoc base "active" false "deploymentId" "cluster" "topologyGeneration" 7M "activePoolCount" 2M)
+        replay (fn [route code change]
+                 (with-redefs [expansion/record-response!
+                               (fn [_ _ _ _ op & _]
+                                 (let [doc (if (= :pool-maintenance-status op) final noop)]
+                                   (if (= route op) {:status code :body (merge doc change)} {:status 200 :body doc})))
+                               admin/response-json :body]
+                   (#'expansion/replay-expansion! (atom []) {} :http "n1" "exit" "a b" committed)))]
+    (is (= {:replay-exit-status 200 :replay-reload-status 200 :transition :noop :generation 7M :post-pool-count 2M}
+           (replay nil 200 {})))
+    (doseq [route [:pool-maintenance-exit :pool-reload]
+            change [{"transitionKind" "expand"} {"reloaded" true} {"aborted" true} {"maintenanceExited" false}
+                    {"zeroDowntime" false} {"configPersistedVerified" false}
+                    {"previousGeneration" 6M} {"newGeneration" 8M} {"previousPoolCount" 1M} {"newPoolCount" 3M}
+                    {"peerResults" []} {"peerResults" [(assoc peer "success" false)]}
+                    {"peerResults" [(assoc peer "generation" 8M)]}
+                    {"peerResults" [(assoc peer "configPersistedVerified" false)]}]]
+      (is (thrown? clojure.lang.ExceptionInfo (replay route 200 change)) (pr-str [route change])))
+    (doseq [route [:pool-maintenance-exit :pool-reload :pool-maintenance-status]]
+      (is (thrown? clojure.lang.ExceptionInfo (replay route 500 {})))
+      (doseq [change [{"activeVolumes" ["b" "a"]} {"activePools" [{"cmdLine" "a"}]} {"processPid" 45M}]]
+        (is (thrown? clojure.lang.ExceptionInfo (replay route 200 change)))))
+    (doseq [change [{"topologyGeneration" 8M} {"activePoolCount" 3M} {"pendingCommit" {}}]]
+      (is (thrown? clojure.lang.ExceptionInfo (replay :pool-maintenance-status 200 change))))))
+
+(defn- live-put [node role start end]
+  {:target-node node :role role :version-id "v-live" :put-start start :put-end end})
+
+(def ^:private standby-response
+  {:status 503 :subcause "readiness_pending" :readiness-pending "storage_quorum"})
+
 (deftest missing-or-nonoverlapping-live-evidence-fails
   (let [run #(checker/check (expansion/expansion-checker)
                             {:expansion-mode :hot :expansion-scenario :append} % {})
@@ -262,10 +423,11 @@
               {:f :retire :type :ok :time 50 :process 0 :value {:objects {:n2 {}}}}]
         span [{:f :expansion-canary :type :invoke :time 16 :process 1}
               {:f :expansion-canary :type :ok :time 24 :process 1
-               :value {:target-node "n2" :role :retained}}]
+               :value (live-put "n2" :retained 17 21)}]
         joining-precommit-503 [{:f :expansion-canary :type :invoke :time 19 :process 3}
                                {:f :expansion-canary :type :info :time 20 :process 3
-                                :value {:target-node "n3" :role :joining :pre-commit-503? true}}]
+                                :value {:target-node "n3" :role :joining :pre-commit-503? true
+                                        :put-start 19 :classified standby-response}}]
         preflight [{:f :expansion-canary :type :invoke :time 11 :process 1}
                    {:f :expansion-canary :type :ok :time 14 :process 1}]
         after [{:f :expansion-canary :type :invoke :time 26 :process 1}
@@ -282,6 +444,17 @@
     ;; Valid with spanning retained canary and optional pre-commit 503 info on joining node
     (is (true? (:valid? (run (concat base span)))))
     (is (true? (:valid? (run (concat base span joining-precommit-503)))))
+    (doseq [bad [{:role :joining} {:version-id nil} {:put-start nil} {:put-end 18}
+                 {:put-start 22 :put-end 23} {:put-start 15} {:put-end 25}]]
+      (let [result (run (concat base (update-in span [1 :value] merge bad)))]
+        (is (false? (:valid? result)) (pr-str bad))
+        (is (= 1 (:concurrent-canary-operations result)))
+        (is (= [0] (:concurrent-retained-puts-per-cutover result)))))
+    (doseq [bad [{:pre-commit-503? nil} {:put-start nil} {:classified {:status 503}}
+                 {:classified (assoc standby-response :subcause "namespace_lock_timeout")}
+                 {:classified (dissoc standby-response :readiness-pending)}]]
+      (is (false? (:valid? (run (concat base span (update-in joining-precommit-503 [1 :value] merge bad)))))))
+    (is (= [1] (:concurrent-retained-puts-per-cutover (run (concat base span)))))
     (is (= 2 (:rolling-restart-steps (run (concat base span)))))
     (is (true? (:valid? (run (concat base
                                      [{:f :expansion-canary :type :invoke :time 12 :process 2}
@@ -344,7 +517,7 @@
     (is (:proven? (proof unavailable insufficient absent)))
     (is (= :indeterminate (:class (:write (proof unavailable quorum absent)))))
     (is (= :absent (:reconciled (:write (proof unavailable timeout absent)))))
-    (is (:proven? (proof unavailable timeout absent)))
+    (is (not (:proven? (proof unavailable timeout absent))))
     (is (not (:proven? (proof unavailable quorum present))))
     (is (not (:proven? (proof unavailable timeout present))))
     (is (not (:proven? (proof unavailable {:class :indeterminate :status 503 :code "Other"} absent))))
@@ -355,6 +528,279 @@
     (is (= "v9" (:version-id (:canary (proof available timeout present)))))
     (is (not (:proven? (proof available timeout absent))))
     (is (not (:proven? (proof available timeout {:read-error {:class :indeterminate}}))))))
+
+(def ^:private quorum-lock-log
+  (clojure.string/join
+   "\n"
+   ["{\"event\":\"namespace_lock_acquire\",\"resource\":\"jepsen/one-node-down@latest\",\"mode\":\"Exclusive\",\"state\":\"timeout\",\"required_quorum\":2,\"achieved\":1}"
+    "{\"event\":\"put_object_store_returned\",\"bucket\":\"jepsen\",\"key\":\"one-node-down\",\"request_id\":\"put-id\",\"result\":\"error\",\"error_code\":\"ServiceUnavailable\",\"lock_failure_reason\":\"timeout\"}"
+    "{\"event\":\"http_request_completed\",\"request_id\":\"put-id\",\"method\":\"PUT\",\"uri\":\"/jepsen/one-node-down\",\"status_code\":503,\"subcause_503\":\"namespace_lock_timeout\"}"]))
+
+(def ^:private quorum-disk-log
+  (clojure.string/join
+   "\n"
+   ["{\"event\":\"set_disk_write\",\"bucket\":\"jepsen\",\"object\":\"one-node-down\",\"write_quorum\":3,\"available_writers\":2,\"state\":\"write_quorum_unavailable\"}"
+    "{\"event\":\"put_object_store_returned\",\"bucket\":\"jepsen\",\"key\":\"one-node-down\",\"request_id\":\"put-id\",\"result\":\"error\",\"error_code\":\"ServiceUnavailable\",\"storage_error_code\":\"Some(InsufficientWriteQuorum)\"}"
+    "{\"event\":\"http_request_completed\",\"request_id\":\"put-id\",\"method\":\"PUT\",\"uri\":\"/jepsen/one-node-down\",\"status_code\":503,\"subcause_503\":\"storage_write_quorum\"}"]))
+
+(def ^:private healthy-local
+  {:status 200
+   :body (str "{\"ready\":true,\"details\":{\"poolMetadata\":{\"ready\":true},"
+              "\"storage\":{\"source\":\"local_runtime\",\"readQuorum\":true,\"writeQuorum\":true,"
+              "\"unavailableDrives\":[],\"missingDrives\":[]}}}")})
+
+(def ^:private healthy-cluster {:status 200 :body "{\"ready\":true}"})
+
+(defn- run-below-quorum! [events {:keys [log response visible timeout-ms restart-error]
+                                :or {log quorum-lock-log response :unavailable timeout-ms 5000}}]
+  (let [online? (atom true)
+        clock (atom 0)
+        phase #(if @online? :online :offline)
+        observation-point (fn [conn] (or (:endpoint conn) (phase)))
+        exception (fn [status code]
+                    (-> (S3Exception/builder)
+                        (.statusCode (int status))
+                        (.requestId "put-id")
+                        (.awsErrorDetails (-> (AwsErrorDetails/builder) (.errorCode code) (.build)))
+                        (.build)))
+        test {:topology :2x2 :nodes ["n1" "n2"] :s3-port 9000 :bucket "jepsen" :request-timeout-ms timeout-ms}
+        state (atom {:seeds [{:key "seed" :version-id "v0" :sha256 "seed-hash"}]})]
+    (with-redefs [expansion/stop! (fn [_ _] (reset! online? false))
+                  expansion/boot! (fn [_ _] (swap! events conj :boot) (reset! online? true))
+                  expansion/ready! (fn [_ _] (when restart-error (throw restart-error)))
+                  expansion/recovery-ms #(deref clock)
+                  expansion/wait-recovery-interval! (fn [ms] (swap! clock + ms))
+                  admin/admin-request! (fn [{:keys [endpoint path]}]
+                                         (swap! events conj [@clock endpoint path])
+                                         (case path
+                                           "/health/ready" healthy-local
+                                           "/minio/health/cluster" healthy-cluster))
+                  expansion/node-log-offsets! (fn [_ nodes] (swap! events conj [:offset nodes]) :offsets)
+                  expansion/collect-node-logs! (fn [_ nodes offsets]
+                                                  (swap! events conj [:logs (phase) nodes offsets])
+                                                  {"n1" log})
+                  s3/make-client identity
+                  s3/close-client! (constantly nil)
+                  s3/put-object! (fn [conn _ _ body]
+                                   (swap! events conj [:put (phase) (:timeout-ms conn)])
+                                   (case response
+                                     :ack {:version-id "v" :sha256 (s3/sha256-hex body)}
+                                     :timeout (throw (SocketTimeoutException. "timed out"))
+                                     :structured (throw (exception 503 "XMinioWriteQuorum"))
+                                     (throw (exception 503 "ServiceUnavailable"))))
+                  s3/get-object! (fn [conn _ key & {:keys [version-id]}]
+                                   (if (= key "seed")
+                                     {:version-id version-id :sha256 "seed-hash"}
+                                     (let [point (observation-point conn)]
+                                       (swap! events conj [:get point])
+                                       (cond
+                                         (= visible [:object point]) {:version-id "v" :sha256 "bad"}
+                                         (= visible [:error point]) (throw (exception 503 "SlowDown"))
+                                         :else (throw (exception 404 "NoSuchKey"))))))
+                  s3/list-versions! (fn [conn & _]
+                                      (let [point (observation-point conn)
+                                            entries [{:key "one-node-down" :version-id "v"}]]
+                                        (swap! events conj [:list point])
+                                        {:versions (if (= visible [:version point]) entries [])
+                                         :delete-markers (if (= visible [:marker point]) entries [])}))]
+      (#'expansion/verify-quorum! test {:timeout-ms timeout-ms} :http state))))
+
+(deftest below-quorum-put-must-finish-before-recovery
+  (let [events (atom [])
+        result (run-below-quorum! events {})]
+    (is (= :absent (get-in result [:write :reconciled])))
+    (is (= "put-id" (get-in result [:write :request-id])))
+    (is (= 3 (get-in result [:readmission :stable-rounds])))
+    (is (= (zipmap ["n1" "n2"] (repeat {:get {:status 404 :code "NoSuchKey"}
+                                         :versions 0 :delete-markers 0 :present? false}))
+           (get-in result [:write :after-readmission])))
+    (is (= (concat [[:offset ["n1"]] [:put :offline 20000] [:logs :offline ["n1"] :offsets]
+                    [:get :offline] [:list :offline] :boot [:get :online] [:list :online]]
+                   (for [ms [0 2000 4000] node ["n1" "n2"] path ["/health/ready" "/minio/health/cluster"]]
+                     [ms (str "http://" node ":9000") path])
+                   (for [node ["n1" "n2"] op [:get :list]]
+                     [op (str "http://" node ":9000")]))
+           @events)))
+  (let [events (atom [])]
+    (is (= :absent (get-in (run-below-quorum! events {:response :structured :timeout-ms 30000})
+                            [:write :reconciled])))
+    (is (some #{[:put :offline 30000]} @events)))
+  (doseq [opts (concat [{:response :ack} {:response :timeout}]
+                       (for [phase [:offline :online] kind [:object :version :marker :error]]
+                         {:response :structured :visible [kind phase]}))]
+    (let [events (atom [])]
+      (is (thrown? clojure.lang.ExceptionInfo (run-below-quorum! events opts)) (pr-str opts))
+      (is (some #{:boot} @events))
+      (is (not-any? #(and (vector? %) (number? (first %))) @events))))
+  (let [cleanup (ex-info "restart failed" {})
+        failure (try (run-below-quorum! (atom []) {:response :ack :restart-error cleanup})
+                     (catch clojure.lang.ExceptionInfo e e))]
+    (is (re-find #"did not produce a proven rejection" (.getMessage failure)))
+    (is (= [cleanup] (vec (.getSuppressed failure))))))
+
+(deftest below-quorum-absence-must-hold-on-each-readmitted-node
+  (doseq [node ["n1" "n2"] kind [:object :version :marker :error]]
+    (let [events (atom [])
+          endpoint (str "http://" node ":9000")
+          failure (try (run-below-quorum! events {:visible [kind endpoint]})
+                       (catch clojure.lang.ExceptionInfo error error))]
+      (is (= node (:node (ex-data failure))) (pr-str [node kind]))
+      (is (some #{[4000 "http://n2:9000" "/minio/health/cluster"]} @events))
+      (is (= [:list endpoint] (last @events))))))
+
+(deftest acknowledged-quorum-readback-failure-cannot-be-reconciled-as-a-put-timeout
+  (doseq [fault [:timeout :corrupt :wrong-version]]
+    (let [nodes ["n1" "n2" "n3"]
+          test {:nodes nodes :topology :3x2 :bucket "jepsen" :s3-port 9000}
+          state (atom {:retained nodes :seeds [{:key "seed" :version-id "v0" :sha256 "seed-hash"}]})
+          restarted (atom false)
+          digest (s3/sha256-hex "acknowledgment-under-one-node-loss")
+          ack {:version-id "v1" :sha256 digest}]
+      (with-redefs [expansion/stop! (constantly nil)
+                    expansion/boot! (fn [& _] (reset! restarted true))
+                    expansion/ready! (constantly nil)
+                    expansion/survivor-writes! (constantly [])
+                    expansion/await-retained-readmission! (constantly {})
+                    s3/put-object! (constantly ack)
+                    s3/list-versions! (constantly {:versions [{:key "one-node-down" :version-id "v2"}]
+                                                   :delete-markers []})
+                    s3/get-object! (fn [_ _ key & {:keys [version-id]}]
+                                     (cond
+                                       (= key "seed") {:version-id version-id :sha256 "seed-hash"}
+                                       @restarted (assoc ack :version-id "v2")
+                                       :else (do
+                                               (is (= "v1" version-id))
+                                               (case fault
+                                                 :timeout (throw (SocketTimeoutException. "read timed out"))
+                                                 :corrupt (assoc ack :sha256 "wrong")
+                                                 :wrong-version (assoc ack :version-id "v2")))))]
+        (let [outcome (try (#'expansion/verify-quorum! test {} :http state)
+                           (catch Exception e e))]
+          (is @restarted)
+          (is (= [(assoc ack :key "one-node-down")] (:canaries @state)))
+          (if (= :timeout fault)
+            (is (instance? SocketTimeoutException outcome))
+            (is (instance? clojure.lang.ExceptionInfo outcome))))))))
+
+(deftest recovering-peer-does-not-hide-survivor-write-failures
+  (doseq [fault [nil :timeout :corrupt :wrong-version :missing-version]]
+    (let [nodes ["n1" "n2" "n3"]
+          test {:nodes nodes :topology :3x2 :bucket "jepsen" :s3-port 9000}
+          state (atom {:retained nodes :seeds [{:key "seed" :version-id "v0" :sha256 "seed-hash"}]})
+          phase (atom :offline)
+          events (atom [])
+          clock (atom 0)
+          versions (atom {})]
+      (with-redefs [expansion/stop! (constantly nil)
+                    expansion/boot! (fn [_ _] (reset! phase :returning))
+                    expansion/ready! (fn [_ _] (reset! phase :ready))
+                    expansion/await-retained-readmission! (fn [& _] (reset! phase :admitted) {})
+                    util/relative-time-nanos #(swap! clock inc)
+                    s3/make-client identity
+                    s3/close-client! (constantly nil)
+                    s3/put-object! (fn [conn _ key body]
+                                     (when-not (= key "one-node-down")
+                                       (swap! events conj [@phase key (:endpoint conn) (:timeout-ms conn)]))
+                                     (when (and (= key "recovery-n2") (= fault :timeout))
+                                       (throw (SocketTimeoutException. "timeout")))
+                                     (let [version {:version-id (str "v-" key) :sha256 (s3/sha256-hex body)}]
+                                       (swap! versions assoc key version)
+                                       version))
+                    s3/get-object! (fn [_ _ key & {:keys [version-id]}]
+                                     (cond
+                                       (= key "seed") {:version-id version-id :sha256 "seed-hash"}
+                                       (and (= key "recovery-n2") (= fault :corrupt)) {:version-id version-id :sha256 "wrong"}
+                                       (and (= key "recovery-n2") (= fault :wrong-version)) (assoc (get @versions key) :version-id "v2")
+                                       (and (= key "recovery-n2") (= fault :missing-version)) (dissoc (get @versions key) :version-id)
+                                       (= version-id (get-in @versions [key :version-id])) (get @versions key)))]
+        (let [outcome (try (#'expansion/verify-quorum! test {} :http state)
+                           (catch clojure.lang.ExceptionInfo e e))]
+          (is (= [[:returning "recovery-n1" "http://n1:9000" 5000]
+                  [:returning "recovery-n2" "http://n2:9000" 5000]]
+                 (sort-by second @events)))
+          (is (= (set (keys @versions)) (set (map :key (:canaries @state)))))
+          (if fault
+            (do (is (instance? clojure.lang.ExceptionInfo outcome))
+                (is (= :ready @phase))
+                (is (= "n2" (get-in (ex-data outcome) [:survivor-writes 1 :target-node]))))
+            (do (is (= :admitted @phase))
+                (is (not (contains? (:write outcome) :after-readmission)))
+                (is (= ["v-recovery-n1" "v-recovery-n2"]
+                       (mapv :version-id (get-in outcome [:readmission :survivor-writes])))))))))))
+
+(deftest retained-drives-must-be-online-for-three-consecutive-rounds
+  (let [nodes ["n1" "n2" "n3"]
+        returning (update healthy-local :body clojure.string/replace
+                          "\"unavailableDrives\":[]" "\"unavailableDrives\":[{\"runtimeState\":\"returning\"}]")
+        missing (update healthy-local :body clojure.string/replace
+                        "\"missingDrives\":[]" "\"missingDrives\":[{\"diskIndex\":1}]")]
+    (doseq [[bad-path bad-response]
+            [["/health/ready" returning] ["/health/ready" missing]
+             ["/health/ready" healthy-cluster]
+             ["/health/ready" (assoc healthy-local :status 503)]
+             ["/health/ready" (assoc healthy-local :body "malformed")]
+             ["/health/ready" (ConnectException. "unreachable")]
+             ["/minio/health/cluster" (assoc healthy-cluster :status 503)]
+             ["/minio/health/cluster" {:status 200 :body "{\"ready\":false}"}]]]
+      (let [clock (atom 0)]
+        (with-redefs [expansion/recovery-ms #(deref clock)
+                      expansion/wait-recovery-interval! (fn [ms] (swap! clock + ms))
+                      admin/admin-request! (fn [{:keys [endpoint path]}]
+                                             (cond
+                                               (and (= 4000 @clock) (= "http://n2:9000" endpoint) (= path bad-path))
+                                               (if (instance? Exception bad-response) (throw bad-response) bad-response)
+                                               (= "/health/ready" path) healthy-local
+                                               :else healthy-cluster))]
+          (let [proof (#'expansion/await-retained-readmission! {} :http nodes 0)]
+            (is (= {:rounds 6 :stable-rounds 3 :elapsed-ms 10000}
+                   (select-keys proof [:rounds :stable-rounds :elapsed-ms])))
+            (is (= nodes (mapv :node (:nodes proof))))))))))
+
+(deftest retained-drive-readmission-shares-one-budget-across-nodes-and-samples
+  (let [clock (atom 500)
+        timeouts (atom [])]
+    (with-redefs [expansion/recovery-ms #(deref clock)
+                  expansion/wait-recovery-interval! (fn [ms] (swap! clock + ms))
+                  admin/admin-request! (fn [{:keys [timeout-ms path]}]
+                                         (swap! timeouts conj timeout-ms)
+                                         (swap! clock + 250)
+                                         (if (= path "/health/ready") healthy-local healthy-cluster))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Timed out"
+                            (#'expansion/await-retained-readmission! {:ready-timeout-sec 4} :http ["n1" "n2"] 0)))
+      (is (= [2000 2000 2000 2000 500 250] @timeouts))
+      (is (= 4000 @clock)))))
+
+(deftest generic-503-needs-correlated-lock-quorum-evidence
+  (doseq [[old replacement] [["put-id" "other-id"]
+                             ["PUT" "GET"]
+                             ["/jepsen/one-node-down" "/jepsen/other"]
+                             ["namespace_lock_timeout" "backend_busy"]
+                             ["one-node-down@latest" "other@latest"]
+                             ["Exclusive" "Shared"]
+                             ["\"achieved\":1" "\"achieved\":2"]
+                             ["\"required_quorum\":2" "\"required_quorum\":3"]
+                             ["lock_failure_reason" "other_reason"]]]
+    (let [log (clojure.string/replace quorum-lock-log old replacement)]
+      (is (thrown? clojure.lang.ExceptionInfo (run-below-quorum! (atom []) {:log log})) old)))
+  (doseq [log ["" (str quorum-lock-log "\n" quorum-lock-log)]]
+    (is (thrown? clojure.lang.ExceptionInfo (run-below-quorum! (atom []) {:log log})))))
+
+(deftest generic-503-needs-correlated-disk-quorum-evidence
+  (is (= {:kind :disk-write :request-id "put-id" :resource "/jepsen/one-node-down"
+          :required 3 :achieved 2}
+         (get-in (run-below-quorum! (atom []) {:log quorum-disk-log}) [:write :quorum-evidence])))
+  (is (not (:proven? (expansion/quorum-write-proof {:write-available? false}
+                                                  {:class :indeterminate :status 503 :code "SlowDown"}
+                                                  {:present? false} "abc"))))
+  (doseq [[old replacement] [["put-id" "other-id"]
+                             ["storage_write_quorum" "storage_read_quorum"]
+                             ["InsufficientWriteQuorum" "InsufficientReadQuorum"]
+                             ["\"available_writers\":2" "\"available_writers\":1"]
+                             ["\"available_writers\":2" "\"available_writers\":3"]
+                             ["\"write_quorum\":3" "\"write_quorum\":4"]
+                             ["write_quorum_unavailable" "write_quorum_met"]]]
+    (let [log (clojure.string/replace quorum-disk-log old replacement)]
+      (is (thrown? clojure.lang.ExceptionInfo (run-below-quorum! (atom []) {:log log})) old))))
 
 (defn- sha256-file [path]
   (let [digest (MessageDigest/getInstance "SHA-256")
@@ -773,7 +1219,7 @@
                   {:f :expand :type :ok :time 30 :process 0
                    :value {:objects {:n1 {}} :cutover {:start 18 :end 22} :scanner-rebind bad-rebind}}
                   {:f :expansion-canary :type :invoke :time 16 :process 1}
-                  {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                  {:f :expansion-canary :type :ok :time 24 :process 1 :value (live-put "n2" :retained 17 21)}
                   {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
                   {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
                   {:f :retire :type :ok :time 50 :process 0 :value {:objects {:n2 {}}}}]
@@ -1049,7 +1495,7 @@
                       :value {:objects {:n1 {}} :cutover {:start 18 :end 22}
                               :movement-gate-starvation clean-starv}}
                      {:f :expansion-canary :type :invoke :time 16 :process 1}
-                     {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                     {:f :expansion-canary :type :ok :time 24 :process 1 :value (live-put "n2" :retained 17 21)}
                      {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
                      {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
                      {:f :retire :type :ok :time 50 :process 0
@@ -1487,7 +1933,7 @@
                       :value {:objects {:n1 {}} :cutover {:start 18 :end 22}
                               :delete-recovery-convergence clean-dr}}
                      {:f :expansion-canary :type :invoke :time 16 :process 1}
-                     {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                     {:f :expansion-canary :type :ok :time 24 :process 1 :value (live-put "n2" :retained 17 21)}
                      {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
                      {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
                      {:f :retire :type :ok :time 50 :process 0
@@ -1798,7 +2244,7 @@
           hist [{:f :expand :type :invoke :time 10 :process 0}
                 {:f :expand :type :ok :time 30 :process 0 :value {:objects {:n1 {}} :cutover {:start 18 :end 22}}}
                 {:f :expansion-canary :type :invoke :time 16 :process 1}
-                {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                {:f :expansion-canary :type :ok :time 24 :process 1 :value (live-put "n2" :retained 17 21)}
                 {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
                 {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
                 {:f :retire :type :ok :time 50 :process 0 :value {:objects {:n2 {}} :node-logs {}}}]
@@ -1808,25 +2254,177 @@
       (is (contains? types :movement-gate-starvation-incomplete))
       (is (contains? types :delete-recovery-convergence-incomplete)))))
 
+(defn- standby-503 [subcause]
+  (let [response (-> (SdkHttpResponse/builder)
+                     (.statusCode (int 503))
+                     (.putHeader "x-rustfs-503-subcause" subcause)
+                     (.putHeader "x-rustfs-readiness-pending" "storage_quorum")
+                     (.build))]
+    (-> (S3Exception/builder)
+        (.statusCode (int 503))
+        (.awsErrorDetails (-> (AwsErrorDetails/builder) (.sdkHttpResponse response) (.build)))
+        (.build))))
+
+(deftest cutover-coordinates-with-a-real-retained-put
+  (let [state (atom {:retained ["n1"] :canary-nodes ["n2" "n1"]
+                     :pre-commit-joining #{"n2"}})
+        armed (promise)
+        _ (add-watch state :armed (fn [_ _ _ current]
+                                    (when (::expansion/next-retained-put current)
+                                      (deliver armed true))))
+        gate (future (#'expansion/await-retained-put! state 5000))
+        test {:bucket "jepsen" :s3-port 9000}
+        dispatch (fn [index]
+                   (#'expansion/canary! test state {:value {:index index}}))
+        rejection (standby-503 "readiness_pending")]
+    (is (deref armed 3000 false))
+    (with-redefs [s3/make-client identity
+                  util/relative-time-nanos (constantly 1)
+                  s3/close-client! (constantly nil)
+                  s3/put-object! (fn [& _] (throw rejection))]
+      ;; Both indices have the same parity. Actual invocations still rotate.
+      (is (:pre-commit-503? (dispatch 2)))
+      (is (not (realized? gate)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"canary PUT failed" (dispatch 8)))
+      (is (= "canary-8" (deref gate 3000 nil))))
+    (is (nil? (::expansion/next-retained-put @state)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No retained-node PUT"
+                          (#'expansion/await-retained-put! state 1)))
+    (is (nil? (::expansion/next-retained-put @state)))))
+
+(deftest victim-put-finishing-after-heal-is-reconciled-before-retry
+  (let [test {:expansion-scenario :fault-peer-commit-drop :bucket "jepsen" :s3-port 9000}
+        state (atom {:retained ["n1" "n2" "n3"]})
+        key "canary-7"
+        entered (promise)
+        release (promise)
+        now (atom 12)
+        digest (s3/sha256-hex (str "canary-payload:" key))]
+    (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                  util/relative-time-nanos #(deref now)
+                  s3/put-object! (fn [& _]
+                                   (deliver entered true)
+                                   (deref release 5000 false)
+                                   (throw (SocketTimeoutException. "late PUT timeout")))
+                  s3/list-versions! (constantly {:versions [{:key key :version-id "v1"}] :delete-markers []})
+                  s3/get-object! (fn [conn _ k & {:keys [version-id]}]
+                                   (is (= ["http://n1:9000" key "v1"] [(:endpoint conn) k version-id]))
+                                   {:sha256 digest :version-id version-id})]
+      (let [put (future (#'expansion/run-canary! test state @state "n2" key))
+            path [::expansion/pending-puts "n2" key]]
+        (try
+          (is (deref entered 3000 false))
+          (swap! state assoc :fault-window {:fault :peer-commit-drop :victim "n2" :start 14 :end 20})
+          (reset! now 23)
+          ;; Release the blocked client only once reconciliation observes the pending PUT.
+          (swap! state update-in path
+                 (fn [done]
+                   (reify clojure.lang.IBlockingDeref
+                     (deref [_ ms fallback]
+                       (deliver release true)
+                       (deref done ms fallback)))))
+          (let [proof (#'expansion/reconcile-fault-window-writes! test "n1" state)
+                result (deref put 3000 nil)]
+            (is (= [12 23 :put true] ((juxt :put-start :put-end :phase :fault-window-victim?) (:record result))))
+            (is (= [(assoc (first (:canaries @state)) :reconciled :present)] proof))
+            (is (= [{:key key :target-node "n2" :role :retained :sha256 digest :version-id "v1" :reconciled? true}]
+                   (:canaries @state)))
+            (is (nil? (get-in @state path))))
+          (finally (deliver release true)))))))
+
+(deftest victim-reconciliation-rejects-ambiguous-or-corrupt-versions
+  (let [key "canary-8"
+        record {:key key :sha256 "expected" :target-node "n2" :role :retained}
+        version {:key key :version-id "v1"}]
+    (doseq [[versions markers read] [[[version] [] {:version-id "v1" :sha256 "wrong"}]
+                                     [[version] [] {:version-id "v2" :sha256 "expected"}]
+                                     [[version version] [] {:version-id "v1" :sha256 "expected"}]
+                                     [[] [version] nil]
+                                     [[] [] {:status 200 :sha256 "expected"}]]]
+      (let [state (atom {:indeterminate-victim-writes [record]})]
+        (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                      s3/list-versions! (constantly {:versions versions :delete-markers markers})
+                      s3/get-object! (constantly read)]
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (#'expansion/reconcile-fault-window-writes! {:s3-port 9000} "n1" state)))
+          (is (empty? (:canaries @state))))))))
+
+(deftest victim-acknowledged-get-failure-is-never-an-expected-put-timeout
+  (doseq [end [nil 20] fault [:timeout :wrong-version]]
+    (let [state (atom {:retained ["n1" "n2" "n3"]
+                       :fault-window {:fault :peer-commit-drop :victim "n2" :start 14 :end end}})
+          test {:expansion-scenario :fault-peer-commit-drop :bucket "jepsen" :s3-port 9000}
+          ack {:version-id "v1" :sha256 (s3/sha256-hex "canary-payload:canary-8")}]
+      (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                    util/relative-time-nanos (constantly 16)
+                    s3/put-object! (constantly ack)
+                    s3/get-object! (fn [conn & _]
+                                     (if (= "http://n2:9000" (:endpoint conn))
+                                       (case fault
+                                         :timeout (throw (SocketTimeoutException. "late GET timeout"))
+                                         :wrong-version (assoc ack :version-id "v2"))
+                                       ack))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"readback failed"
+                              (#'expansion/run-canary! test state @state "n2" "canary-8")))
+        (is (= ["v1"] (mapv :version-id (:canaries @state))))
+        (is (empty? (:indeterminate-victim-writes @state)))))))
+
+(deftest versioned-readbacks-reject-identical-bytes-from-another-version
+  (let [test {:bucket "jepsen" :s3-port 9000}
+        ack {:version-id "v1" :sha256 (s3/sha256-hex "canary-payload:canary-8")}
+        seed (assoc ack :key "versioned")]
+    (doseq [bad-node ["n1" "n2"]]
+      (let [state (atom {:retained ["n1"]})]
+        (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                      util/relative-time-nanos (constantly 16)
+                      s3/put-object! (constantly ack)
+                      s3/get-object! (fn [conn _ _ & {:keys [version-id]}]
+                                       (is (= "v1" version-id))
+                                       (if (= (str "http://" bad-node ":9000") (:endpoint conn))
+                                         (assoc ack :version-id "v2")
+                                         ack))
+                      s3/list-objects! (constantly [{:key "versioned"} {:key "external"}])
+                      s3/list-versions! (constantly {:versions [seed]
+                                                     :delete-markers [{:key "delete-me" :version-id "marker"}]})]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"readback failed"
+                                (#'expansion/run-canary! test state @state "n2" "canary-8")))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"different version"
+                                (#'expansion/cross-node-canary-sweep! test ["n2"] "n1" state)))
+          (is (= ["v1" "v1"] (mapv :version-id (:canaries @state))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"different version"
+                                (#'expansion/versioned-evidence! test ["n1" "n2"] [seed] "marker"))))))))
+
 (deftest write-durability-fault-window-and-multistage-blocker-4
   (testing "canary! and cross-node-canary-sweep! retain acknowledged PUTs on readback failure and scope joining 503 strictly to pre-commit PUTs (Copilot #4808610456)"
     (let [canary! #'expansion/canary!
           sweep! #'expansion/cross-node-canary-sweep!
           test-map {:bucket "jepsen" :s3-port 9000 :access-key "k" :secret-key "s"}
-          s503 (make-s3-exception 503 "ServiceUnavailable" "standby pre-commit 503")]
+          s503 (standby-503 "readiness_pending")]
       ;; 1. Pre-commit joining PUT 503 -> exempted as :info, nothing added to :canaries
       (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{"n2"} :canaries []})]
         (with-redefs [s3/make-client (fn [opts] opts)
+                      util/relative-time-nanos (constantly 1)
                       s3/close-client! (fn [_] nil)
                       s3/put-object! (fn [_ _ _ _] (throw s503))]
           (let [res (canary! test-map st {:value {:index 0}})]
             (is (false? (:ok? res)))
             (is (true? (:pre-commit-503? res)))
+            (is (= standby-response (select-keys (get-in res [:record :classified]) (keys standby-response))))
             (is (empty? (:canaries @st))))))
+      (doseq [error [(make-s3-exception 503 "ServiceUnavailable" "generic 503")
+                     (standby-503 "storage_write_quorum")
+                     (SocketTimeoutException. "timed out")]]
+        (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{"n2"}})]
+          (with-redefs [s3/make-client identity s3/close-client! (constantly nil)
+                        util/relative-time-nanos (constantly 1)
+                        s3/put-object! (fn [& _] (throw error))]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"canary PUT failed"
+                                  (canary! test-map st {:value {:index 0}}))))))
 
       ;; 2. Post-commit joining PUT 503 (:pre-commit-joining #{}) -> MUST throw (never exempted!)
       (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{} :canaries []})]
         (with-redefs [s3/make-client (fn [opts] opts)
+                      util/relative-time-nanos (constantly 1)
                       s3/close-client! (fn [_] nil)
                       s3/put-object! (fn [_ _ _ _] (throw s503))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"canary PUT failed"
@@ -1836,6 +2434,7 @@
       (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{"n2"} :canaries []})
             expected-sha (s3/sha256-hex "canary-payload:canary-0")]
         (with-redefs [s3/make-client (fn [opts] opts)
+                      util/relative-time-nanos (constantly 1)
                       s3/close-client! (fn [_] nil)
                       s3/put-object! (fn [_ _ _ _] {:version-id "v-ack-1" :sha256 expected-sha})
                       s3/get-object! (fn [_ _ _ & _] (throw s503))]
@@ -1855,9 +2454,16 @@
           (is (= 1 (count (:canaries @st))))
           (is (= "v-sweep-1" (:version-id (first (:canaries @st)))))))))
 
-  (testing "expansion-checker excludes expected :fault-peer-commit-drop victim failures during fault window while rejecting unaffected or post-heal failures (Copilot #4808610407)"
+  (testing "Only a reconciled, in-flight PUT to the actual victim is exempt"
     (let [chk (expansion/expansion-checker)
           test-map {:expansion-mode :hot :expansion-scenario :fault-peer-commit-drop}
+          digest (s3/sha256-hex "canary-payload:canary-7")
+          victim {:target-node "n2" :role :retained :phase :put :key "canary-7" :sha256 digest
+                  :put-start 12 :put-end 23 :classified {:class :indeterminate}
+                  :fault-window-victim? true}
+          present (assoc victim :reconciled :present :version-id "v1")
+          absent (assoc victim :reconciled :absent
+                        :absence {:get {:status 404 :code "NoSuchKey"} :versions 0 :delete-markers 0 :present? false})
           base [{:f :expand :type :invoke :time 10 :process 0}
                 {:f :expand :type :ok :time 40 :process 0
                  :value {:objects {:n1 {}}
@@ -1865,38 +2471,32 @@
                          :fault-evidence {:fault :peer-commit-drop :victim "n2" :start 14 :end 22}}}
                 {:f :verify-expansion-restart :type :ok :time 50 :process 0 :value {:objects {:n1 {}}}}
                 {:f :verify-rebalance :type :ok :time 55 :process 0 :value {:objects {:n1 {}}}}
-                {:f :retire :type :ok :time 60 :process 0 :value {:objects {:n2 {}}}}]
-          unaffected-span [{:f :expansion-canary :type :invoke :time 26 :process 1}
-                           {:f :expansion-canary :type :ok :time 35 :process 1
-                            :value {:target-node "n1" :role :coordinator}}]
-          expected-victim-timeout [{:f :expansion-canary :type :invoke :time 15 :process 2}
-                                   {:f :expansion-canary :type :fail :time 20 :process 2
-                                    :error {:message "timeout"
-                                            :data {:target-node "n2" :classified {:class :indeterminate}}}}]
-          expected-victim-info [{:f :expansion-canary :type :invoke :time 16 :process 3}
-                                {:f :expansion-canary :type :info :time 19 :process 3
-                                 :value {:target-node "n2" :role :retained :fault-window-victim? true}}]
-          unaffected-fail [{:f :expansion-canary :type :invoke :time 15 :process 4}
-                           {:f :expansion-canary :type :fail :time 20 :process 4
-                            :error {:message "timeout"
-                                    :data {:target-node "n1" :classified {:class :indeterminate}}}}]
-          post-heal-victim-fail [{:f :expansion-canary :type :invoke :time 29 :process 5}
-                                 {:f :expansion-canary :type :fail :time 33 :process 5
-                                  :error {:message "timeout"
-                                          :data {:target-node "n2" :classified {:class :indeterminate}}}}]
-          post-commit-joining-503 [{:f :expansion-canary :type :invoke :time 36 :process 6}
-                                   {:f :expansion-canary :type :info :time 37 :process 6
-                                    :value {:target-node "n3" :role :joining :pre-commit-503? true}}]]
-      ;; Healthy fault-recovery run passes when victim fails during [14,22] and unaffected nodes + cutover succeed
-      (let [res (checker/check chk test-map (concat base unaffected-span expected-victim-timeout expected-victim-info) {})]
-        (is (true? (:valid? res)))
-        (is (= 2 (:excluded-fault-window-victim-failures res))))
-      ;; Unaffected node failure during fault window MUST fail
-      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span unaffected-fail) {}))))
-      ;; Victim failure during final cutover (outside fault window) MUST fail
-      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span post-heal-victim-fail) {}))))
-      ;; Post-commit joining 503 after cutover end MUST fail
-      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span post-commit-joining-503) {}))))))
+                {:f :retire :type :ok :time 60 :process 0 :value {:objects {:n2 {}}}}
+                {:f :expansion-canary :type :invoke :time 26 :process 1}
+                {:f :expansion-canary :type :ok :time 35 :process 1
+                 :value (live-put "n1" :coordinator 27 31)}]
+          info {:f :expansion-canary :type :info :time 25 :process 2 :value victim}
+          run (fn [proofs complete]
+                (checker/check chk test-map
+                               (conj (assoc-in base [1 :value :fault-evidence :reconciled-writes] proofs)
+                                     {:f :expansion-canary :type :invoke :time 11 :process 2}
+                                     complete) {}))]
+      (doseq [proof [present absent]]
+        (let [result (run [proof] info)]
+          (is (true? (:valid? result)))
+          (is (= 1 (:excluded-fault-window-victim-failures result)))))
+      (doseq [proofs [[] [present present] [(dissoc present :version-id)]
+                      [(assoc present :target-node "n3")] [(assoc present :key "other")]
+                      [(assoc present :sha256 "wrong")] [(assoc-in absent [:absence :versions] 1)]]]
+        (is (false? (:valid? (run proofs info))) (pr-str proofs)))
+      (doseq [bad [{:target-node "n1"} {:phase :local-readback} {:put-start 22} {:put-end 14}
+                   {:role :joining} {:put-end nil} {:classified {:class :definite-fail}}]]
+        (is (false? (:valid? (run [present] (update info :value merge bad)))) (pr-str bad)))
+      (is (false? (:valid? (run [present] (assoc info :time 29)))))
+      (is (false? (:valid? (run [present] (assoc info :type :fail :error {:message "timeout" :data victim})))))
+      (is (false? (:valid? (run [present] (assoc info :time 37
+                                                     :value {:target-node "n3" :role :joining :pre-commit-503? true
+                                                             :put-start 36 :classified standby-response})))))))
 
   (testing "expansion-checker validates BOTH Stage 1 and Stage 2 :cutover and :scanner-rebind on multi-stage append!"
     (let [chk (expansion/expansion-checker)
@@ -1918,9 +2518,9 @@
                         {:f :retire :type :ok :time 70 :process 0 :value {:objects {:n5 {}}}}]
                        canaries))
           span-s1 [{:f :expansion-canary :type :invoke :time 16 :process 1}
-                   {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n1" :role :coordinator}}]
+                   {:f :expansion-canary :type :ok :time 24 :process 1 :value (live-put "n1" :coordinator 17 21)}]
           span-s2 [{:f :expansion-canary :type :invoke :time 35 :process 1}
-                   {:f :expansion-canary :type :ok :time 44 :process 1 :value {:target-node "n5" :role :retained}}]]
+                   {:f :expansion-canary :type :ok :time 44 :process 1 :value (live-put "n5" :retained 36 41)}]]
       ;; Both stages spanned + both scanner-rebinds valid -> passes
       (is (true? (:valid? (checker/check chk test-map (make-hist ok-rebind {:start 18 :end 22} (concat span-s1 span-s2)) {}))))
       ;; Stage 1 cutover NOT spanned (only Stage 2 spanned) -> MUST fail
