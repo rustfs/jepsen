@@ -37,6 +37,24 @@ Plus Gate 3 Reliability Certification workloads (`--suite cert`, tracking `rustf
 
 Run `--workload bucket-resync-scan-failure --topology dual-3x2 --pools 1 --faults none` for [RustFS #10283](https://github.com/rustfs/rustfs/issues/10283). The workload revokes source bucket enumeration during resync, checks that the incomplete-scan error survives a peer read and an origin restart, and verifies the replica digest after a new resync.
 
+### Scanner observations across a leader restart
+
+For [rustfs/rustfs#10810](https://github.com/rustfs/rustfs/issues/10810), use a disposable single-site Jepsen cluster that keeps quorum with one node down. Inside the provisioned control container, run
+
+```sh
+lein run test --workload scanner-hot-observation --topology 4x4 --pools 1 \
+  --faults kill --concurrency 4 --key-count 2048 --rate 8 --time-limit 600 \
+  --request-timeout-ms 15000 --username jepsen --ssh-private-key /root/.ssh/id_ed25519
+```
+
+The workload owns the kill schedule. It discovers the scanner lock holder, stops that node, verifies a different holder, restarts the original node and waits for cluster readiness. Writers use a random fresh bucket, issue the first `--key-count` PUTs without pacing, then keep appending unique 1 KiB objects at `--rate` through all three windows. Each window gets one third of `--time-limit`. Quiescent verification has an additional `--time-limit` seconds. Use the existing `--local-binary` option to run on a candidate build.
+
+The checker requires acknowledged writes and a stable completed observation before, during and after the outage. The last observation may remain visible during failover. After rejoin it must advance while the writer is still active. A poll brackets AccountInfo with two DataUsageInfo reads on the same node. A changing publication or sidecar is discarded. A partial progress sample smaller than the last completed observation must occur. Early certification, missing phase evidence and failure to hit this reset all fail the run. Increase the window or burst size if the fixture misses the overlap.
+
+The proposed `accountinfo?view=snapshot` bucket field `observed_usage` carries `objects`, `size` and `completed_at` in Unix milliseconds, matching [auto-testing #366](https://github.com/rustfs/auto-testing/pull/366). RustFS 1.1.0 lacks this estimate, so an exercised run should report `:account-mismatch`. Estimates must stay out of measured rows and namespace totals. After writers drain, the checker reconciles every acknowledged key with paginated LIST and requires a later certificate matching both APIs and the listed object and byte counts. The test covers Admin responses and namespace accounting. Browser rendering, quota admission and adding a pool are separate checks.
+
+Run `lein test rustfs.jepsen.scanner-hot-observation-test` without a cluster for the generator, wire decoding and mutation tests. They replay an accepted history, inject individual regressions while keeping the final result healthy, and separately invalidate the final certificate and inventory.
+
 ## Nemesis Fault Matrix
 
 Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):
