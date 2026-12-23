@@ -475,6 +475,15 @@
                                  "ovr-ec2-slowtail-0" {:found? true :sha256 "sha-ec2"}}}}]]
     (testing "PASS when all #9892 overwrite recovery, residue, tag-count, and EC:2 slowtail invariants hold"
       (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
+    (testing "unanimous stale or missing data after restart violates the acknowledged overwrite"
+      (doseq [actual [{:found? true :sha256 "sha-v1"} {:found? false} nil]]
+        (let [history (mapv #(if (= :overwrite-final-verify (:f %))
+                               (assoc-in % [:value :objects "ovr-race-undo-0"] actual)
+                               %) base)
+              result (checker/check chk nil (mk-history history) {})]
+          (is (false? (:valid? result)))
+          (is (= ["http://n1:9000" "http://n2:9000"]
+                 (mapv :endpoint (filter #(= :post-restart-overwrite-lost (:type %)) (:errors result))))))))
     (testing ":unknown when any required probe or residue check is missing"
       (doseq [f [:witnessed-overwrite-heal-probe :unwitnessed-clock-skew-probe
                  :consecutive-failed-overwrite-probe :delayed-undo-race-probe
