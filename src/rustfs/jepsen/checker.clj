@@ -1741,6 +1741,18 @@
                          (conj {:type :overwrite-abort-receipt-residue-after-heal
                                 :endpoint endpoint :count rcpt-cnt :files residual-receipt-files}))]
                err)
+             ;; All readers can agree on the same stale generation after restart.
+             (for [probe race-ops
+                   :let [{:keys [key newer-sha256]} (:value probe)]
+                   op final-verifies
+                   :let [{:keys [endpoint objects]} (:value op)
+                         actual (get objects key)]
+                   :when (or (not (true? (:found? actual)))
+                             (nil? newer-sha256)
+                             (not= newer-sha256 (:sha256 actual)))]
+               {:type :post-restart-overwrite-lost
+                :endpoint endpoint :key key
+                :expected newer-sha256 :actual (:sha256 actual)})
              (when (> (count final-verifies) 1)
                (let [obs (mapv #(get-in % [:value :objects]) final-verifies)]
                  (when-not (apply = obs)
