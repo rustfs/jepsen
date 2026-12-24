@@ -441,6 +441,7 @@
                :value {:key "ovr-ec2-slowtail-0" :topology :4x1 :drives 4 :parity 2 :rq 2 :wq 3 :ec2-2plus2? true
                        :sub-w-write-acknowledged? false :converged? true
                        :endpoint-shas {"http://n1:9000" "sha-ec2" "http://n2:9000" "sha-ec2"}}}
+              {:process 0 :type :ok :f :overwrite-restart-barrier :value {:restarted? true}}
               {:process 0 :type :ok :f :versioned-tag-restart-verify
                :value {:endpoint "http://n1:9000"
                        :versions [{:key "ver-tagged-0" :version-id "v1" :found? true
@@ -481,6 +482,21 @@
                  :ec2-split-slowtail-probe :versioned-tag-restart-verify :overwrite-final-verify]]
         (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= f (:f %)) base)) {}))) f))
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [0 :value :residue-checked?] false)) {})))))
+    (testing "require a successful restart between healing and verification"
+      (doseq [history [(remove #(= :overwrite-restart-barrier (:f %)) base)
+                       (assoc-in base [5 :value :restarted?] false)
+                       (assoc-in base [5 :type] :fail)
+                       (conj (vec (keep-indexed #(when (not= 5 %1) %2) base)) (nth base 5))]]
+        (is (= :unknown (:valid? (checker/check chk nil (mk-history history) {}))))))
+    (testing "all final readers can agree on a resurrected or missing generation"
+      (doseq [actual [{:found? true :sha256 "sha-v2"} {:found? false} nil]]
+        (let [history (mapv #(if (= :overwrite-final-verify (:f %))
+                               (assoc-in % [:value :objects "ovr-witnessed-0"] actual)
+                               %) base)
+              result (checker/check chk nil (mk-history history) {})]
+          (is (false? (:valid? result)))
+          (is (= [:healed-overwrite-lost-after-restart :healed-overwrite-lost-after-restart]
+                 (mapv :type (:errors result)))))))
     (testing "FAIL on unwitnessed V1 rollback, uncommitted V3 resurrection, backup/receipt residue, delayed undo clobber, tag-count loss, and EC:2 slowtail divergence"
       (let [v1-rollback (assoc-in base [1 :value]
                                   {:key "ovr-clockskew-0" :v1-sha256 "sha-v1" :v2-sha256 "sha-v2"
@@ -492,11 +508,11 @@
             rcpt-residue (assoc-in base [0 :value :residual-receipt-files] ["n1:/var/lib/rustfs/data1/b/k/d/xl.meta.overwrite-aborted"])
             undo-clobber (assoc-in base [3 :value :actual-sha256] "sha-v1")
             undo-strip-tags (assoc-in base [3 :value :head-tag-count] 0)
-            get-tag-bad (assoc-in base [5 :value :versions 1 :get-tag-count] 0)
-            head-tag-bad (assoc-in base [5 :value :versions 0 :head-tag-count] nil)
+            get-tag-bad (assoc-in base [6 :value :versions 1 :get-tag-count] 0)
+            head-tag-bad (assoc-in base [6 :value :versions 0 :head-tag-count] nil)
             ec2-subw (assoc-in base [4 :value :sub-w-write-acknowledged?] true)
             ec2-diverge (assoc-in base [4 :value :endpoint-shas "http://n2:9000"] "sha-stale")
-            final-diverge (assoc-in base [8 :value :objects "ovr-ec2-slowtail-0" :sha256] "sha-diverged")]
+            final-diverge (assoc-in base [9 :value :objects "ovr-ec2-slowtail-0" :sha256] "sha-diverged")]
         (is (= :unwitnessed-clock-skew-v1-rollback (-> (checker/check chk nil (mk-history v1-rollback) {}) :errors first :type)))
         (is (= :consecutive-overwrite-uncommitted-v3-resurrected (-> (checker/check chk nil (mk-history v3-resurrect) {}) :errors first :type)))
         (is (= :overwrite-backup-residue-after-heal (-> (checker/check chk nil (mk-history bkp-residue) {}) :errors first :type)))
