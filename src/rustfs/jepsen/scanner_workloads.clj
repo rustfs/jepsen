@@ -660,17 +660,26 @@
 
         :scanner-mrf-verify
         (let [mrf-deadline (+ (System/currentTimeMillis) (:mrf-wait-ms test 45000))
-              [resp doc resp-doc pending]
+              [resp doc resp-doc pending ckpt-readable? admission-failures]
               (loop []
                 (let [r (probe-admin http test endpoint (:mrf-status admin/paths))
                       d (admin/response-json r)
                       rd (admin/response-json (probe-admin http test endpoint (:mrf-responsibilities admin/paths)))
                       p (or (admin/extract-mrf-pending-count r)
-                            (admin/extract-mrf-pending-count rd))]
+                            (admin/extract-mrf-pending-count rd))
+                      readable? (let [c1 (admin/extract-mrf-checkpoint-readable r)
+                                      c2 (admin/extract-mrf-checkpoint-readable rd)]
+                                  (cond
+                                    (or (false? c1) (false? c2)) false
+                                    (or (true? c1) (true? c2)) true
+                                    :else nil))
+                      adm-fail (or (admin/extract-mrf-durable-admission-failures r)
+                                   (admin/extract-mrf-durable-admission-failures rd))]
                   (if (or (and (= 200 (:status r))
+                               (not (false? readable?))
                                (or (nil? p) (zero? (long p))))
                           (>= (System/currentTimeMillis) mrf-deadline))
-                    [r d rd p]
+                    [r d rd p readable? adm-fail]
                     (do (Thread/sleep 1000) (recur)))))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
@@ -725,6 +734,8 @@
                                  :admin-unavailable? (nil? doc)
                                  :observed doc}
                           (some? bg-heal) (assoc :background-heal bg-heal)
+                          (boolean? ckpt-readable?) (assoc :checkpoint-readable? ckpt-readable?)
+                          (number? admission-failures) (assoc :durable-admission-failures admission-failures)
                           (number? pending) (assoc :pending-mrf pending)
                           (number? recreate-loops) (assoc :recreate-failed-loops recreate-loops)
                           (number? scanner-heal-exec) (assoc :scanner-heal-executed scanner-heal-exec)

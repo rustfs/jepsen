@@ -72,15 +72,30 @@
               :stranded-backup-converged? true
               :valid-child-preserved? true}]
     (testing "accepts clean MRF discharge and unstarved heal lanes"
-      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value base}]) {})))))
-    (testing "rejects undischarged MRF (#9629/#9370), recreate_failed (#7997), starvation (#7951), stranded bkp (#8608), deleted child (#9154)"
+      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value base}]) {}))))
+      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify
+                                                               :value (assoc base :checkpoint-readable? true :durable-admission-failures 0)}]) {})))))
+    (testing "rejects undischarged MRF (#9629/#9370), unreadable startup checkpoint (#10949), recreate_failed (#7997), starvation (#7951), stranded bkp (#8608), deleted child (#9154)"
       (doseq [bad [(assoc base :pending-mrf 4)
+                   (assoc base :checkpoint-readable? false)
+                   (assoc base :durable-admission-failures 1)
                    (assoc base :recreate-failed-loops 1)
                    (assoc base :scanner-heal-executed 0)
                    (assoc base :read-repair-executed 0)
                    (assoc base :stranded-backup-converged? false)
                    (assoc base :valid-child-preserved? false)]]
-        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value bad}]) {}))))))))
+        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value bad}]) {}))))))
+    (testing "extracts node-level MRF checkpointReadable and durableAdmissionFailures (#10949)"
+      (is (false? (admin/extract-mrf-checkpoint-readable
+                   {"nodes" [{"reply" {"summary" {"checkpointReadable" true "queued" 0}}}
+                             {"reply" {"summary" {"checkpointReadable" false "queued" 0}}}]})))
+      (is (false? (admin/extract-mrf-checkpoint-readable
+                   {"nodes" [{"reply" {"error" "CheckpointUnreadable: the MRF checkpoint is unreadable"}}]})))
+      (is (true? (admin/extract-mrf-checkpoint-readable
+                  {"nodes" [{"reply" {"summary" {"checkpointReadable" true "queued" 0}}}]})))
+      (is (= 3 (admin/extract-mrf-durable-admission-failures
+                {"nodes" [{"reply" {"summary" {"durableAdmissionFailures" 1}}}
+                          {"reply" {"summary" {"durable_admission_failures" 2}}}]}))))))
 
 (deftest scanner-deep-bitrot-checker-test
   (let [chk (sc/scanner-deep-bitrot-checker)
