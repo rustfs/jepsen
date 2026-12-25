@@ -126,9 +126,18 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [final-op (last-verification history :scanner-mrf-verify)
+            raw (:value final-op)
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
+              (and (= :ok (:type final-op)) (false? (:checkpoint-readable? raw)))
+              (conj {:type :mrf-checkpoint-unreadable})
+
+              (let [n (:durable-admission-failures raw)]
+                (and (= :ok (:type final-op)) (number? n) (pos? n)))
+              (conj {:type :mrf-durable-admission-failed
+                     :count (:durable-admission-failures raw)})
+
               (and v (pos? (or (:pending-mrf v) 0)))
               (conj {:type :undischarged-mrf-loop :pending (:pending-mrf v)})
 

@@ -1014,6 +1014,87 @@
           (some? top-pending) top-pending
           :else nil)))))
 
+(defn- extract-node-mrf-checkpoint-readable
+  [node-entry]
+  (when (map? node-entry)
+    (let [reply (get node-entry "reply")
+          summary (cond
+                    (map? (get reply "summary")) (get reply "summary")
+                    (map? (get node-entry "summary")) (get node-entry "summary")
+                    (map? reply) reply
+                    :else nil)
+          err-str (str/lower-case (str (or (get reply "error") (get node-entry "error") "")))]
+      (cond
+        (and (map? summary) (boolean? (get summary "checkpointReadable")))
+        (get summary "checkpointReadable")
+
+        (and (map? summary) (boolean? (get summary "checkpoint_readable")))
+        (get summary "checkpoint_readable")
+
+        (or (str/includes? err-str "checkpointunreadable")
+            (str/includes? err-str "checkpoint is unreadable"))
+        false
+
+        :else nil))))
+
+(defn extract-mrf-checkpoint-readable
+  "Extract cluster-wide MRF checkpoint readability boolean (`rustfs/rustfs#10949`)
+  from `/v4/heal/mrf/cluster` or `/v4/heal/mrf/cluster/responsibilities`.
+  Returns `false` if ANY node reports `checkpointReadable == false` or a
+  `CheckpointUnreadable` error (catching the #10949 false-green where
+  `pending_count == 0` only because startup replay failed!), `true` when at least
+  one node explicitly reports `true` and none report `false`, or `nil` when the
+  field is absent."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [nodes (get doc "nodes")
+            node-flags (when (sequential? nodes)
+                         (vec (keep extract-node-mrf-checkpoint-readable nodes)))
+            top-flag (cond
+                       (boolean? (get doc "checkpointReadable")) (get doc "checkpointReadable")
+                       (boolean? (get doc "checkpoint_readable")) (get doc "checkpoint_readable")
+                       :else nil)
+            top-err (str/lower-case (str (get doc "error" "")))
+            err-unreadable? (or (str/includes? top-err "checkpointunreadable")
+                                (str/includes? top-err "checkpoint is unreadable"))]
+        (cond
+          (or err-unreadable? (false? top-flag) (some false? node-flags)) false
+          (or (true? top-flag) (seq node-flags)) true
+          :else nil)))))
+
+(defn extract-mrf-durable-admission-failures
+  "Extract cluster-wide durable MRF partial-write admission failure count from
+  `/v4/heal/mrf/cluster` summaries when reported (`nil` when absent)."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)
+         failure-keys ["durableAdmissionFailures" "durable_admission_failures"
+                       "durableAdmissionFailedTotal" "durable_admission_failed_total"]]
+    (when (map? doc)
+      (let [nodes (get doc "nodes")
+            node-vals (when (sequential? nodes)
+                        (vec (keep (fn [n]
+                                     (let [reply (get n "reply")
+                                           summary (or (when (map? reply) (get reply "summary"))
+                                                       (get n "summary")
+                                                       reply)]
+                                       (when (map? summary)
+                                         (first-opt-long summary failure-keys))))
+                                   nodes)))
+            top-val (first-opt-long doc failure-keys)]
+        (cond
+          (seq node-vals) (reduce + 0 node-vals)
+          (some? top-val) top-val
+          :else nil)))))
+
 (defn replication-mrf-path
   "Build `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>[&aggregate=true]`."
   ([bucket]
