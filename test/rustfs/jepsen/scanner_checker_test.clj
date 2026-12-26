@@ -978,8 +978,11 @@
             missing-observed-bytes (update verify-op :value #(dissoc % :observed-bytes))
             invalid-observed-bytes (update verify-op :value #(assoc % :observed-bytes "60"))
             missing-cert-at (update verify-op :value #(dissoc % :certified-at-ms))
+            missing-du-inc (update verify-op :value #(dissoc % :bucket-incarnation))
+            missing-acct-inc (update-in verify-op [:value :account-bucket] #(dissoc % "bucket_incarnation"))
+            blank-acct-inc (update-in verify-op [:value :account-bucket] #(assoc % "bucket_incarnation" "  "))
             missing-quiet (update verify-op :value
-                                  #(dissoc % :expected-bytes :observed-bytes :certified-at-ms
+                                  #(dissoc % :expected-bytes :observed-bytes :certified-at-ms :bucket-incarnation
                                            :data-usage-total-objects :data-usage-total-bytes
                                            :account-info-status :account-bucket :account-objects :account-bytes
                                            :server-info-status :server-info :server-info-objects :server-info-bytes))]
@@ -1006,15 +1009,28 @@
         (doseq [[label bad-verify miss-key] [["missing expected-bytes" missing-expected-bytes :quiet-verify-expected-bytes]
                                              ["missing observed-bytes" missing-observed-bytes :quiet-verify-observed-bytes]
                                              ["invalid observed-bytes" invalid-observed-bytes :quiet-verify-observed-bytes]
-                                             ["missing certified-at-ms" missing-cert-at :quiet-verify-certified-at-ms]]]
+                                             ["missing certified-at-ms" missing-cert-at :quiet-verify-certified-at-ms]
+                                             ["one-sided deletion of datausageinfo bucket_incarnation" missing-du-inc :quiet-verify-data-usage-incarnation]
+                                             ["one-sided deletion of accountinfo bucket_incarnation" missing-acct-inc :quiet-verify-account-info-incarnation]
+                                             ["blank accountinfo bucket_incarnation" blank-acct-inc :quiet-verify-account-info-incarnation]]]
           (let [res (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll bad-verify]) {})]
             (is (= :unknown (:valid? res)) label)
             (is (some #{miss-key} (:missing-evidence res)) label)))
+        ;; Explicit legacy/wire-schema exception exempts ONLY AccountInfo incarnation absence,
+        ;; while still requiring DataUsageInfo :bucket-incarnation and rejecting mismatched incarnations.
+        (is (true? (:valid? (checker/check chk {:bucket "fixture" :allow-unincarnated-account-info? true}
+                                           (mk-history [active-du-poll missing-acct-inc]) {}))))
+        (is (= :unknown (:valid? (checker/check chk {:bucket "fixture" :allow-unincarnated-account-info? true}
+                                                (mk-history [active-du-poll missing-du-inc]) {}))))
+        (is (false? (:valid? (checker/check chk {:bucket "fixture" :allow-unincarnated-account-info? true}
+                                            (mk-history [active-du-poll bad-acct-inc]) {}))))
         (let [res (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll missing-quiet]) {})]
           (is (= :unknown (:valid? res)))
           (is (some #{:quiet-verify-expected-bytes} (:missing-evidence res)))
           (is (some #{:quiet-verify-observed-bytes} (:missing-evidence res)))
           (is (some #{:quiet-verify-certified-at-ms} (:missing-evidence res)))
+          (is (some #{:quiet-verify-data-usage-incarnation} (:missing-evidence res)))
+          (is (some #{:quiet-verify-account-info-incarnation} (:missing-evidence res)))
           (is (some #{:quiet-verify-data-usage-totals} (:missing-evidence res)))
           (is (some #{:quiet-verify-account-info} (:missing-evidence res)))
           (is (some #{:quiet-verify-server-info} (:missing-evidence res)))))
@@ -1068,9 +1084,16 @@
                              (let [vop (client/invoke! c test-cfg {:type :invoke :process 0 :f :scanner-usage-verify})]
                                [(checker/check chk {:bucket "fixture"} (mk-history [poll-op vop]) {}) vop]))))]
         (let [info-ok "{\"buckets\":{\"count\":2},\"objects\":{\"count\":5,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}"
+              acct-no-inc (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
+                               "\"usage_value_state\":\"certified\",\"objects\":2,\"size\":20,\"usage_updated_at\":1798256773500}]}")
               [ok-res ok-vop] (run-verify info-ok)
               [bad-res _] (run-verify "{\"buckets\":{\"count\":2},\"objects\":{\"count\":4,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}")
               [no-size-res _] (run-verify info-ok :listed [{:key "a"} {:key "b"}])
+              [no-acct-inc-res _] (run-verify info-ok :acct-seq [acct-no-inc])
+              [inc-retry-res _] (run-verify info-ok
+                                            :test-cfg {:nodes ["n1"] :s3-port 9000 :quiet-triad-wait-sec 2}
+                                            :du-seq [du-body du-body]
+                                            :acct-seq [acct-no-inc acct-body])
               [skew-res skew-vop] (run-verify info-ok
                                               :test-cfg {:nodes ["n1"] :s3-port 9000 :quiet-triad-wait-sec 2}
                                               :du-seq [du-body du-body-next]
@@ -1088,6 +1111,9 @@
           (is (some #(= :quiet-verify-server-info-mismatch (:type %)) (:errors bad-res)))
           (is (= :unknown (:valid? no-size-res)) (pr-str no-size-res))
           (is (some #{:quiet-verify-expected-bytes} (:missing-evidence no-size-res)))
+          (is (= :unknown (:valid? no-acct-inc-res)) (pr-str no-acct-inc-res))
+          (is (some #{:quiet-verify-account-info-incarnation} (:missing-evidence no-acct-inc-res)))
+          (is (true? (:valid? inc-retry-res)) (pr-str inc-retry-res))
           (is (true? (:valid? skew-res)) (pr-str skew-res))
           (is (== 1798256774500 (get-in skew-vop [:value :certified-at-ms]))))
 

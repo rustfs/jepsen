@@ -221,6 +221,8 @@
   `:certified-at-ms`, incarnation, and cluster totals across all three surfaces."
   [http test endpoint bucket fence init-resp init-doc init-measured expected-live expected-bytes]
   (let [live? (boolean (seq (:nodes test)))
+        allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
+                                     (true? (:legacy-account-info-incarnation? test)))
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (:quiet-triad-wait-sec test 10) 0))))]
     (loop [cur-resp init-resp
@@ -261,7 +263,10 @@
                                (or (nil? cur-certified-at-ms)
                                    (and (non-neg-int-val? acct-updated-ms)
                                         (== acct-updated-ms cur-certified-at-ms)))
-                               (or (nil? cur-bucket-inc) (nil? acct-inc) (= cur-bucket-inc acct-inc)))
+                               (some? cur-bucket-inc)
+                               (if allow-unincarnated-acct?
+                                 (or (nil? acct-inc) (= cur-bucket-inc acct-inc))
+                                 (and (some? acct-inc) (= cur-bucket-inc acct-inc))))
             info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
             info-body (when (map? info-doc)
                         (if (contains? info-doc "info") (get info-doc "info") info-doc))

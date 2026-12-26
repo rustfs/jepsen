@@ -572,8 +572,15 @@
   identity, and certificate/incarnation fencing across `datausageinfo`,
   `accountinfo`, and `/rustfs/admin/v3/info` on the quiet, post-fence
   `:scanner-usage-verify` op. Synchronous equality is intentionally NOT enforced
-  during active writes in `:scanner-usage-poll`."
-  [raw-v target-bucket legacy-mode?]
+  during active writes in `:scanner-usage-poll`.
+
+  In strict mode (`not legacy-mode?`), both `datausageinfo` (`:bucket-incarnation`)
+  and `accountinfo` (`bucket_incarnation`) must supply matching non-blank bucket
+  incarnations; one-sided absence is classified as missing evidence (`:unknown`)
+  unless `:allow-unincarnated-account-info? true` (or
+  `:legacy-account-info-incarnation? true`) is explicitly set on `test` for wire
+  schemas where `BucketAccessInfo` omits `bucket_incarnation`."
+  [raw-v target-bucket legacy-mode? allow-unincarnated-acct?]
   (if-not (map? raw-v)
     {:errors [] :missing-evidence []}
     (let [expected-objs (:expected-objects raw-v)
@@ -725,6 +732,12 @@
                       (not (non-neg-int? certified-at-ms))
                       (conj :quiet-verify-certified-at-ms)
 
+                      (not du-bucket-inc)
+                      (conj :quiet-verify-data-usage-incarnation)
+
+                      (and (not allow-unincarnated-acct?) (not acct-bucket-inc))
+                      (conj :quiet-verify-account-info-incarnation)
+
                       (not (and (non-neg-int? du-total-objs) (non-neg-int? du-total-bytes)))
                       (conj :quiet-verify-data-usage-totals)
 
@@ -746,10 +759,12 @@
             target-bucket (or (non-blank-str (key-name-str (map-field raw-v :bucket "bucket")))
                               (non-blank-str (key-name-str (:bucket test))))
             legacy-mode? (true? (:legacy-usage-poll? test))
+            allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
+                                         (true? (:legacy-account-info-incarnation? test)))
             {poll-errors :errors poll-missing :missing-evidence}
             (usage-poll-analysis test history legacy-mode?)
             {quiet-errors :errors quiet-missing :missing-evidence}
-            (quiet-triad-verify-analysis raw-v target-bucket legacy-mode?)
+            (quiet-triad-verify-analysis raw-v target-bucket legacy-mode? allow-unincarnated-acct?)
             errors
             (cond-> (vec poll-errors)
               (#{:usage-not-durable :partial} (:usage-state v))
