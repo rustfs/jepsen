@@ -411,10 +411,13 @@
                      :expected-bytes 60
                      :observed-objects 6
                      :observed-bytes 60
+                     :certified-at-ms 1798252385000
+                     :bucket-incarnation "inc-1"
                      :data-usage-total-objects 6
                      :data-usage-total-bytes 60
                      :account-info-status 200
                      :account-bucket {"name" "fixture"
+                                      "bucket_incarnation" "inc-1"
                                       "initial_scan" false
                                       "usage_value_state" "certified"
                                       "objects" 6
@@ -966,8 +969,18 @@
                                            :account-bucket (assoc (:account-bucket %) "size" 50)))
             bad-acct-uninit (update verify-op :value
                                     #(assoc % :account-bucket (assoc (:account-bucket %) "initial_scan" true)))
+            bad-acct-raw-objs (update-in verify-op [:value :account-bucket] #(assoc % "objects" 5))
+            bad-acct-raw-bytes (update-in verify-op [:value :account-bucket] #(assoc % "size" 50))
+            bad-acct-wrong-bkt (update-in verify-op [:value :account-bucket] #(assoc % "name" "other"))
+            bad-acct-stale-cert (update-in verify-op [:value :account-bucket] #(assoc % "usage_updated_at" 1798252380000))
+            bad-acct-inc (update-in verify-op [:value :account-bucket] #(assoc % "bucket_incarnation" "inc-stale"))
+            missing-expected-bytes (update verify-op :value #(dissoc % :expected-bytes))
+            missing-observed-bytes (update verify-op :value #(dissoc % :observed-bytes))
+            invalid-observed-bytes (update verify-op :value #(assoc % :observed-bytes "60"))
+            missing-cert-at (update verify-op :value #(dissoc % :certified-at-ms))
             missing-quiet (update verify-op :value
-                                  #(dissoc % :data-usage-total-objects :data-usage-total-bytes
+                                  #(dissoc % :expected-bytes :observed-bytes :certified-at-ms
+                                           :data-usage-total-objects :data-usage-total-bytes
                                            :account-info-status :account-bucket :account-objects :account-bytes
                                            :server-info-status :server-info :server-info-objects :server-info-bytes))]
         (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll multi-bucket-verify]) {})))
@@ -981,17 +994,33 @@
             (is (some #(= :quiet-verify-server-info-mismatch (:type %)) (:errors res)) label)))
         (doseq [[label bad-verify err-type] [["accountinfo wrong objects" bad-acct-objs :quiet-verify-account-info-mismatch]
                                              ["accountinfo wrong bytes" bad-acct-bytes :quiet-verify-account-info-mismatch]
+                                             ["accountinfo raw objects altered while convenience retained" bad-acct-raw-objs :quiet-verify-account-info-mismatch]
+                                             ["accountinfo raw size altered while convenience retained" bad-acct-raw-bytes :quiet-verify-account-info-mismatch]
+                                             ["accountinfo wrong bucket name" bad-acct-wrong-bkt :quiet-verify-account-info-wrong-bucket]
+                                             ["accountinfo stale usage_updated_at" bad-acct-stale-cert :quiet-verify-account-info-certificate-mismatch]
+                                             ["accountinfo mismatched bucket_incarnation" bad-acct-inc :quiet-verify-account-info-incarnation-mismatch]
                                              ["accountinfo not certified" bad-acct-uninit :quiet-verify-account-info-not-certified]]]
           (let [res (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll bad-verify]) {})]
             (is (false? (:valid? res)) label)
             (is (some #(= err-type (:type %)) (:errors res)) label)))
+        (doseq [[label bad-verify miss-key] [["missing expected-bytes" missing-expected-bytes :quiet-verify-expected-bytes]
+                                             ["missing observed-bytes" missing-observed-bytes :quiet-verify-observed-bytes]
+                                             ["invalid observed-bytes" invalid-observed-bytes :quiet-verify-observed-bytes]
+                                             ["missing certified-at-ms" missing-cert-at :quiet-verify-certified-at-ms]]]
+          (let [res (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll bad-verify]) {})]
+            (is (= :unknown (:valid? res)) label)
+            (is (some #{miss-key} (:missing-evidence res)) label)))
         (let [res (checker/check chk {:bucket "fixture"} (mk-history [active-du-poll missing-quiet]) {})]
           (is (= :unknown (:valid? res)))
+          (is (some #{:quiet-verify-expected-bytes} (:missing-evidence res)))
+          (is (some #{:quiet-verify-observed-bytes} (:missing-evidence res)))
+          (is (some #{:quiet-verify-certified-at-ms} (:missing-evidence res)))
           (is (some #{:quiet-verify-data-usage-totals} (:missing-evidence res)))
           (is (some #{:quiet-verify-account-info} (:missing-evidence res)))
           (is (some #{:quiet-verify-server-info} (:missing-evidence res)))))
 
-      ;; Direct client invocation test: :scanner-usage-verify collects all 3 quiet surfaces
+      ;; Direct client invocation test: :scanner-usage-verify collects all 3 quiet surfaces,
+      ;; rejects absent LIST object :size, and re-polls datausageinfo across bounded-retry skew
       (let [{:keys [client]} ((sw/scanner-workloads :scanner-usage-convergence) {:bucket "fixture"})
             poll-op (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 2 20 3)}
                                  :usage-snapshot-complete true
@@ -1001,32 +1030,51 @@
                                 {:objects {"count" 2 "error" nil} :usage {"size" 20 "error" nil}})
             du-body (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,"
                          "\"objects_total_count\":5,\"objects_total_size\":50,"
-                         "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":2,\"size\":20,"
+                         "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":2,\"size\":20,\"bucket_incarnation\":\"inc-1\","
                          "\"usage_certification\":{\"epoch\":2,\"cycle\":12,\"certified_at\":{\"secs_since_epoch\":1798256773,\"nanos_since_epoch\":500000000}}}}}")
-            acct-body (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
+            du-body-next (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,"
+                              "\"objects_total_count\":5,\"objects_total_size\":50,"
+                              "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":2,\"size\":20,\"bucket_incarnation\":\"inc-1\","
+                              "\"usage_certification\":{\"epoch\":2,\"cycle\":13,\"certified_at\":{\"secs_since_epoch\":1798256774,\"nanos_since_epoch\":500000000}}}}}")
+            acct-body (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"bucket_incarnation\":\"inc-1\",\"initial_scan\":false,"
                            "\"usage_value_state\":\"certified\",\"objects\":2,\"size\":20,\"usage_updated_at\":1798256773500}]}")
+            acct-body-next (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"bucket_incarnation\":\"inc-1\",\"initial_scan\":false,"
+                                "\"usage_value_state\":\"certified\",\"objects\":2,\"size\":20,\"usage_updated_at\":1798256774500}]}")
             scan-body "{\"metrics\":{\"usage_freshness\":{\"dirty_pending_buckets\":0,\"last_usage_save_result\":\"saved\",\"last_durable_success_unix_secs\":1798256773}}}"
-            run-verify (fn [info-body]
-                         (let [c (assoc client :node "n1" :state (atom {:usage-fence {:epoch 2 :cycle 11}
+            run-verify (fn [info-body & {:keys [listed test-cfg du-seq acct-seq]
+                                         :or {listed [{:key "a" :size 10} {:key "b" :size 10}]
+                                              test-cfg {:s3-port 9000}
+                                              du-seq [du-body]
+                                              acct-seq [acct-body]}}]
+                         (let [du-calls (atom 0)
+                               acct-calls (atom 0)
+                               pick (fn [xs idx] (nth xs (min idx (dec (count xs)))))
+                               c (assoc client :node "n1" :state (atom {:usage-fence {:epoch 2 :cycle 11}
                                                                         :ilm-seeded-key "usage/ilm-expire-0"
                                                                         :written {"a" {} "b" {}}}))]
-                           (with-redefs [s3/list-objects! (constantly [{:key "a" :size 10} {:key "b" :size 10}])
+                           (with-redefs [s3/list-objects! (constantly listed)
                                          admin/admin-request!
                                          (fn [{:keys [path]}]
                                            (cond
                                              (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
-                                             {:status 200 :body du-body}
+                                             {:status 200 :body (pick du-seq (dec (swap! du-calls inc)))}
                                              (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
-                                             {:status 200 :body acct-body}
+                                             {:status 200 :body (pick acct-seq (dec (swap! acct-calls inc)))}
                                              (= path "/rustfs/admin/v3/info")
                                              {:status 200 :body info-body}
                                              (= path "/rustfs/admin/v3/scanner/status")
                                              {:status 200 :body scan-body}
                                              :else {:status 200 :body "{}"}))]
-                             (let [vop (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-verify})]
+                             (let [vop (client/invoke! c test-cfg {:type :invoke :process 0 :f :scanner-usage-verify})]
                                [(checker/check chk {:bucket "fixture"} (mk-history [poll-op vop]) {}) vop]))))]
-        (let [[ok-res ok-vop] (run-verify "{\"buckets\":{\"count\":2},\"objects\":{\"count\":5,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}")
-              [bad-res _] (run-verify "{\"buckets\":{\"count\":2},\"objects\":{\"count\":4,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}")]
+        (let [info-ok "{\"buckets\":{\"count\":2},\"objects\":{\"count\":5,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}"
+              [ok-res ok-vop] (run-verify info-ok)
+              [bad-res _] (run-verify "{\"buckets\":{\"count\":2},\"objects\":{\"count\":4,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}")
+              [no-size-res _] (run-verify info-ok :listed [{:key "a"} {:key "b"}])
+              [skew-res skew-vop] (run-verify info-ok
+                                              :test-cfg {:nodes ["n1"] :s3-port 9000 :quiet-triad-wait-sec 2}
+                                              :du-seq [du-body du-body-next]
+                                              :acct-seq [acct-body-next])]
           (is (true? (:valid? ok-res)) (pr-str ok-res))
           (is (== 5 (get-in ok-vop [:value :data-usage-total-objects])))
           (is (== 50 (get-in ok-vop [:value :data-usage-total-bytes])))
@@ -1035,5 +1083,52 @@
           (is (== 5 (get-in ok-vop [:value :server-info-objects])))
           (is (== 50 (get-in ok-vop [:value :server-info-bytes])))
           (is (== 1798256773500 (get-in ok-vop [:value :certified-at-ms])))
+          (is (= "inc-1" (get-in ok-vop [:value :bucket-incarnation])))
           (is (false? (:valid? bad-res)) (pr-str bad-res))
-          (is (some #(= :quiet-verify-server-info-mismatch (:type %)) (:errors bad-res))))))))
+          (is (some #(= :quiet-verify-server-info-mismatch (:type %)) (:errors bad-res)))
+          (is (= :unknown (:valid? no-size-res)) (pr-str no-size-res))
+          (is (some #{:quiet-verify-expected-bytes} (:missing-evidence no-size-res)))
+          (is (true? (:valid? skew-res)) (pr-str skew-res))
+          (is (== 1798256774500 (get-in skew-vop [:value :certified-at-ms]))))
+
+        ;; Active-write :scanner-usage-poll straddle guard: re-samples only when
+        ;; datausageinfo publication generation/state actually changed between
+        ;; datausageinfo and /info, while still failing genuine /info regressions.
+        (let [du-c14 (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_count\":1,"
+                          "\"scanner_epoch\":1,\"scanner_cycle\":14,"
+                          "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":2,\"size\":20,"
+                          "\"usage_certification\":{\"epoch\":1,\"cycle\":14}}}}")
+              du-c15 (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":false,\"buckets_count\":1,"
+                          "\"scanner_epoch\":1,\"scanner_cycle\":15,"
+                          "\"observed_buckets\":{\"fixture\":{\"objects\":2,\"size\":20,\"completed_at\":1798256773500}},"
+                          "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"carried\",\"objects_count\":2,\"size\":20}}}")
+              acct-c14 (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
+                            "\"usage_value_state\":\"certified\",\"objects\":2,\"size\":20,\"usage_updated_at\":1798256773500}]}")
+              acct-c15 (str "{\"usage_snapshot_converged\":false,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
+                            "\"usage_value_state\":\"carried\",\"objects\":2,\"size\":20,\"usage_updated_at\":1798256773500,"
+                            "\"observed_usage\":{\"objects\":2,\"size\":20,\"completed_at\":1798256773500}}]}")
+              info-unavail "{\"buckets\":{\"count\":1,\"error\":null},\"objects\":{\"count\":0,\"error\":\"data usage snapshot unavailable\"},\"usage\":{\"size\":0,\"error\":\"data usage snapshot unavailable\"}}"
+              run-poll (fn [du-seq acct-seq info-seq]
+                         (let [du-i (atom 0) acct-i (atom 0) info-i (atom 0)
+                               pick (fn [xs idx] (nth xs (min idx (dec (count xs)))))
+                               c (assoc client :node "n1" :state (atom {}))]
+                           (with-redefs [admin/admin-request!
+                                         (fn [{:keys [path]}]
+                                           (cond
+                                             (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                                             {:status 200 :body (pick du-seq (dec (swap! du-i inc)))}
+                                             (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                                             {:status 200 :body (pick acct-seq (dec (swap! acct-i inc)))}
+                                             (= path "/rustfs/admin/v3/info")
+                                             {:status 200 :body (pick info-seq (dec (swap! info-i inc)))}
+                                             :else {:status 200 :body "{}"}))]
+                             (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll}))))
+              straddled-poll (run-poll [du-c14 du-c15] [acct-c14 acct-c15] [info-unavail info-unavail])
+              genuine-bug-poll (run-poll [du-c14 du-c14] [acct-c14] [info-unavail])
+              [_ ok-vop] (run-verify "{\"buckets\":{\"count\":2},\"objects\":{\"count\":5,\"error\":null},\"usage\":{\"size\":50,\"error\":null}}")
+              straddled-res (checker/check chk {:bucket "fixture"} (mk-history [straddled-poll poll-op ok-vop]) {})
+              bug-res (checker/check chk {:bucket "fixture"} (mk-history [genuine-bug-poll poll-op ok-vop]) {})]
+          (is (== 15 (get-in straddled-poll [:value :data-usage :scanner-cycle])))
+          (is (true? (:valid? straddled-res)) (pr-str straddled-res))
+          (is (false? (:valid? bug-res)) (pr-str bug-res))
+          (is (some #(= :server-info-usage-unavailable-after-complete-coverage (:type %)) (:errors bug-res))))))))

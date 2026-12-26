@@ -123,13 +123,19 @@
        :work-sources (:work-sources ext)
        :objects-scanned (:objects-scanned ext)})))
 
+(defn- non-blank-str
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    s))
+
 (defn- verified-bucket-usage [document bucket fence]
   (let [entry (get-in document ["buckets_usage" bucket])
         certificate (get entry "usage_certification")
         epoch (get certificate "epoch")
         cycle (get certificate "cycle")
         observed (get entry "objects_count")
-        obs-bytes (get entry "size")]
+        obs-bytes (get entry "size")
+        incarnation (non-blank-str (get entry "bucket_incarnation"))]
     ;; The leader's current cycle is sampled after workload quiescence. Requiring
     ;; a later traversal avoids comparing wall clocks or a pre-mutation census.
     (when (and fence (= "certified" (get entry "usage_value_state"))
@@ -139,7 +145,8 @@
                (== epoch (:epoch fence)) (> cycle (:cycle fence)))
       (cond-> {:usage-state :certified :observed-objects observed}
         (number? obs-bytes) (assoc :observed-bytes obs-bytes)
-        (some? (get certificate "certified_at")) (assoc :certified-at (get certificate "certified_at"))))))
+        (some? (get certificate "certified_at")) (assoc :certified-at (get certificate "certified_at"))
+        incarnation (assoc :bucket-incarnation incarnation)))))
 
 (defn- checked-version [conn bucket {:keys [key version-id sha256]}]
   (when (and version-id sha256)
@@ -209,13 +216,23 @@
 (defn- fetch-quiet-triad-surfaces
   "After a certified `datausageinfo` snapshot arrives in the quiet verify phase,
   fetch `accountinfo?view=snapshot` and `/info` with bounded retries so transient
-  publication straddling settles before checking three-surface numeric equality."
-  [http test endpoint bucket expected-live expected-bytes du-total-objs du-total-bytes]
+  publication skew settles before checking three-surface numeric equality.
+  Re-polls `datausageinfo` on retry when `live?` so a newer quiet cycle aligns
+  `:certified-at-ms`, incarnation, and cluster totals across all three surfaces."
+  [http test endpoint bucket fence init-resp init-doc init-measured expected-live expected-bytes]
   (let [live? (boolean (seq (:nodes test)))
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (:quiet-triad-wait-sec test 10) 0))))]
-    (loop []
-      (let [acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+    (loop [cur-resp init-resp
+           cur-doc init-doc
+           cur-measured init-measured]
+      (let [cur-du-total-objs (when (non-neg-int-val? (get cur-doc "objects_total_count"))
+                                (get cur-doc "objects_total_count"))
+            cur-du-total-bytes (when (non-neg-int-val? (get cur-doc "objects_total_size"))
+                                 (get cur-doc "objects_total_size"))
+            cur-certified-at-ms (timestamp->ms (:certified-at cur-measured))
+            cur-bucket-inc (non-blank-str (:bucket-incarnation cur-measured))
+            acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
             acct-doc (admin/response-json acct-resp)
             info-resp (probe-admin http test endpoint (:info admin/paths))
             info-doc (admin/response-json info-resp)
@@ -228,14 +245,23 @@
                         (get acct-bucket "objects"))
             acct-bytes (when (non-neg-int-val? (get acct-bucket "size"))
                          (get acct-bucket "size"))
+            acct-updated-ms (when (map? acct-bucket)
+                              (timestamp->ms (get acct-bucket "usage_updated_at")))
+            acct-inc (when (map? acct-bucket)
+                       (non-blank-str (get acct-bucket "bucket_incarnation")))
             acct-settled? (and acct-ok?
                                (map? acct-bucket)
+                               (= bucket (get acct-bucket "name"))
                                (false? (get acct-bucket "initial_scan"))
                                (contains? #{"certified" "carried"} acct-state)
                                (non-neg-int-val? acct-objs)
                                (non-neg-int-val? acct-bytes)
                                (or (nil? expected-live) (== acct-objs expected-live))
-                               (or (nil? expected-bytes) (== acct-bytes expected-bytes)))
+                               (or (nil? expected-bytes) (== acct-bytes expected-bytes))
+                               (or (nil? cur-certified-at-ms)
+                                   (and (non-neg-int-val? acct-updated-ms)
+                                        (== acct-updated-ms cur-certified-at-ms)))
+                               (or (nil? cur-bucket-inc) (nil? acct-inc) (= cur-bucket-inc acct-inc)))
             info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
             info-body (when (map? info-doc)
                         (if (contains? info-doc "info") (get info-doc "info") info-doc))
@@ -250,8 +276,8 @@
             info-settled? (and info-ok?
                                (non-neg-int-val? info-objs)
                                (non-neg-int-val? info-bytes)
-                               (or (nil? du-total-objs) (== info-objs du-total-objs))
-                               (or (nil? du-total-bytes) (== info-bytes du-total-bytes))
+                               (or (nil? cur-du-total-objs) (== info-objs cur-du-total-objs))
+                               (or (nil? cur-du-total-bytes) (== info-bytes cur-du-total-bytes))
                                (or (nil? expected-live) (>= info-objs expected-live))
                                (or (nil? expected-bytes) (>= info-bytes expected-bytes)))
             server-info (when (map? info-body)
@@ -262,17 +288,26 @@
         (if (or (and acct-settled? info-settled?)
                 (not live?)
                 (>= (System/currentTimeMillis) deadline))
-          (cond-> {:account-info-status (:status acct-resp)
-                   :server-info-status (:status info-resp)}
-            (map? acct-bucket) (assoc :account-bucket acct-bucket)
-            (non-neg-int-val? acct-objs) (assoc :account-objects acct-objs)
-            (non-neg-int-val? acct-bytes) (assoc :account-bytes acct-bytes)
-            (map? server-info) (assoc :server-info server-info)
-            (non-neg-int-val? info-objs) (assoc :server-info-objects info-objs)
-            (non-neg-int-val? info-bytes) (assoc :server-info-bytes info-bytes))
+          {:data-usage-resp cur-resp
+           :data-usage-doc cur-doc
+           :measured cur-measured
+           :quiet-triad
+           (cond-> {:account-info-status (:status acct-resp)
+                    :server-info-status (:status info-resp)}
+             (map? acct-bucket) (assoc :account-bucket acct-bucket)
+             (non-neg-int-val? acct-objs) (assoc :account-objects acct-objs)
+             (non-neg-int-val? acct-bytes) (assoc :account-bytes acct-bytes)
+             (map? server-info) (assoc :server-info server-info)
+             (non-neg-int-val? info-objs) (assoc :server-info-objects info-objs)
+             (non-neg-int-val? info-bytes) (assoc :server-info-bytes info-bytes))}
           (do
             (Thread/sleep 500)
-            (recur)))))))
+            (let [next-resp (probe-admin http test endpoint (:data-usage admin/paths))
+                  next-doc (admin/response-json next-resp)
+                  next-measured (verified-bucket-usage next-doc bucket fence)]
+              (if next-measured
+                (recur next-resp next-doc next-measured)
+                (recur cur-resp cur-doc cur-measured)))))))))
 
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
@@ -634,12 +669,42 @@
 
         :scanner-usage-poll
         (let [legacy-mode? (true? (:legacy-usage-poll? test))
-              resp (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
-              document (admin/response-json resp)
-              acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
-              acct-doc (admin/response-json acct-resp)
-              info-resp (probe-admin http test endpoint (:info admin/paths))
-              info-doc (admin/response-json info-resp)
+              pub-key (fn [doc]
+                        (when (map? doc)
+                          [(get doc "scanner_epoch")
+                           (get doc "scanner_cycle")
+                           (get doc "usage_snapshot_complete")
+                           (get doc "usage_snapshot_converged")
+                           (boolean (seq (get doc "observed_buckets")))]))
+              info-unavail? (fn [idoc]
+                              (let [b (when (map? idoc)
+                                        (if (contains? idoc "info") (get idoc "info") idoc))]
+                                (and (map? b)
+                                     (or (not (str/blank? (str (get-in b ["objects" "error"] ""))))
+                                         (not (str/blank? (str (get-in b ["usage" "error"] ""))))))))
+              {:keys [resp document acct-resp acct-doc info-resp info-doc]}
+              (if legacy-mode?
+                (let [r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))]
+                  {:resp r :document (admin/response-json r)})
+                (loop [attempt 0
+                       r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                       d (admin/response-json r)]
+                  (let [ar (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+                        ad (admin/response-json ar)
+                        ir (probe-admin http test endpoint (:info admin/paths))
+                        id (admin/response-json ir)]
+                    (if (and (< attempt 2)
+                             (http-2xx? (:status r))
+                             (http-2xx? (:status ir))
+                             (true? (get d "usage_snapshot_converged"))
+                             (info-unavail? id))
+                      (let [nr (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                            nd (admin/response-json nr)]
+                        (if (and (http-2xx? (:status nr))
+                                 (not= (pub-key d) (pub-key nd)))
+                          (recur (inc attempt) nr nd)
+                          {:resp r :document d :acct-resp ar :acct-doc ad :info-resp ir :info-doc id}))
+                      {:resp r :document d :acct-resp ar :acct-doc ad :info-resp ir :info-doc id}))))
               info-body (when (map? info-doc)
                           (if (contains? info-doc "info")
                             (get info-doc "info")
@@ -824,15 +889,20 @@
                                  (empty? listed) 0
                                  (every? #(non-neg-int-val? (:size %)) listed)
                                  (reduce + 0 (map #(long (:size %)) listed))))
+              settled (when measured
+                        (fetch-quiet-triad-surfaces http test endpoint bucket usage-fence
+                                                    resp doc measured
+                                                    expected-live expected-bytes))
+              resp (or (:data-usage-resp settled) resp)
+              doc (or (:data-usage-doc settled) doc)
+              measured (or (:measured settled) measured)
+              quiet-triad (:quiet-triad settled)
               du-total-objs (when (non-neg-int-val? (get doc "objects_total_count"))
                               (get doc "objects_total_count"))
               du-total-bytes (when (non-neg-int-val? (get doc "objects_total_size"))
                                (get doc "objects_total_size"))
               certified-at-ms (timestamp->ms (:certified-at measured))
-              quiet-triad (when measured
-                            (fetch-quiet-triad-surfaces http test endpoint bucket
-                                                        expected-live expected-bytes
-                                                        du-total-objs du-total-bytes))
+              bucket-inc (non-blank-str (:bucket-incarnation measured))
               readonly-restore-ok? (when (and (map? freshness)
                                               (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
@@ -865,6 +935,7 @@
                    (non-neg-int-val? du-total-objs) (assoc :data-usage-total-objects du-total-objs)
                    (non-neg-int-val? du-total-bytes) (assoc :data-usage-total-bytes du-total-bytes)
                    (number? certified-at-ms) (assoc :certified-at-ms certified-at-ms)
+                   bucket-inc (assoc :bucket-incarnation bucket-inc)
                    (boolean? readonly-restore-ok?) (assoc :readonly-tmp-restore-ok? readonly-restore-ok?)
                    (boolean? legacy-floor-ok?) (assoc :legacy-floor-self-healed? legacy-floor-ok?)
                    (boolean? ilm-decrement-ok?) (assoc :ilm-decrement-reflected? ilm-decrement-ok?)

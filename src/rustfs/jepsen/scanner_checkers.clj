@@ -550,27 +550,56 @@
     {:errors errors
      :missing-evidence (vec missing)}))
 
+(defn- non-blank-str
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    s))
+
+(defn- timestamp->ms
+  [ts]
+  (cond
+    (non-neg-int? ts) (long ts)
+    (and (map? ts)
+         (non-neg-int? (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch))
+         (let [nanos (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)]
+           (and (non-neg-int? nanos) (< nanos 1000000000))))
+    (+ (* (long (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch)) 1000)
+       (quot (long (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)) 1000000))
+    :else nil))
+
 (defn- quiet-triad-verify-analysis
-  "Verify numeric convergence across `datausageinfo`, `accountinfo`, and
-  `/rustfs/admin/v3/info` on the quiet, post-fence `:scanner-usage-verify` op.
-  Synchronous equality is intentionally NOT enforced during active writes in
-  `:scanner-usage-poll`."
-  [raw-v legacy-mode?]
+  "Verify numeric convergence, raw AccountInfo consistency, target-bucket
+  identity, and certificate/incarnation fencing across `datausageinfo`,
+  `accountinfo`, and `/rustfs/admin/v3/info` on the quiet, post-fence
+  `:scanner-usage-verify` op. Synchronous equality is intentionally NOT enforced
+  during active writes in `:scanner-usage-poll`."
+  [raw-v target-bucket legacy-mode?]
   (if-not (map? raw-v)
     {:errors [] :missing-evidence []}
     (let [expected-objs (:expected-objects raw-v)
           expected-bytes (:expected-bytes raw-v)
           observed-bytes (:observed-bytes raw-v)
+          certified-at-ms (:certified-at-ms raw-v)
+          du-bucket-inc (non-blank-str (:bucket-incarnation raw-v))
           du-total-objs (:data-usage-total-objects raw-v)
           du-total-bytes (:data-usage-total-bytes raw-v)
           acct-status (:account-info-status raw-v)
           acct-bkt (:account-bucket raw-v)
+          acct-raw-name (when (map? acct-bkt) (map-field acct-bkt "name" :name))
+          acct-raw-objs (when (map? acct-bkt)
+                          (map-field acct-bkt "objects" :objects "objects_count" :objects_count :objects-count))
+          acct-raw-bytes (when (map? acct-bkt) (map-field acct-bkt "size" :size))
           acct-objs (if (contains? raw-v :account-objects)
                       (:account-objects raw-v)
-                      (map-field acct-bkt "objects" :objects "objects_count" :objects_count :objects-count))
+                      acct-raw-objs)
           acct-bytes (if (contains? raw-v :account-bytes)
                        (:account-bytes raw-v)
-                       (map-field acct-bkt "size" :size))
+                       acct-raw-bytes)
+          acct-updated-ms (when (map? acct-bkt)
+                            (timestamp->ms (map-field acct-bkt "usage_updated_at" :usage_updated_at :usage-updated-at)))
+          acct-bucket-inc (when (map? acct-bkt)
+                            (non-blank-str (map-field acct-bkt "bucket_incarnation" :bucket_incarnation :bucket-incarnation)))
+          acct-name-ok? (or (nil? target-bucket) (= target-bucket acct-raw-name))
           si-status (:server-info-status raw-v)
           si (unwrap-server-info raw-v)
           si-raw-objs (when (map? si) (map-field (map-field si "objects" :objects) "count" :count))
@@ -583,8 +612,14 @@
                      (when (info-measured-ok? raw-v) si-raw-bytes))
           acct-ok? (and (http-2xx? acct-status)
                         (map? acct-bkt)
+                        acct-name-ok?
+                        (non-neg-int? acct-raw-objs)
+                        (non-neg-int? acct-raw-bytes)
                         (non-neg-int? acct-objs)
-                        (non-neg-int? acct-bytes))
+                        (non-neg-int? acct-bytes)
+                        (== acct-objs acct-raw-objs)
+                        (== acct-bytes acct-raw-bytes)
+                        (non-neg-int? acct-updated-ms))
           si-ok? (and (http-2xx? si-status)
                       (info-measured-ok? raw-v)
                       (non-neg-int? si-objs)
@@ -611,20 +646,54 @@
                    :expected-objects expected-objs
                    :expected-bytes expected-bytes})
 
+            (and (http-2xx? acct-status) (map? acct-bkt) (not acct-name-ok?))
+            (conj {:type :quiet-verify-account-info-wrong-bucket
+                   :expected-bucket target-bucket
+                   :actual-bucket acct-raw-name})
+
             (and (http-2xx? acct-status) (map? acct-bkt) (not (acct-certified-row? acct-bkt)))
             (conj {:type :quiet-verify-account-info-not-certified
                    :account-bucket acct-bkt})
 
             (and (http-2xx? acct-status)
-                 (or (and (non-neg-int? acct-objs) (non-neg-int? expected-objs)
+                 (or (and (non-neg-int? acct-objs) (non-neg-int? acct-raw-objs)
+                          (not (== acct-objs acct-raw-objs)))
+                     (and (non-neg-int? acct-bytes) (non-neg-int? acct-raw-bytes)
+                          (not (== acct-bytes acct-raw-bytes)))
+                     (and (non-neg-int? acct-raw-objs) (non-neg-int? expected-objs)
+                          (not (== acct-raw-objs expected-objs)))
+                     (and (non-neg-int? acct-raw-bytes) (non-neg-int? expected-bytes)
+                          (not (== acct-raw-bytes expected-bytes)))
+                     (and (non-neg-int? acct-objs) (non-neg-int? expected-objs)
                           (not (== acct-objs expected-objs)))
                      (and (non-neg-int? acct-bytes) (non-neg-int? expected-bytes)
                           (not (== acct-bytes expected-bytes)))))
             (conj {:type :quiet-verify-account-info-mismatch
                    :expected-objects expected-objs
                    :account-objects acct-objs
+                   :account-raw-objects acct-raw-objs
                    :expected-bytes expected-bytes
-                   :account-bytes acct-bytes})
+                   :account-bytes acct-bytes
+                   :account-raw-bytes acct-raw-bytes})
+
+            (and (http-2xx? acct-status)
+                 (map? acct-bkt)
+                 (acct-certified-row? acct-bkt)
+                 (non-neg-int? certified-at-ms)
+                 (or (not (non-neg-int? acct-updated-ms))
+                     (not (== acct-updated-ms certified-at-ms))))
+            (conj {:type :quiet-verify-account-info-certificate-mismatch
+                   :certified-at-ms certified-at-ms
+                   :account-usage-updated-at acct-updated-ms})
+
+            (and (http-2xx? acct-status)
+                 (map? acct-bkt)
+                 du-bucket-inc
+                 acct-bucket-inc
+                 (not= du-bucket-inc acct-bucket-inc))
+            (conj {:type :quiet-verify-account-info-incarnation-mismatch
+                   :data-usage-incarnation du-bucket-inc
+                   :account-incarnation acct-bucket-inc})
 
             (and (http-2xx? si-status) (map? si) (info-usage-unavailable? raw-v))
             (conj {:type :quiet-verify-server-info-unavailable})
@@ -647,6 +716,15 @@
                    :expected-bytes expected-bytes}))
           missing (when-not legacy-mode?
                     (cond-> []
+                      (not (non-neg-int? expected-bytes))
+                      (conj :quiet-verify-expected-bytes)
+
+                      (not (non-neg-int? observed-bytes))
+                      (conj :quiet-verify-observed-bytes)
+
+                      (not (non-neg-int? certified-at-ms))
+                      (conj :quiet-verify-certified-at-ms)
+
                       (not (and (non-neg-int? du-total-objs) (non-neg-int? du-total-bytes)))
                       (conj :quiet-verify-data-usage-totals)
 
@@ -665,11 +743,13 @@
       (let [final-op (last-verification history :scanner-usage-verify)
             raw-v (when (= :ok (:type final-op)) (:value final-op))
             v (when (= :ok (:type final-op)) (measured final-op))
+            target-bucket (or (non-blank-str (key-name-str (map-field raw-v :bucket "bucket")))
+                              (non-blank-str (key-name-str (:bucket test))))
             legacy-mode? (true? (:legacy-usage-poll? test))
             {poll-errors :errors poll-missing :missing-evidence}
             (usage-poll-analysis test history legacy-mode?)
             {quiet-errors :errors quiet-missing :missing-evidence}
-            (quiet-triad-verify-analysis raw-v legacy-mode?)
+            (quiet-triad-verify-analysis raw-v target-bucket legacy-mode?)
             errors
             (cond-> (vec poll-errors)
               (#{:usage-not-durable :partial} (:usage-state v))
