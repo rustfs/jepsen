@@ -123,13 +123,19 @@
        :work-sources (:work-sources ext)
        :objects-scanned (:objects-scanned ext)})))
 
+(defn- non-blank-str
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    s))
+
 (defn- verified-bucket-usage [document bucket fence]
   (let [entry (get-in document ["buckets_usage" bucket])
         certificate (get entry "usage_certification")
         epoch (get certificate "epoch")
         cycle (get certificate "cycle")
         observed (get entry "objects_count")
-        obs-bytes (get entry "size")]
+        obs-bytes (get entry "size")
+        incarnation (non-blank-str (get entry "bucket_incarnation"))]
     ;; The leader's current cycle is sampled after workload quiescence. Requiring
     ;; a later traversal avoids comparing wall clocks or a pre-mutation census.
     (when (and fence (= "certified" (get entry "usage_value_state"))
@@ -138,7 +144,9 @@
                (number? epoch) (number? cycle) (number? observed)
                (== epoch (:epoch fence)) (> cycle (:cycle fence)))
       (cond-> {:usage-state :certified :observed-objects observed}
-        (number? obs-bytes) (assoc :observed-bytes obs-bytes)))))
+        (number? obs-bytes) (assoc :observed-bytes obs-bytes)
+        (some? (get certificate "certified_at")) (assoc :certified-at (get certificate "certified_at"))
+        incarnation (assoc :bucket-incarnation incarnation)))))
 
 (defn- checked-version [conn bucket {:keys [key version-id sha256]}]
   (when (and version-id sha256)
@@ -157,6 +165,154 @@
 (defn- safe-num
   [v]
   (when (number? v) (long v)))
+
+(defn- http-2xx?
+  [status]
+  (and (number? status) (<= 200 status 299)))
+
+(defn- valid-data-usage-doc?
+  [doc]
+  (and (map? doc)
+       (or (map? (get doc "buckets_usage"))
+           (map? (get doc "observed_buckets"))
+           (map? (get doc "initial_scan_progress")))))
+
+(defn- valid-account-info-doc?
+  [doc]
+  (and (map? doc)
+       (sequential? (get doc "buckets"))))
+
+(defn- non-neg-int-val?
+  [x]
+  (and (number? x) (not (neg? x)) (== x (bigint x))))
+
+(defn- timestamp->ms
+  [ts]
+  (cond
+    (number? ts) (long ts)
+    (and (map? ts)
+         (non-neg-int-val? (get ts "secs_since_epoch"))
+         (non-neg-int-val? (get ts "nanos_since_epoch")))
+    (+ (* (long (get ts "secs_since_epoch")) 1000)
+       (quot (long (get ts "nanos_since_epoch")) 1000000))
+    :else nil))
+
+(defn- info-section-valid?
+  [section count-key]
+  (and (map? section)
+       (let [err (get section "error")
+             val (get section count-key)]
+         (or (and (nil? err) (non-neg-int-val? val))
+             (and (string? err) (not (str/blank? err)))))))
+
+(defn- valid-server-info-doc?
+  [doc]
+  (when (map? doc)
+    (let [body (if (contains? doc "info") (get doc "info") doc)]
+      (and (map? body)
+           (info-section-valid? (get body "objects") "count")
+           (info-section-valid? (get body "usage") "size")))))
+
+(defn- fetch-quiet-triad-surfaces
+  "After a certified `datausageinfo` snapshot arrives in the quiet verify phase,
+  fetch `accountinfo?view=snapshot` and `/info` with bounded retries so transient
+  publication skew settles before checking three-surface numeric equality.
+  Re-polls `datausageinfo` on retry when `live?` so a newer quiet cycle aligns
+  `:certified-at-ms`, incarnation, and cluster totals across all three surfaces."
+  [http test endpoint bucket fence init-resp init-doc init-measured expected-live expected-bytes]
+  (let [live? (boolean (seq (:nodes test)))
+        allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
+                                     (true? (:legacy-account-info-incarnation? test)))
+        deadline (+ (System/currentTimeMillis)
+                    (* 1000 (long (if live? (:quiet-triad-wait-sec test 10) 0))))]
+    (loop [cur-resp init-resp
+           cur-doc init-doc
+           cur-measured init-measured]
+      (let [cur-du-total-objs (when (non-neg-int-val? (get cur-doc "objects_total_count"))
+                                (get cur-doc "objects_total_count"))
+            cur-du-total-bytes (when (non-neg-int-val? (get cur-doc "objects_total_size"))
+                                 (get cur-doc "objects_total_size"))
+            cur-certified-at-ms (timestamp->ms (:certified-at cur-measured))
+            cur-bucket-inc (non-blank-str (:bucket-incarnation cur-measured))
+            acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+            acct-doc (admin/response-json acct-resp)
+            info-resp (probe-admin http test endpoint (:info admin/paths))
+            info-doc (admin/response-json info-resp)
+            acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
+            acct-bucket (when acct-ok?
+                          (some #(when (and (map? %) (= bucket (get % "name"))) %)
+                                (get acct-doc "buckets")))
+            acct-state (some-> (get acct-bucket "usage_value_state") str str/lower-case)
+            acct-objs (when (non-neg-int-val? (get acct-bucket "objects"))
+                        (get acct-bucket "objects"))
+            acct-bytes (when (non-neg-int-val? (get acct-bucket "size"))
+                         (get acct-bucket "size"))
+            acct-updated-ms (when (map? acct-bucket)
+                              (timestamp->ms (get acct-bucket "usage_updated_at")))
+            acct-inc (when (map? acct-bucket)
+                       (non-blank-str (get acct-bucket "bucket_incarnation")))
+            acct-settled? (and acct-ok?
+                               (map? acct-bucket)
+                               (= bucket (get acct-bucket "name"))
+                               (false? (get acct-bucket "initial_scan"))
+                               (contains? #{"certified" "carried"} acct-state)
+                               (non-neg-int-val? acct-objs)
+                               (non-neg-int-val? acct-bytes)
+                               (or (nil? expected-live) (== acct-objs expected-live))
+                               (or (nil? expected-bytes) (== acct-bytes expected-bytes))
+                               (or (nil? cur-certified-at-ms)
+                                   (and (non-neg-int-val? acct-updated-ms)
+                                        (== acct-updated-ms cur-certified-at-ms)))
+                               (some? cur-bucket-inc)
+                               (if allow-unincarnated-acct?
+                                 (or (nil? acct-inc) (= cur-bucket-inc acct-inc))
+                                 (and (some? acct-inc) (= cur-bucket-inc acct-inc))))
+            info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
+            info-body (when (map? info-doc)
+                        (if (contains? info-doc "info") (get info-doc "info") info-doc))
+            info-objs (when (and info-ok?
+                                 (nil? (get-in info-body ["objects" "error"]))
+                                 (non-neg-int-val? (get-in info-body ["objects" "count"])))
+                        (get-in info-body ["objects" "count"]))
+            info-bytes (when (and info-ok?
+                                  (nil? (get-in info-body ["usage" "error"]))
+                                  (non-neg-int-val? (get-in info-body ["usage" "size"])))
+                         (get-in info-body ["usage" "size"]))
+            info-settled? (and info-ok?
+                               (non-neg-int-val? info-objs)
+                               (non-neg-int-val? info-bytes)
+                               (or (nil? cur-du-total-objs) (== info-objs cur-du-total-objs))
+                               (or (nil? cur-du-total-bytes) (== info-bytes cur-du-total-bytes))
+                               (or (nil? expected-live) (>= info-objs expected-live))
+                               (or (nil? expected-bytes) (>= info-bytes expected-bytes)))
+            server-info (when (map? info-body)
+                          (cond-> {}
+                            (map? (get info-body "buckets")) (assoc :buckets (get info-body "buckets"))
+                            (map? (get info-body "objects")) (assoc :objects (get info-body "objects"))
+                            (map? (get info-body "usage")) (assoc :usage (get info-body "usage"))))]
+        (if (or (and acct-settled? info-settled?)
+                (not live?)
+                (>= (System/currentTimeMillis) deadline))
+          {:data-usage-resp cur-resp
+           :data-usage-doc cur-doc
+           :measured cur-measured
+           :quiet-triad
+           (cond-> {:account-info-status (:status acct-resp)
+                    :server-info-status (:status info-resp)}
+             (map? acct-bucket) (assoc :account-bucket acct-bucket)
+             (non-neg-int-val? acct-objs) (assoc :account-objects acct-objs)
+             (non-neg-int-val? acct-bytes) (assoc :account-bytes acct-bytes)
+             (map? server-info) (assoc :server-info server-info)
+             (non-neg-int-val? info-objs) (assoc :server-info-objects info-objs)
+             (non-neg-int-val? info-bytes) (assoc :server-info-bytes info-bytes))}
+          (do
+            (Thread/sleep 500)
+            (let [next-resp (probe-admin http test endpoint (:data-usage admin/paths))
+                  next-doc (admin/response-json next-resp)
+                  next-measured (verified-bucket-usage next-doc bucket fence)]
+              (if next-measured
+                (recur next-resp next-doc next-measured)
+                (recur cur-resp cur-doc cur-measured)))))))))
 
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
@@ -517,19 +673,124 @@
             (assoc op :type :fail :error [:scanner-status-unavailable (:status resp)])))
 
         :scanner-usage-poll
-        (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
-              document (admin/response-json resp)
-              bucket-certified? (and (= 200 (:status resp))
-                                     (= "certified" (get-in document ["buckets_usage" bucket "usage_value_state"])))
-              q-resp (probe-admin http test endpoint (admin/quota-stats-path bucket))]
+        (let [legacy-mode? (true? (:legacy-usage-poll? test))
+              pub-key (fn [doc]
+                        (when (map? doc)
+                          [(get doc "scanner_epoch")
+                           (get doc "scanner_cycle")
+                           (get doc "usage_snapshot_complete")
+                           (get doc "usage_snapshot_converged")
+                           (boolean (seq (get doc "observed_buckets")))]))
+              info-unavail? (fn [idoc]
+                              (let [b (when (map? idoc)
+                                        (if (contains? idoc "info") (get idoc "info") idoc))]
+                                (and (map? b)
+                                     (or (not (str/blank? (str (get-in b ["objects" "error"] ""))))
+                                         (not (str/blank? (str (get-in b ["usage" "error"] ""))))))))
+              {:keys [resp document acct-resp acct-doc info-resp info-doc]}
+              (if legacy-mode?
+                (let [r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))]
+                  {:resp r :document (admin/response-json r)})
+                (loop [attempt 0
+                       r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                       d (admin/response-json r)]
+                  (let [ar (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+                        ad (admin/response-json ar)
+                        ir (probe-admin http test endpoint (:info admin/paths))
+                        id (admin/response-json ir)]
+                    (if (and (< attempt 2)
+                             (http-2xx? (:status r))
+                             (http-2xx? (:status ir))
+                             (true? (get d "usage_snapshot_converged"))
+                             (info-unavail? id))
+                      (let [nr (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                            nd (admin/response-json nr)]
+                        (if (and (http-2xx? (:status nr))
+                                 (not= (pub-key d) (pub-key nd)))
+                          (recur (inc attempt) nr nd)
+                          {:resp r :document d :acct-resp ar :acct-doc ad :info-resp ir :info-doc id}))
+                      {:resp r :document d :acct-resp ar :acct-doc ad :info-resp ir :info-doc id}))))
+              info-body (when (map? info-doc)
+                          (if (contains? info-doc "info")
+                            (get info-doc "info")
+                            info-doc))
+              du-ok? (and (http-2xx? (:status resp)) (valid-data-usage-doc? document))
+              acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
+              info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
+              bucket-usage (when du-ok? (get-in document ["buckets_usage" bucket]))
+              bucket-certified? (and du-ok?
+                                     (= "certified" (get bucket-usage "usage_value_state")))
+              q-resp (probe-admin http test endpoint (admin/quota-stats-path bucket))
+              acct-buckets (when acct-ok? (vec (get acct-doc "buckets")))
+              acct-bucket (some #(when (and (map? %) (= bucket (get % "name"))) %) acct-buckets)
+              payload (cond-> {:bucket bucket
+                               :bucket-usage bucket-usage
+                               :quota-status (:status q-resp)
+                               :data-usage-status (:status resp)
+                               :account-info-status (:status acct-resp)
+                               :server-info-status (:status info-resp)}
+                        legacy-mode? (assoc :legacy-usage-poll? true)
+                        (map? document)
+                        (assoc :data-usage
+                               (cond-> {}
+                                 (map? (get document "buckets_usage"))
+                                 (assoc :buckets-usage (get document "buckets_usage"))
+                                 (map? (get document "observed_buckets"))
+                                 (assoc :observed-buckets (get document "observed_buckets"))
+                                 (map? (get document "initial_scan_progress"))
+                                 (assoc :initial-scan-progress (get document "initial_scan_progress"))
+                                 (sequential? (get document "unmeasured_buckets"))
+                                 (assoc :unmeasured-buckets (vec (get document "unmeasured_buckets")))
+                                 (boolean? (get document "usage_snapshot_complete"))
+                                 (assoc :usage-snapshot-complete (get document "usage_snapshot_complete"))
+                                 (boolean? (get document "usage_snapshot_converged"))
+                                 (assoc :usage-snapshot-converged (get document "usage_snapshot_converged"))
+                                 (boolean? (get document "snapshot_view"))
+                                 (assoc :snapshot-view (get document "snapshot_view"))
+                                 (number? (get document "buckets_count"))
+                                 (assoc :buckets-count (get document "buckets_count"))
+                                 (number? (get document "scanner_epoch"))
+                                 (assoc :scanner-epoch (get document "scanner_epoch"))
+                                 (number? (get document "scanner_cycle"))
+                                 (assoc :scanner-cycle (get document "scanner_cycle"))))
+                        (map? acct-bucket)
+                        (assoc :account-bucket acct-bucket)
+                        (sequential? acct-buckets)
+                        (assoc :account-buckets acct-buckets)
+                        (and acct-ok? (boolean? (get acct-doc "usage_snapshot_converged")))
+                        (assoc :account-usage-snapshot-converged (get acct-doc "usage_snapshot_converged"))
+                        (map? info-body)
+                        (assoc :server-info
+                               (cond-> {}
+                                 (map? (get info-body "buckets"))
+                                 (assoc :buckets (get info-body "buckets"))
+                                 (map? (get info-body "objects"))
+                                 (assoc :objects (get info-body "objects"))
+                                 (map? (get info-body "usage"))
+                                 (assoc :usage (get info-body "usage")))))]
           (when (and bucket-certified? (number? (:status q-resp)) (pos? (:status q-resp)))
             (swap! state (fn [s]
                            (cond-> (update s :quota-probes (fnil inc 0))
                              (= 503 (:status q-resp)) (update :quota-503s (fnil inc 0))))))
-          (if (map? (get document "buckets_usage"))
-            (assoc op :type :ok :value {:bucket-usage (get-in document ["buckets_usage" bucket])
-                                        :quota-status (:status q-resp)})
-            (assoc op :type :fail :error [:data-usage-unavailable (:status resp)])))
+          (cond
+            legacy-mode?
+            (if du-ok?
+              (assoc op :type :ok :value payload)
+              (assoc op :type :fail :error [:data-usage-unavailable (:status resp)] :value payload))
+
+            (and du-ok? acct-ok? info-ok?)
+            (assoc op :type :ok :value payload)
+
+            :else
+            (assoc op :type :fail
+                   :error [:usage-triad-unavailable
+                           (cond-> {:data-usage-status (:status resp)
+                                    :account-info-status (:status acct-resp)
+                                    :server-info-status (:status info-resp)}
+                             (not du-ok?) (assoc :data-usage-invalid? true)
+                             (not acct-ok?) (assoc :account-info-invalid? true)
+                             (not info-ok?) (assoc :server-info-invalid? true))]
+                   :value payload)))
 
         (:scanner-mrf-poll :scanner-delete-recovery-poll)
         (let [route (if (= :scanner-mrf-poll (:f op)) :mrf-status :delete-recovery)
@@ -625,8 +886,33 @@
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
               ;; LIST is an independent namespace observation.
-              visible (try (into #{} (map :key) (s3/list-objects! conn bucket)) (catch Exception _ nil))
+              listed (try (s3/list-objects! conn bucket) (catch Exception _ nil))
+              visible (when (some? listed) (into #{} (map :key) listed))
               expected-live (when (some? visible) (count visible))
+              expected-bytes (when (some? listed)
+                               (cond
+                                 (empty? listed) 0
+                                 (every? #(non-neg-int-val? (:size %)) listed)
+                                 (reduce + 0 (map #(long (:size %)) listed))))
+              settled (when measured
+                        (fetch-quiet-triad-surfaces http test endpoint bucket usage-fence
+                                                    resp doc measured
+                                                    expected-live expected-bytes))
+              resp (or (:data-usage-resp settled) resp)
+              doc (or (:data-usage-doc settled) doc)
+              measured (or (:measured settled) measured)
+              quiet-triad (:quiet-triad settled)
+              du-total-objs (when (non-neg-int-val? (get doc "objects_total_count"))
+                              (get doc "objects_total_count"))
+              du-total-bytes (when (non-neg-int-val? (get doc "objects_total_size"))
+                               (get doc "objects_total_size"))
+              certified-at-ms (timestamp->ms (:certified-at measured))
+              bucket-inc (non-blank-str (:bucket-incarnation measured))
+              fence-mode (cond
+                           (true? (:legacy-usage-poll? test)) :legacy-usage-poll
+                           (or (true? (:allow-unincarnated-account-info? test))
+                               (true? (:legacy-account-info-incarnation? test))) :account-info-unincarnated-compat
+                           :else :strict-two-sided)
               readonly-restore-ok? (when (and (map? freshness)
                                               (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
@@ -650,9 +936,18 @@
                           (if (and post-q-resp (= 503 (:status post-q-resp))) 1 0))
               quota-503-count (when (pos? eff-probes) eff-503s)]
           (assoc op :type :ok :value
-                 (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)} measured)
+                 (cond-> (merge {:admin-status (:status resp)
+                                 :admin-unavailable? (nil? measured)
+                                 :incarnation-fence-mode fence-mode}
+                                (dissoc measured :certified-at)
+                                quiet-triad)
                    (number? dirty) (assoc :bucket-failure-debt dirty)
                    (number? expected-live) (assoc :expected-objects expected-live)
+                   (non-neg-int-val? expected-bytes) (assoc :expected-bytes expected-bytes)
+                   (non-neg-int-val? du-total-objs) (assoc :data-usage-total-objects du-total-objs)
+                   (non-neg-int-val? du-total-bytes) (assoc :data-usage-total-bytes du-total-bytes)
+                   (number? certified-at-ms) (assoc :certified-at-ms certified-at-ms)
+                   bucket-inc (assoc :bucket-incarnation bucket-inc)
                    (boolean? readonly-restore-ok?) (assoc :readonly-tmp-restore-ok? readonly-restore-ok?)
                    (boolean? legacy-floor-ok?) (assoc :legacy-floor-self-healed? legacy-floor-ok?)
                    (boolean? ilm-decrement-ok?) (assoc :ilm-decrement-reflected? ilm-decrement-ok?)

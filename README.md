@@ -117,6 +117,8 @@ For rustfs/rustfs#9933, use `--topology 4x4 --pools 1 --workload degraded-put-re
 
 For rustfs/rustfs#10266 and #10267, run `--topology 4x4 --pools 1 --workload delete-marker-recovery --faults stale-disk-rejoin`. The workload repeats a suspended-bucket null delete while a node is isolated and once more after it rejoins. The checker requires a complete empty MRF checkpoint observation before the fault, a positive active count and tracked bytes during isolation, and a complete empty MRF observation after recovery. It also verifies the sole current null marker and the older version bytes through every S3 endpoint. Use a fresh test cluster so the MRF observations reflect this workload's writes.
 
+For [RustFS #10810](https://github.com/rustfs/rustfs/issues/10810), run `--topology 4x4 --workload scanner-usage-convergence` (or `--suite scanner`). By default, strict quiet verification requires matching `bucket_incarnation` on both `DataUsageInfo` and `AccountInfo` (`:incarnation-fence-mode :strict-two-sided`), returning `:unknown` if `AccountInfo` omits `bucket_incarnation`. Against RustFS builds whose `BucketAccessInfo` wire schema does not serialize `bucket_incarnation`, pass `--allow-unincarnated-account-info` to opt into `:account-info-unincarnated-compat` mode (verifying numeric and certificate-timestamp convergence plus `DataUsageInfo` incarnation presence and populated-mismatch rejection, without claiming two-sided incarnation fencing).
+
 ### 3. Testing a Locally Built RustFS Binary
 
 ```bash
