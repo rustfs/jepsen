@@ -87,57 +87,170 @@
 ;; S2. Scanner Usage Census Durability & Dirty-Journal Convergence Checker
 ;; ---------------------------------------------------------------------------
 
-(defn- map-field
-  "Look up the first present key in `m` across string and keyword variants."
+(def ^:private usage-reset-ops
+  #{:crash-all :restart-all :kill :stop :start :restart
+    :upgrade-node :rollback-node :restore-rolling-upgrade})
+
+(defn- map-field-entry
+  "Look up the first present key in `m` across `ks`, returning `::not-found`
+  when absent so explicit `false` and `nil` values are preserved verbatim."
   [m & ks]
-  (when (map? m)
-    (some (fn [k]
-            (when (contains? m k)
-              (get m k)))
-          ks)))
+  (if (map? m)
+    (loop [remaining (seq ks)]
+      (if-let [[k & more] remaining]
+        (if (contains? m k)
+          (get m k)
+          (recur more))
+        ::not-found))
+    ::not-found))
+
+(defn- map-field
+  "Look up the first present key in `m` across string and keyword variants,
+  preserving explicit `false` values verbatim."
+  [m & ks]
+  (let [v (apply map-field-entry m ks)]
+    (when-not (= ::not-found v)
+      v)))
+
+(defn- http-2xx?
+  [status]
+  (and (number? status) (<= 200 status 299)))
+
+(defn- non-neg-int?
+  [x]
+  (and (number? x) (not (neg? x)) (== x (bigint x))))
+
+(defn- valid-timestamp?
+  [ts]
+  (or (and (number? ts) (not (neg? ts)))
+      (and (string? ts) (not (str/blank? ts)))))
+
+(defn- key-name-str
+  [x]
+  (when (or (string? x) (keyword? x))
+    (name x)))
 
 (defn- normalize-bucket-map
   [m]
   (when (map? m)
     (into {}
           (keep (fn [[k v]]
-                  (when (or (string? k) (keyword? k))
-                    [(name k) v])))
+                  (when-let [bk (key-name-str k)]
+                    [bk v])))
           m)))
 
-(defn- measured-usage-row?
+(defn- explicit-converged-ok?
+  [row]
+  (let [converged (map-field-entry row "converged" :converged)]
+    (or (= ::not-found converged) (true? converged))))
+
+(defn- row-usage-state
+  [row]
+  (some-> (map-field row "usage_value_state" :usage_value_state :usage-value-state)
+          key-name-str
+          str/lower-case))
+
+(defn- row-incarnation
+  [row]
+  (map-field row "bucket_incarnation" :bucket_incarnation :bucket-incarnation))
+
+(defn- valid-usage-certificate?
+  [row]
+  (let [cert (map-field row "usage_certification" :usage_certification :usage-certification)]
+    (and (map? cert)
+         (non-neg-int? (map-field cert "epoch" :epoch))
+         (non-neg-int? (map-field cert "cycle" :cycle)))))
+
+(defn- valid-row-cert-or-timestamp?
+  [row]
+  (let [cert (map-field-entry row "usage_certification" :usage_certification :usage-certification)]
+    (if (not= ::not-found cert)
+      (valid-usage-certificate? row)
+      (valid-timestamp? (map-field row
+                                   "completed_at" :completed_at :completed-at
+                                   "updated_at" :updated_at :updated-at
+                                   "certified_at" :certified_at :certified-at
+                                   "last_updated" :last_updated :last-updated)))))
+
+(defn- du-certified-row?
   [row]
   (and (map? row)
-       (let [state (some-> (map-field row "usage_value_state" :usage_value_state :usage-value-state)
-                           str str/lower-case)]
-         (or (number? (map-field row "objects_count" :objects_count :objects-count "objects" :objects))
-             (number? (map-field row "size" :size))
-             (contains? #{"certified" "carried"} state)))))
+       (contains? #{"certified" "carried"} (row-usage-state row))
+       (explicit-converged-ok? row)
+       (let [is (map-field-entry row "initial_scan" :initial_scan :initial-scan)]
+         (or (= ::not-found is) (false? is)))
+       (non-neg-int? (map-field row "objects_count" :objects_count :objects-count "objects" :objects))
+       (non-neg-int? (map-field row "size" :size))
+       (valid-row-cert-or-timestamp? row)))
 
 (defn- verified-observed-row?
   [row]
   (and (map? row)
-       (not (false? (map-field row "converged" :converged)))
-       (or (number? (map-field row "objects" :objects "objects_count" :objects_count :objects-count))
-           (number? (map-field row "size" :size))
-           (some? (map-field row "completed_at" :completed_at :completed-at)))))
+       (explicit-converged-ok? row)
+       (non-neg-int? (map-field row "objects" :objects "objects_count" :objects_count :objects-count))
+       (non-neg-int? (map-field row "size" :size))
+       (valid-timestamp? (map-field row "completed_at" :completed_at :completed-at))))
 
-(defn- completed-scan-progress?
+(defn- acct-cert-or-timestamp?
+  [row]
+  (let [cert (map-field-entry row "usage_certification" :usage_certification :usage-certification)]
+    (if (not= ::not-found cert)
+      (valid-usage-certificate? row)
+      (let [sp (map-field row "scan_progress" :scan_progress :scan-progress)
+            obs (map-field row "observed_usage" :observed_usage :observed-usage)]
+        (or (valid-timestamp? (map-field row
+                                         "completed_at" :completed_at :completed-at
+                                         "updated_at" :updated_at :updated-at
+                                         "certified_at" :certified_at :certified-at
+                                         "last_updated" :last_updated :last-updated))
+            (and (map? sp)
+                 (valid-timestamp? (map-field sp
+                                              "updated_at" :updated_at :updated-at
+                                              "completed_at" :completed_at :completed-at)))
+            (and (map? obs)
+                 (explicit-converged-ok? obs)
+                 (valid-timestamp? (map-field obs "completed_at" :completed_at :completed-at))))))))
+
+(defn- acct-certified-row?
+  [row]
+  (and (map? row)
+       (false? (map-field-entry row "initial_scan" :initial_scan :initial-scan))
+       (contains? #{"certified" "carried"} (row-usage-state row))
+       (explicit-converged-ok? row)
+       (non-neg-int? (map-field row "objects" :objects "objects_count" :objects_count :objects-count))
+       (non-neg-int? (map-field row "size" :size))
+       (acct-cert-or-timestamp? row)))
+
+(defn- acct-observed-row?
   [acct-bucket]
-  (let [sp (map-field acct-bucket "scan_progress" :scan_progress :scan-progress)
-        stage (some-> (map-field sp "stage" :stage) str str/lower-case)
-        obs (map-field acct-bucket "observed_usage" :observed_usage :observed-usage)]
-    (or (= "completed" stage)
-        (verified-observed-row? obs))))
+  (when (map? acct-bucket)
+    (let [obs (map-field-entry acct-bucket "observed_usage" :observed_usage :observed-usage)
+          sp (map-field acct-bucket "scan_progress" :scan_progress :scan-progress)]
+      (if (not= ::not-found obs)
+        (verified-observed-row? obs)
+        (and (map? sp)
+             (= "completed" (some-> (map-field sp "stage" :stage) key-name-str str/lower-case))
+             (explicit-converged-ok? sp)
+             (non-neg-int? (map-field sp "objects" :objects "objects_count" :objects_count :objects-count))
+             (non-neg-int? (map-field sp "size" :size))
+             (valid-timestamp? (map-field sp
+                                          "completed_at" :completed_at :completed-at
+                                          "updated_at" :updated_at :updated-at)))))))
+
+(defn- unwrap-server-info
+  [v]
+  (let [raw-si (:server-info v)]
+    (when (map? raw-si)
+      (cond
+        (contains? raw-si "info") (get raw-si "info")
+        (contains? raw-si :info) (:info raw-si)
+        :else raw-si))))
 
 (defn- info-usage-unavailable?
   [v]
-  (let [raw-si (or (:server-info v) v)
-        si (or (let [inner (map-field raw-si "info" :info)]
-                 (when (map? inner) inner))
-               raw-si)
-        objs (map-field si "objects" :objects)
-        usg (map-field si "usage" :usage)]
+  (let [si (unwrap-server-info v)
+        objs (when (map? si) (map-field si "objects" :objects))
+        usg (when (map? si) (map-field si "usage" :usage))]
     (boolean
      (some (fn [err]
              (and (some? err)
@@ -146,119 +259,221 @@
            [(map-field objs "error" :error)
             (map-field usg "error" :error)]))))
 
-(defn- poll-triad-view
-  [v test]
-  (let [du (or (:data-usage v) v)
+(defn- resolve-surface-row
+  [v shortcut-k bucket-map b target-bucket valid-fn]
+  (let [map-row (get bucket-map b)]
+    (if (and (= b target-bucket) (contains? v shortcut-k))
+      (let [sc-row (get v shortcut-k)]
+        (if (and (map? bucket-map) (not= sc-row map-row))
+          (if (valid-fn sc-row) map-row sc-row)
+          sc-row))
+      map-row)))
+
+(defn- poll-endpoint-status
+  [v]
+  (let [du (when (map? (:data-usage v)) (:data-usage v))
         buckets-usage (normalize-bucket-map (map-field du "buckets_usage" :buckets_usage :buckets-usage))
         observed-buckets (normalize-bucket-map (map-field du "observed_buckets" :observed_buckets :observed-buckets))
         initial-scan-progress (normalize-bucket-map (map-field du "initial_scan_progress" :initial_scan_progress :initial-scan-progress))
+        raw-unmeasured (map-field du "unmeasured_buckets" :unmeasured_buckets :unmeasured-buckets)
         unmeasured-buckets (into #{}
-                                 (keep #(when (or (string? %) (keyword? %)) (name %)))
-                                 (or (map-field du "unmeasured_buckets" :unmeasured_buckets :unmeasured-buckets) []))
+                                 (keep key-name-str)
+                                 (when (sequential? raw-unmeasured) raw-unmeasured))
         acct-buckets (map-field v "buckets" :account-buckets :account_buckets)
-        acct-bucket-map (into {}
-                              (keep (fn [b]
-                                      (when-let [n (map-field b "name" :name)]
-                                        [(name n) b])))
-                              acct-buckets)
-        target-bucket (or (some-> (map-field v :bucket "bucket") name)
-                          (some-> (:bucket test) name)
-                          (some-> (map-field (:account-bucket v) "name" :name) name)
+        acct-ok? (and (http-2xx? (:account-info-status v))
+                      (sequential? acct-buckets))
+        acct-bucket-map (when acct-ok?
+                          (into {}
+                                (keep (fn [b]
+                                        (when-let [n (some-> (map-field b "name" :name) key-name-str)]
+                                          [n b])))
+                                acct-buckets))
+        du-ok? (and (http-2xx? (:data-usage-status v))
+                    (map? du)
+                    (or (map? buckets-usage)
+                        (map? observed-buckets)
+                        (map? initial-scan-progress)))
+        si (unwrap-server-info v)
+        info-ok? (and (http-2xx? (:server-info-status v))
+                      (map? si)
+                      (map? (map-field si "objects" :objects))
+                      (map? (map-field si "usage" :usage)))]
+    {:du-ok? du-ok?
+     :acct-ok? acct-ok?
+     :info-ok? info-ok?
+     :triad-ok? (and du-ok? acct-ok? info-ok?)
+     :du du
+     :buckets-usage buckets-usage
+     :observed-buckets observed-buckets
+     :initial-scan-progress initial-scan-progress
+     :unmeasured-buckets unmeasured-buckets
+     :acct-bucket-map acct-bucket-map}))
+
+(defn- poll-triad-view
+  [v test]
+  (let [{:keys [du-ok? acct-ok? info-ok? triad-ok? du buckets-usage observed-buckets
+                initial-scan-progress unmeasured-buckets acct-bucket-map]}
+        (poll-endpoint-status v)
+        target-bucket (or (some-> (map-field v :bucket "bucket") key-name-str)
+                          (some-> (:bucket test) key-name-str)
+                          (some-> (map-field (:account-bucket v) "name" :name) key-name-str)
                           (when (= 1 (count acct-bucket-map)) (first (keys acct-bucket-map)))
                           (when (= 1 (count buckets-usage)) (first (keys buckets-usage))))
-        bucket-usage (or (map-field v :bucket-usage "bucket_usage" :bucket_usage)
-                         (when target-bucket (get buckets-usage target-bucket)))
-        acct-bucket (or (map-field v :account-bucket "account_bucket" :account_bucket)
-                        (when target-bucket (get acct-bucket-map target-bucket)))
-        observed-row (or (map-field v :bucket-observed "bucket_observed" :bucket_observed)
-                         (when target-bucket (get observed-buckets target-bucket)))
-        incarnation (or (map-field v :bucket-incarnation "bucket_incarnation" :bucket_incarnation)
-                        (map-field bucket-usage "bucket_incarnation" :bucket_incarnation :bucket-incarnation)
-                        (map-field acct-bucket "bucket_incarnation" :bucket_incarnation :bucket-incarnation)
-                        (map-field observed-row "bucket_incarnation" :bucket_incarnation :bucket-incarnation))
-        initial-scan (map-field acct-bucket "initial_scan" :initial_scan :initial-scan)
-        measured-row? (or (measured-usage-row? bucket-usage)
-                          (measured-usage-row? acct-bucket))
-        scan-completed? (or (completed-scan-progress? acct-bucket)
-                            (verified-observed-row? observed-row))
-        measured-set (into #{}
-                           (concat
-                            (keep (fn [[b row]] (when (measured-usage-row? row) b)) buckets-usage)
-                            (keep (fn [[b row]] (when (measured-usage-row? row) b)) acct-bucket-map)
-                            (when (and target-bucket (measured-usage-row? bucket-usage)) [target-bucket])
-                            (when (and target-bucket (measured-usage-row? acct-bucket)) [target-bucket])))
+        target-inc (map-field v :bucket-incarnation "bucket_incarnation" :bucket_incarnation)
         visible-set (into #{}
-                          (concat (keys buckets-usage)
-                                  (keys observed-buckets)
-                                  (keys initial-scan-progress)
-                                  unmeasured-buckets
-                                  (keys acct-bucket-map)
+                          (concat (when du-ok? (keys buckets-usage))
+                                  (when du-ok? (keys observed-buckets))
+                                  (when du-ok? (keys initial-scan-progress))
+                                  (when du-ok? unmeasured-buckets)
+                                  (when acct-ok? (keys acct-bucket-map))
                                   (when target-bucket [target-bucket])))
-        buckets-count (map-field du "buckets_count" :buckets_count :buckets-count)
-        ;; Strict /rustfs/admin/v3/info only serves certified/carried totals;
-        ;; uncertified observed_buckets remain isolated from /info totals (#10828).
-        complete-certified-coverage? (and (seq visible-set)
-                                          (every? measured-set visible-set)
-                                          (or (not (number? buckets-count))
-                                              (>= (count measured-set) (long buckets-count))))]
-    {:target-bucket (or target-bucket ::default)
-     :incarnation incarnation
-     :initial-scan initial-scan
-     :measured-row? measured-row?
-     :scan-completed? scan-completed?
+        bucket-views
+        (into {}
+              (map (fn [b]
+                     (let [du-row (when du-ok?
+                                    (resolve-surface-row v :bucket-usage buckets-usage b target-bucket du-certified-row?))
+                           du-obs-row (when du-ok?
+                                        (resolve-surface-row v :bucket-observed observed-buckets b target-bucket verified-observed-row?))
+                           acct-row (when acct-ok?
+                                      (resolve-surface-row v :account-bucket acct-bucket-map b target-bucket acct-certified-row?))
+                           acct-init-entry (if acct-ok?
+                                             (map-field-entry acct-row "initial_scan" :initial_scan :initial-scan)
+                                             ::not-found)
+                           du-cert? (when du-ok? (boolean (du-certified-row? du-row)))
+                           du-obs? (when du-ok? (boolean (verified-observed-row? du-obs-row)))
+                           acct-cert? (when acct-ok? (boolean (acct-certified-row? acct-row)))
+                           acct-obs? (when acct-ok? (boolean (acct-observed-row? acct-row)))]
+                       [b {:du-certified? du-cert?
+                           :du-observed? du-obs?
+                           :du-incarnation (or (row-incarnation du-row)
+                                               (row-incarnation du-obs-row)
+                                               (when (= b target-bucket) target-inc))
+                           :acct-certified? acct-cert?
+                           :acct-observed? acct-obs?
+                           :acct-initial-scan acct-init-entry
+                           :acct-incarnation (or (row-incarnation acct-row)
+                                                 (when (= b target-bucket) target-inc))}])))
+              visible-set)
+        du-cert-set (into #{} (keep (fn [[b bv]] (when (:du-certified? bv) b))) bucket-views)
+        acct-cert-set (into #{} (keep (fn [[b bv]] (when (:acct-certified? bv) b))) bucket-views)
+        buckets-count (when du-ok? (map-field du "buckets_count" :buckets_count :buckets-count))
+        ;; Strict /rustfs/admin/v3/info only serves certified/carried totals once
+        ;; BOTH datausageinfo and accountinfo independently certify/carry every
+        ;; visible bucket; uncertified observed rows stay isolated (#10828).
+        complete-certified-coverage?
+        (and triad-ok?
+             (seq visible-set)
+             (every? du-cert-set visible-set)
+             (every? acct-cert-set visible-set)
+             (or (not (number? buckets-count))
+                 (and (>= (count du-cert-set) (long buckets-count))
+                      (>= (count acct-cert-set) (long buckets-count)))))]
+    {:du-ok? du-ok?
+     :acct-ok? acct-ok?
+     :info-ok? info-ok?
+     :triad-ok? triad-ok?
+     :bucket-views bucket-views
      :complete-coverage? (boolean complete-certified-coverage?)
-     :info-unavailable? (info-usage-unavailable? v)}))
+     :info-unavailable? (and info-ok? (info-usage-unavailable? v))}))
 
-(defn- usage-poll-errors
-  "Detect rustfs#10810 User-Facing API Triad regressions across non-quiescent
-  `:ok` `:scanner-usage-poll` operations."
-  [test history]
-  (let [poll-ops (filter #(and (= :ok (:type %)) (= :scanner-usage-poll (:f %))) history)]
-    (:errors
-     (reduce
-      (fn [{:keys [seen errors]} op]
-        (let [{:keys [target-bucket incarnation initial-scan measured-row? scan-completed?
-                      complete-coverage? info-unavailable?]} (poll-triad-view (:value op) test)
-              prev (get seen target-bucket)
-              prev-inc (:incarnation prev)
-              same-inc? (or (nil? incarnation) (nil? prev-inc) (= incarnation prev-inc))
-              certified-now? (and (not (true? initial-scan)) measured-row?)
-              observed-now? (or measured-row? scan-completed?)
-              ;; Under the additive #10828 contract:
-              ;; 1. A certified/carried bucket must never regress to initial_scan=true or unmeasured.
-              ;; 2. An observed bucket may carry live initial_scan_progress while a new sweep runs,
-              ;;    but must never lose both its measured row and verified observed_usage.
-              regressed? (and same-inc?
-                              (or (and (:certified? prev)
-                                       (or (true? initial-scan) (not measured-row?)))
-                                  (and (:observed? prev)
-                                       (not measured-row?)
-                                       (not scan-completed?))))
-              next-seen (if same-inc?
-                          (assoc seen target-bucket
-                                 {:certified? (or (:certified? prev) certified-now?)
-                                  :observed? (or (:observed? prev) observed-now?)
-                                  :incarnation (or incarnation prev-inc)})
-                          (assoc seen target-bucket
-                                 {:certified? certified-now?
-                                  :observed? observed-now?
-                                  :incarnation incarnation}))
-              next-errors (cond-> errors
-                            regressed?
-                            (conj (cond-> {:type :initial-scan-regression-under-live-writes
-                                           :poll-index (:index op)
-                                           :initial-scan initial-scan
-                                           :measured-row? measured-row?
-                                           :scan-completed? scan-completed?}
-                                    (string? target-bucket) (assoc :bucket target-bucket)
-                                    incarnation (assoc :incarnation incarnation)))
+(defn- update-surface-state
+  [prev surface cert-now? obs-now? inc-val init-entry poll-index bucket errors]
+  (let [prev-inc (:incarnation prev)
+        same-inc? (or (nil? inc-val) (nil? prev-inc) (= inc-val prev-inc))
+        regressed? (and same-inc?
+                        (or (and (:certified? prev)
+                                 (or (not cert-now?)
+                                     (and (= :accountinfo surface)
+                                          (not (false? init-entry)))))
+                            (and (:observed? prev)
+                                 (not cert-now?)
+                                 (not obs-now?))))
+        next-prev (if same-inc?
+                    {:certified? (or (:certified? prev) cert-now?)
+                     :observed? (or (:observed? prev) obs-now?)
+                     :incarnation (or inc-val prev-inc)}
+                    {:certified? cert-now?
+                     :observed? obs-now?
+                     :incarnation inc-val})
+        next-errors (if regressed?
+                      (conj errors
+                            (cond-> {:type :initial-scan-regression-under-live-writes
+                                     :surface surface
+                                     :bucket bucket
+                                     :poll-index poll-index
+                                     :certified? cert-now?
+                                     :observed? obs-now?}
+                              (= :accountinfo surface)
+                              (assoc :initial-scan (if (= ::not-found init-entry) :missing init-entry))
+                              inc-val (assoc :incarnation inc-val)))
+                      errors)]
+    [next-prev next-errors]))
 
-                            (and complete-coverage? info-unavailable?)
-                            (conj {:type :server-info-usage-unavailable-after-complete-coverage
-                                   :poll-index (:index op)}))]
-          {:seen next-seen :errors next-errors}))
-      {:seen {} :errors []}
-      poll-ops))))
+(defn- usage-poll-analysis
+  "Validate rustfs#10810 User-Facing API Triad completeness and invariants across
+  `:scanner-usage-poll` operations.
+
+  In default (triad) mode, requires at least one valid 2xx triad poll overall,
+  and when restart/reset ops appear in `history`, requires valid triad polls
+  both before the first reset and after the last reset. Legacy data-usage-only
+  histories are exempted only when `:legacy-usage-poll? true` is set on `test`."
+  [test history legacy-mode?]
+  (let [indexed (vec (map-indexed (fn [pos op] {:pos pos :op op}) history))
+        reset-positions (keep (fn [{:keys [pos op]}]
+                                (when (contains? usage-reset-ops (:f op)) pos))
+                              indexed)
+        poll-entries (filter (fn [{:keys [op]}] (= :scanner-usage-poll (:f op))) indexed)
+        {:keys [errors valid-triad-positions]}
+        (reduce
+         (fn [{:keys [seen errors valid-triad-positions]} {:keys [pos op]}]
+           (let [v (:value op)]
+             (if (map? v)
+               (let [{:keys [du-ok? acct-ok? triad-ok? bucket-views
+                             complete-coverage? info-unavailable?]} (poll-triad-view v test)
+                     [next-seen next-errors]
+                     (reduce-kv
+                      (fn [[s errs] b {:keys [du-certified? du-observed? du-incarnation
+                                              acct-certified? acct-observed? acct-initial-scan acct-incarnation]}]
+                        (let [[next-du errs1]
+                              (if du-ok?
+                                (update-surface-state (get-in s [b :du]) :datausageinfo
+                                                      du-certified? du-observed? du-incarnation
+                                                      ::not-found (:index op) b errs)
+                                [(get-in s [b :du]) errs])
+                              [next-acct errs2]
+                              (if acct-ok?
+                                (update-surface-state (get-in s [b :acct]) :accountinfo
+                                                      acct-certified? acct-observed? acct-incarnation
+                                                      acct-initial-scan (:index op) b errs1)
+                                [(get-in s [b :acct]) errs1])]
+                          [(assoc s b {:du next-du :acct next-acct}) errs2]))
+                      [seen errors]
+                      bucket-views)
+                     next-errors (cond-> next-errors
+                                   (and complete-coverage? info-unavailable?)
+                                   (conj {:type :server-info-usage-unavailable-after-complete-coverage
+                                          :poll-index (:index op)}))
+                     next-valid (if (and (= :ok (:type op)) triad-ok?)
+                                  (conj valid-triad-positions pos)
+                                  valid-triad-positions)]
+                 {:seen next-seen :errors next-errors :valid-triad-positions next-valid})
+               {:seen seen :errors errors :valid-triad-positions valid-triad-positions})))
+         {:seen {} :errors [] :valid-triad-positions []}
+         poll-entries)
+        missing (when-not legacy-mode?
+                  (cond-> []
+                    (empty? valid-triad-positions)
+                    (conj :triad-usage-polls)
+
+                    (and (seq reset-positions)
+                         (not-any? #(< % (first reset-positions)) valid-triad-positions))
+                    (conj :pre-reset-triad-usage-poll)
+
+                    (and (seq reset-positions)
+                         (not-any? #(> % (last reset-positions)) valid-triad-positions))
+                    (conj :post-reset-triad-usage-poll)))]
+    {:errors errors
+     :missing-evidence (vec missing)}))
 
 (defn scanner-usage-convergence-checker
   []
@@ -266,7 +481,9 @@
     (check [_ test history _opts]
       (let [final-op (last-verification history :scanner-usage-verify)
             v (when (= :ok (:type final-op)) (measured final-op))
-            poll-errors (usage-poll-errors test history)
+            legacy-mode? (true? (:legacy-usage-poll? test))
+            {poll-errors :errors poll-missing :missing-evidence}
+            (usage-poll-analysis test history legacy-mode?)
             errors
             (cond-> (vec poll-errors)
               (#{:usage-not-durable :partial} (:usage-state v))
@@ -289,8 +506,15 @@
               (conj {:type :usage-did-not-decrement-after-ilm-expiry})
 
               (and v (pos? (or (:certified-bucket-quota-503s v) 0)))
-              (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)}))]
-        (verdict :scanner-usage-verify final-op v errors)))))
+              (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)}))
+            base-verdict (verdict :scanner-usage-verify final-op v errors)
+            missing (into [] (concat (:missing-evidence base-verdict) poll-missing))]
+        {:valid? (cond
+                   (seq errors) false
+                   (seq missing) :unknown
+                   :else (:valid? base-verdict))
+         :missing-evidence missing
+         :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; S3. Scanner MRF Discharge & Anti-Starvation Checker

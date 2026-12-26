@@ -158,6 +158,30 @@
   [v]
   (when (number? v) (long v)))
 
+(defn- http-2xx?
+  [status]
+  (and (number? status) (<= 200 status 299)))
+
+(defn- valid-data-usage-doc?
+  [doc]
+  (and (map? doc)
+       (or (map? (get doc "buckets_usage"))
+           (map? (get doc "observed_buckets"))
+           (map? (get doc "initial_scan_progress")))))
+
+(defn- valid-account-info-doc?
+  [doc]
+  (and (map? doc)
+       (sequential? (get doc "buckets"))))
+
+(defn- valid-server-info-doc?
+  [doc]
+  (when (map? doc)
+    (let [body (if (contains? doc "info") (get doc "info") doc)]
+      (and (map? body)
+           (map? (get body "objects"))
+           (map? (get body "usage"))))))
+
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
   [http test endpoint bucket fence]
@@ -517,75 +541,94 @@
             (assoc op :type :fail :error [:scanner-status-unavailable (:status resp)])))
 
         :scanner-usage-poll
-        (let [resp (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+        (let [legacy-mode? (true? (:legacy-usage-poll? test))
+              resp (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
               document (admin/response-json resp)
               acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
               acct-doc (admin/response-json acct-resp)
               info-resp (probe-admin http test endpoint (:info admin/paths))
               info-doc (admin/response-json info-resp)
-              info-body (if (map? (get info-doc "info"))
-                          (get info-doc "info")
-                          info-doc)
-              bucket-usage (get-in document ["buckets_usage" bucket])
-              bucket-certified? (and (= 200 (:status resp))
+              info-body (when (map? info-doc)
+                          (if (contains? info-doc "info")
+                            (get info-doc "info")
+                            info-doc))
+              du-ok? (and (http-2xx? (:status resp)) (valid-data-usage-doc? document))
+              acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
+              info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
+              bucket-usage (when du-ok? (get-in document ["buckets_usage" bucket]))
+              bucket-certified? (and du-ok?
                                      (= "certified" (get bucket-usage "usage_value_state")))
               q-resp (probe-admin http test endpoint (admin/quota-stats-path bucket))
-              acct-buckets (when (sequential? (get acct-doc "buckets"))
-                             (vec (get acct-doc "buckets")))
-              acct-bucket (some #(when (= bucket (get % "name")) %) acct-buckets)]
+              acct-buckets (when acct-ok? (vec (get acct-doc "buckets")))
+              acct-bucket (some #(when (and (map? %) (= bucket (get % "name"))) %) acct-buckets)
+              payload (cond-> {:bucket bucket
+                               :bucket-usage bucket-usage
+                               :quota-status (:status q-resp)
+                               :data-usage-status (:status resp)
+                               :account-info-status (:status acct-resp)
+                               :server-info-status (:status info-resp)}
+                        legacy-mode? (assoc :legacy-usage-poll? true)
+                        (map? document)
+                        (assoc :data-usage
+                               (cond-> {}
+                                 (map? (get document "buckets_usage"))
+                                 (assoc :buckets-usage (get document "buckets_usage"))
+                                 (map? (get document "observed_buckets"))
+                                 (assoc :observed-buckets (get document "observed_buckets"))
+                                 (map? (get document "initial_scan_progress"))
+                                 (assoc :initial-scan-progress (get document "initial_scan_progress"))
+                                 (sequential? (get document "unmeasured_buckets"))
+                                 (assoc :unmeasured-buckets (vec (get document "unmeasured_buckets")))
+                                 (boolean? (get document "usage_snapshot_complete"))
+                                 (assoc :usage-snapshot-complete (get document "usage_snapshot_complete"))
+                                 (boolean? (get document "usage_snapshot_converged"))
+                                 (assoc :usage-snapshot-converged (get document "usage_snapshot_converged"))
+                                 (boolean? (get document "snapshot_view"))
+                                 (assoc :snapshot-view (get document "snapshot_view"))
+                                 (number? (get document "buckets_count"))
+                                 (assoc :buckets-count (get document "buckets_count"))
+                                 (number? (get document "scanner_epoch"))
+                                 (assoc :scanner-epoch (get document "scanner_epoch"))
+                                 (number? (get document "scanner_cycle"))
+                                 (assoc :scanner-cycle (get document "scanner_cycle"))))
+                        (map? acct-bucket)
+                        (assoc :account-bucket acct-bucket)
+                        (sequential? acct-buckets)
+                        (assoc :account-buckets acct-buckets)
+                        (and acct-ok? (boolean? (get acct-doc "usage_snapshot_converged")))
+                        (assoc :account-usage-snapshot-converged (get acct-doc "usage_snapshot_converged"))
+                        (map? info-body)
+                        (assoc :server-info
+                               (cond-> {}
+                                 (map? (get info-body "buckets"))
+                                 (assoc :buckets (get info-body "buckets"))
+                                 (map? (get info-body "objects"))
+                                 (assoc :objects (get info-body "objects"))
+                                 (map? (get info-body "usage"))
+                                 (assoc :usage (get info-body "usage")))))]
           (when (and bucket-certified? (number? (:status q-resp)) (pos? (:status q-resp)))
             (swap! state (fn [s]
                            (cond-> (update s :quota-probes (fnil inc 0))
                              (= 503 (:status q-resp)) (update :quota-503s (fnil inc 0))))))
-          (if (or (map? (get document "buckets_usage"))
-                  (map? (get document "observed_buckets"))
-                  (map? (get document "initial_scan_progress")))
-            (assoc op :type :ok :value
-                   (cond-> {:bucket bucket
-                            :bucket-usage bucket-usage
-                            :quota-status (:status q-resp)
-                            :data-usage-status (:status resp)
-                            :account-info-status (:status acct-resp)
-                            :server-info-status (:status info-resp)}
-                     (map? document)
-                     (assoc :data-usage
-                            (cond-> {}
-                              (map? (get document "buckets_usage"))
-                              (assoc :buckets-usage (get document "buckets_usage"))
-                              (map? (get document "observed_buckets"))
-                              (assoc :observed-buckets (get document "observed_buckets"))
-                              (map? (get document "initial_scan_progress"))
-                              (assoc :initial-scan-progress (get document "initial_scan_progress"))
-                              (sequential? (get document "unmeasured_buckets"))
-                              (assoc :unmeasured-buckets (vec (get document "unmeasured_buckets")))
-                              (boolean? (get document "usage_snapshot_complete"))
-                              (assoc :usage-snapshot-complete (get document "usage_snapshot_complete"))
-                              (boolean? (get document "usage_snapshot_converged"))
-                              (assoc :usage-snapshot-converged (get document "usage_snapshot_converged"))
-                              (boolean? (get document "snapshot_view"))
-                              (assoc :snapshot-view (get document "snapshot_view"))
-                              (number? (get document "buckets_count"))
-                              (assoc :buckets-count (get document "buckets_count"))
-                              (number? (get document "scanner_epoch"))
-                              (assoc :scanner-epoch (get document "scanner_epoch"))
-                              (number? (get document "scanner_cycle"))
-                              (assoc :scanner-cycle (get document "scanner_cycle"))))
-                     (map? acct-bucket)
-                     (assoc :account-bucket acct-bucket)
-                     (sequential? acct-buckets)
-                     (assoc :account-buckets acct-buckets)
-                     (boolean? (get acct-doc "usage_snapshot_converged"))
-                     (assoc :account-usage-snapshot-converged (get acct-doc "usage_snapshot_converged"))
-                     (map? info-body)
-                     (assoc :server-info
-                            (cond-> {}
-                              (map? (get info-body "buckets"))
-                              (assoc :buckets (get info-body "buckets"))
-                              (map? (get info-body "objects"))
-                              (assoc :objects (get info-body "objects"))
-                              (map? (get info-body "usage"))
-                              (assoc :usage (get info-body "usage"))))))
-            (assoc op :type :fail :error [:data-usage-unavailable (:status resp)])))
+          (cond
+            legacy-mode?
+            (if du-ok?
+              (assoc op :type :ok :value payload)
+              (assoc op :type :fail :error [:data-usage-unavailable (:status resp)] :value payload))
+
+            (and du-ok? acct-ok? info-ok?)
+            (assoc op :type :ok :value payload)
+
+            :else
+            (assoc op :type :fail
+                   :error [:usage-triad-unavailable
+                           (cond-> {:data-usage-status (:status resp)
+                                    :account-info-status (:status acct-resp)
+                                    :server-info-status (:status info-resp)}
+                             (not du-ok?) (assoc :data-usage-invalid? true)
+                             (not acct-ok?) (assoc :account-info-invalid? true)
+                             (not info-ok?) (assoc :server-info-invalid? true))]
+                   :value payload)))
 
         (:scanner-mrf-poll :scanner-delete-recovery-poll)
         (let [route (if (= :scanner-mrf-poll (:f op)) :mrf-status :delete-recovery)
