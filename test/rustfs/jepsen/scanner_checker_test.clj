@@ -761,4 +761,70 @@
         (doseq [bad-poll [certified-obj-err certified-usage-err]]
           (let [res (checker/check chk {:bucket "fixture"} (mk-history [bad-poll verify-op]) {})]
             (is (false? (:valid? res)))
+            (is (some #(= :server-info-usage-unavailable-after-complete-coverage (:type %)) (:errors res))))))
+
+      (testing "accepts real RustFS SystemTime observed_buckets, accountinfo usage_updated_at, and carried+pending-observation /info fail-closed"
+        (let [real-systemtime-obs {"objects" 101 "size" 2778
+                                   "completed_at" {"secs_since_epoch" 1798252383 "nanos_since_epoch" 601000000}}
+              real-acct-carried-pending {"name" "fixture"
+                                         "initial_scan" false
+                                         "usage_value_state" "carried"
+                                         "usage_updated_at" 1798252380000
+                                         "objects" 80
+                                         "size" 2200
+                                         "observed_usage" {"objects" 101 "size" 2778 "completed_at" 1798252383601}}
+              real-acct-certified {"name" "fixture"
+                                   "initial_scan" false
+                                   "usage_value_state" "certified"
+                                   "usage_updated_at" 1798252385000
+                                   "objects" 101
+                                   "size" 2778}
+              poll-observed-systemtime (triad-poll {:buckets-usage {}
+                                                    :observed-buckets {"fixture" real-systemtime-obs}
+                                                    :unmeasured-buckets ["fixture"]
+                                                    :usage-snapshot-complete false
+                                                    :usage-snapshot-converged false
+                                                    :buckets-count 1}
+                                                   [{"name" "fixture" "initial_scan" true
+                                                     "observed_usage" {"objects" 101 "size" 2778 "completed_at" 1798252383601}}]
+                                                   {:objects {"error" "data usage snapshot unavailable"}
+                                                    :usage {"error" "data usage snapshot unavailable"}})
+              poll-carried-with-pending-obs (assoc-in
+                                             (triad-poll {:buckets-usage {"fixture" (du-carried "fixture" 80 2200 2)}
+                                                          :observed-buckets {"fixture" real-systemtime-obs}
+                                                          :usage-snapshot-complete false
+                                                          :usage-snapshot-converged false
+                                                          :buckets-count 1}
+                                                         [real-acct-carried-pending]
+                                                         {:objects {"error" "data usage snapshot unavailable"}
+                                                          :usage {"error" "data usage snapshot unavailable"}})
+                                             [:value :account-usage-snapshot-converged] false)
+              poll-converged-real-cert (assoc-in
+                                        (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 101 2778 3)}
+                                                     :usage-snapshot-complete true
+                                                     :usage-snapshot-converged true
+                                                     :buckets-count 1}
+                                                    [real-acct-certified]
+                                                    {:objects {"count" 101} :usage {"size" 2778}})
+                                        [:value :account-usage-snapshot-converged] true)
+              poll-converged-real-cert-info-err (assoc-in poll-converged-real-cert [:value :server-info]
+                                                          {:objects {"error" "data usage snapshot unavailable"}
+                                                           :usage {"error" "data usage snapshot unavailable"}})
+              poll-du-lost-systemtime-obs (triad-poll {:buckets-usage {}
+                                                       :observed-buckets {}
+                                                       :unmeasured-buckets ["fixture"]
+                                                       :buckets-count 1}
+                                                      [{"name" "fixture" "initial_scan" true
+                                                        "observed_usage" {"objects" 101 "size" 2778 "completed_at" 1798252383601}}]
+                                                      {:objects {"error" "data usage snapshot unavailable"}
+                                                       :usage {"error" "data usage snapshot unavailable"}})]
+          (is (true? (:valid? (checker/check chk {:bucket "fixture"}
+                                             (mk-history [poll-observed-systemtime poll-carried-with-pending-obs poll-converged-real-cert verify-op]) {})))
+              "real RustFS SystemTime observed_buckets + carried-with-pending-obs + converged usage_updated_at must pass")
+          (is (false? (:valid? (checker/check chk {:bucket "fixture"}
+                                              (mk-history [poll-observed-systemtime poll-du-lost-systemtime-obs verify-op]) {})))
+              "losing a real SystemTime observed_buckets entry on datausageinfo must fail regression check")
+          (let [res (checker/check chk {:bucket "fixture"} (mk-history [poll-converged-real-cert-info-err verify-op]) {})]
+            (is (false? (:valid? res))
+                "converged certified row with usage_updated_at must fail when /info reports snapshot unavailable")
             (is (some #(= :server-info-usage-unavailable-after-complete-coverage (:type %)) (:errors res)))))))))

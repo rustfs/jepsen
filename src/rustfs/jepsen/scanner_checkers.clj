@@ -123,7 +123,11 @@
 (defn- valid-timestamp?
   [ts]
   (or (and (number? ts) (not (neg? ts)))
-      (and (string? ts) (not (str/blank? ts)))))
+      (and (string? ts) (not (str/blank? ts)))
+      (and (map? ts)
+           (non-neg-int? (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch))
+           (let [nanos (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)]
+             (and (non-neg-int? nanos) (< nanos 1000000000))))))
 
 (defn- key-name-str
   [x]
@@ -199,6 +203,7 @@
       (let [sp (map-field row "scan_progress" :scan_progress :scan-progress)
             obs (map-field row "observed_usage" :observed_usage :observed-usage)]
         (or (valid-timestamp? (map-field row
+                                         "usage_updated_at" :usage_updated_at :usage-updated-at
                                          "completed_at" :completed_at :completed-at
                                          "updated_at" :updated_at :updated-at
                                          "certified_at" :certified_at :certified-at
@@ -357,11 +362,26 @@
         du-cert-set (into #{} (keep (fn [[b bv]] (when (:du-certified? bv) b))) bucket-views)
         acct-cert-set (into #{} (keep (fn [[b bv]] (when (:acct-certified? bv) b))) bucket-views)
         buckets-count (when du-ok? (map-field du "buckets_count" :buckets_count :buckets-count))
+        du-complete-entry (when du-ok?
+                            (map-field-entry du "usage_snapshot_complete" :usage_snapshot_complete :usage-snapshot-complete))
+        du-converged-entry (when du-ok?
+                             (map-field-entry du "usage_snapshot_converged" :usage_snapshot_converged :usage-snapshot-converged))
+        acct-converged-entry (when acct-ok?
+                               (map-field-entry v "account_usage_snapshot_converged"
+                                                :account-usage-snapshot-converged
+                                                :account_usage_snapshot_converged))
+        pending-observation? (or (boolean (seq observed-buckets))
+                                 (boolean (some :acct-observed? (vals bucket-views)))
+                                 (false? du-complete-entry)
+                                 (false? du-converged-entry)
+                                 (false? acct-converged-entry))
         ;; Strict /rustfs/admin/v3/info only serves certified/carried totals once
         ;; BOTH datausageinfo and accountinfo independently certify/carry every
-        ;; visible bucket; uncertified observed rows stay isolated (#10828).
+        ;; visible bucket and no uncertified observation projection or incomplete
+        ;; snapshot is pending (#10828 / admin_server_info.rs).
         complete-certified-coverage?
         (and triad-ok?
+             (not pending-observation?)
              (seq visible-set)
              (every? du-cert-set visible-set)
              (every? acct-cert-set visible-set)
