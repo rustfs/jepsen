@@ -458,8 +458,8 @@
                               :data-usage du
                               :server-info server-info}})
         healthy-du-body (str "{\"snapshot_view\":true,\"buckets_count\":1,"
+                             "\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,"
                              "\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":4,\"size\":40,\"bucket_incarnation\":\"inc-1\",\"usage_certification\":{\"epoch\":1,\"cycle\":2}}},"
-                             "\"observed_buckets\":{\"fixture\":{\"objects\":4,\"size\":40,\"completed_at\":1000}},"
                              "\"unmeasured_buckets\":[]}")
         healthy-acct-body (str "{\"usage_snapshot_converged\":true,\"buckets\":[{\"name\":\"fixture\",\"initial_scan\":false,"
                                "\"usage_value_state\":\"certified\",\"objects\":4,\"size\":40,"
@@ -549,16 +549,73 @@
             (is (= :ok (:type op)))
             (is (true? (:valid? res)))))))
 
-    (testing "requires valid triad polls before AND after resets in default mode"
+    (testing "requires valid target-bucket triad evidence before AND after resets plus eventual error-free measured triad in default mode"
       (let [good-poll (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 6 60 2)} :buckets-count 1}
                                   [(acct-cert "fixture" 6 60 1000 "completed")]
                                   {:objects {"count" 6} :usage {"size" 60}})
+            empty-poll (triad-poll {:buckets-usage {}} [] {:objects {} :usage {}})
+            unmeasured-poll (triad-poll {:buckets-usage {} :unmeasured-buckets ["fixture"] :buckets-count 1}
+                                        [{"name" "fixture" "initial_scan" true
+                                          "scan_progress" {"stage" "scanning"}}]
+                                        {:objects {"count" 0 "error" "data usage snapshot unavailable"}
+                                         :usage {"size" 0 "error" "data usage snapshot unavailable"}})
+            observed-poll (triad-poll {:buckets-usage {}
+                                       :observed-buckets {"fixture" (obs-row 6 60 1000)}
+                                       :unmeasured-buckets ["fixture"]
+                                       :buckets-count 1}
+                                      [{"name" "fixture" "initial_scan" true
+                                        "observed_usage" (obs-row 6 60 1000)}]
+                                      {:objects {"count" 0 "error" "data usage snapshot unavailable"}
+                                       :usage {"size" 0 "error" "data usage snapshot unavailable"}})
+            certified-empty-info (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 6 60 2)} :buckets-count 1}
+                                             [(acct-cert "fixture" 6 60 1000 "completed")]
+                                             {:objects {} :usage {}})
             restart {:process :nemesis :type :info :f :restart-all}
             failed-post {:process 0 :type :fail :f :scanner-usage-poll :error [:usage-triad-unavailable {:account-info-status 503}]}]
         (is (= :unknown (:valid? (checker/check chk {:bucket "fixture"} (mk-history [good-poll restart verify-op]) {}))))
         (is (= :unknown (:valid? (checker/check chk {:bucket "fixture"} (mk-history [good-poll restart failed-post verify-op]) {}))))
         (is (= :unknown (:valid? (checker/check chk {:bucket "fixture"} (mk-history [restart good-poll verify-op]) {}))))
+        (let [empty-res (checker/check chk {:bucket "fixture"} (mk-history [empty-poll restart empty-poll verify-op]) {})]
+          (is (= :unknown (:valid? empty-res)) (pr-str empty-res))
+          (is (some #{:triad-usage-polls} (:missing-evidence empty-res)))
+          (is (some #{:pre-reset-triad-usage-poll} (:missing-evidence empty-res)))
+          (is (some #{:post-reset-triad-usage-poll} (:missing-evidence empty-res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence empty-res))))
+        (let [obs-only-res (checker/check chk {:bucket "fixture"} (mk-history [observed-poll restart observed-poll verify-op]) {})]
+          (is (= :unknown (:valid? obs-only-res)) (pr-str obs-only-res))
+          (is (empty? (:errors obs-only-res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence obs-only-res))))
+        (let [empty-info-res (checker/check chk {:bucket "fixture"} (mk-history [observed-poll restart certified-empty-info verify-op]) {})]
+          (is (= :unknown (:valid? empty-info-res)) (pr-str empty-info-res))
+          (is (empty? (:errors empty-info-res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence empty-info-res))))
+        (is (true? (:valid? (checker/check chk {:bucket "fixture"}
+                                           (mk-history [unmeasured-poll observed-poll restart observed-poll good-poll verify-op]) {})))
+            "target legitimately starting unmeasured then converging to error-free measured triad must pass")
         (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [good-poll restart good-poll verify-op]) {}))))))
+
+    (testing ":scanner-usage-poll rejects empty-but-2xx /info objects:{} usage:{} in default mode"
+      (let [{:keys [client]} ((sw/scanner-workloads :scanner-usage-convergence) {:bucket "fixture"})
+            c (assoc client :node "n1" :state (atom {}))]
+        (with-redefs [admin/admin-request!
+                      (fn [{:keys [path]}]
+                        (cond
+                          (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                          {:status 200 :body "{\"buckets_usage\":{}}"}
+
+                          (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                          {:status 200 :body "{\"buckets\":[]}"}
+
+                          (= path "/rustfs/admin/v3/info")
+                          {:status 200 :body "{\"objects\":{},\"usage\":{}}"}
+
+                          :else {:status 200 :body "{}"}))]
+          (let [op (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll})
+                res (checker/check chk {:bucket "fixture"} (mk-history [op verify-op]) {})]
+            (is (= :fail (:type op)))
+            (is (= :unknown (:valid? res)))
+            (is (some #{:triad-usage-polls} (:missing-evidence res)))
+            (is (some #{:measured-triad-usage-poll} (:missing-evidence res)))))))
 
     (testing "passes when non-quiescent observed_usage survives live scan_progress resets and promotes to certified"
       (let [ops [(triad-poll {:buckets-usage {} :unmeasured-buckets ["fixture"] :buckets-count 1}
@@ -641,8 +698,11 @@
                           (= :accountinfo (:surface %))
                           (= :missing (:initial-scan %)))
                     (:errors res))))
-        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [single-missing-initial-scan-err verify-op]) {})))
-            "missing initial_scan must not be treated as certified")))
+        (let [res (checker/check chk {:bucket "fixture"} (mk-history [single-missing-initial-scan-err verify-op]) {})]
+          (is (= :unknown (:valid? res))
+              "missing initial_scan must not be treated as certified or complete triad evidence")
+          (is (empty? (:errors res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence res))))))
 
     (testing "tracks datausageinfo and accountinfo independently without cross-endpoint masking"
       (let [certified-poll (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 8 80 2)}
@@ -695,6 +755,10 @@
                                            :buckets-count 1}
                                           [(dissoc (acct-cert "fixture" 8 80 1000 "completed") "size")]
                                           {:objects {"count" 8} :usage {"size" 80}})
+            certified-control-poll (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 8 80 2)}
+                                                :buckets-count 1}
+                                               [(acct-cert "fixture" 8 80 1000 "completed")]
+                                               {:objects {"count" 8} :usage {"size" 80}})
             new-incarnation (triad-poll {:buckets-usage {}
                                          :unmeasured-buckets ["fixture"]
                                          :buckets-count 1}
@@ -704,8 +768,8 @@
                                         {:objects {"error" "data usage snapshot unavailable"}
                                          :usage {"error" "data usage snapshot unavailable"}})
             new-incarnation (assoc-in new-incarnation [:value :bucket-incarnation] "inc-2")]
-        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [observed-poll restart observed-poll verify-op]) {})))
-            "valid observed-only control survives restart")
+        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [observed-poll restart observed-poll certified-control-poll verify-op]) {})))
+            "valid observed-only control survives restart and reaches measured triad")
         (doseq [[label bad-poll surface] [["only accountinfo regressed" only-acct-regressed :accountinfo]
                                           ["accountinfo regressed with info 503" acct-regressed-info-503 :accountinfo]
                                           ["datausageinfo missing certificate" du-missing-cert :datausageinfo]
@@ -751,13 +815,26 @@
                                            (acct-cert "other" 2 20 1000 "completed")]
                                           {:objects {"error" "data usage snapshot unavailable"}
                                            :usage {"size" 70}})
+            final-both-certified (triad-poll {:buckets-usage {"fixture" (du-cert "fixture" 5 50 3)
+                                                              "other" (du-cert "other" 2 20 3)}
+                                              :buckets-count 2}
+                                             [(acct-cert "fixture" 5 50 1100 "completed")
+                                              (acct-cert "other" 2 20 1100 "completed")]
+                                             {:objects {"count" 7} :usage {"size" 70}})
             certified-usage-err (assoc-in certified-obj-err [:value :server-info]
                                           {:objects {"count" 7}
                                            :usage {"error" "data usage snapshot unavailable"}})]
-        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [observed-only-poll verify-op]) {})))
-            "uncertified observed buckets keep /info fail-closed under #10828")
-        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [du-only-certified verify-op]) {})))
-            "accountinfo row missing state/size/timestamp must not union with datausageinfo to claim complete coverage")
+        (is (true? (:valid? (checker/check chk {:bucket "fixture"} (mk-history [observed-only-poll final-both-certified verify-op]) {})))
+            "uncertified observed buckets keep /info fail-closed under #10828 before converging")
+        (let [res (checker/check chk {:bucket "fixture"} (mk-history [observed-only-poll verify-op]) {})]
+          (is (= :unknown (:valid? res)))
+          (is (empty? (:errors res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence res))))
+        (let [res (checker/check chk {:bucket "fixture"} (mk-history [du-only-certified verify-op]) {})]
+          (is (= :unknown (:valid? res))
+              "accountinfo row missing state/size/timestamp must not union with datausageinfo to claim complete coverage")
+          (is (empty? (:errors res)))
+          (is (some #{:measured-triad-usage-poll} (:missing-evidence res))))
         (doseq [bad-poll [certified-obj-err certified-usage-err]]
           (let [res (checker/check chk {:bucket "fixture"} (mk-history [bad-poll verify-op]) {})]
             (is (false? (:valid? res)))

@@ -251,6 +251,26 @@
         (contains? raw-si :info) (:info raw-si)
         :else raw-si))))
 
+(defn- info-section-valid?
+  [section count-key]
+  (and (map? section)
+       (let [err (map-field section "error" :error)
+             val (map-field section count-key (keyword count-key))]
+         (or (and (nil? err) (non-neg-int? val))
+             (and (string? err) (not (str/blank? err)))))))
+
+(defn- info-measured-ok?
+  [v]
+  (let [si (unwrap-server-info v)
+        objs (when (map? si) (map-field si "objects" :objects))
+        usg (when (map? si) (map-field si "usage" :usage))]
+    (and (map? objs)
+         (map? usg)
+         (nil? (map-field objs "error" :error))
+         (nil? (map-field usg "error" :error))
+         (non-neg-int? (map-field objs "count" :count))
+         (non-neg-int? (map-field usg "size" :size)))))
+
 (defn- info-usage-unavailable?
   [v]
   (let [si (unwrap-server-info v)
@@ -301,8 +321,8 @@
         si (unwrap-server-info v)
         info-ok? (and (http-2xx? (:server-info-status v))
                       (map? si)
-                      (map? (map-field si "objects" :objects))
-                      (map? (map-field si "usage" :usage)))]
+                      (info-section-valid? (map-field si "objects" :objects) "count")
+                      (info-section-valid? (map-field si "usage" :usage) "size"))]
     {:du-ok? du-ok?
      :acct-ok? acct-ok?
      :info-ok? info-ok?
@@ -313,6 +333,11 @@
      :initial-scan-progress initial-scan-progress
      :unmeasured-buckets unmeasured-buckets
      :acct-bucket-map acct-bucket-map}))
+
+(defn- bucket-view-evidenced?
+  [bv]
+  (and (or (:du-certified? bv) (:du-observed? bv))
+       (or (:acct-certified? bv) (:acct-observed? bv))))
 
 (defn- poll-triad-view
   [v test]
@@ -371,10 +396,18 @@
                                                 :account-usage-snapshot-converged
                                                 :account_usage_snapshot_converged))
         pending-observation? (or (boolean (seq observed-buckets))
-                                 (boolean (some :acct-observed? (vals bucket-views)))
+                                 (boolean (some (fn [b]
+                                                  (let [acct-row (when acct-ok?
+                                                                   (resolve-surface-row v :account-bucket acct-bucket-map b target-bucket acct-certified-row?))]
+                                                    (some? (map-field acct-row "observed_usage" :observed_usage :observed-usage))))
+                                                visible-set))
                                  (false? du-complete-entry)
                                  (false? du-converged-entry)
                                  (false? acct-converged-entry))
+        target-evidenced? (and triad-ok?
+                               (if target-bucket
+                                 (boolean (some-> (get bucket-views target-bucket) bucket-view-evidenced?))
+                                 (boolean (some bucket-view-evidenced? (vals bucket-views)))))
         ;; Strict /rustfs/admin/v3/info only serves certified/carried totals once
         ;; BOTH datausageinfo and accountinfo independently certify/carry every
         ;; visible bucket and no uncertified observation projection or incomplete
@@ -387,11 +420,15 @@
              (every? acct-cert-set visible-set)
              (or (not (number? buckets-count))
                  (and (>= (count du-cert-set) (long buckets-count))
-                      (>= (count acct-cert-set) (long buckets-count)))))]
+                      (>= (count acct-cert-set) (long buckets-count)))))
+        measured-triad? (and complete-certified-coverage?
+                             (info-measured-ok? v))]
     {:du-ok? du-ok?
      :acct-ok? acct-ok?
      :info-ok? info-ok?
      :triad-ok? triad-ok?
+     :target-evidenced? (boolean target-evidenced?)
+     :measured-triad? (boolean measured-triad?)
      :bucket-views bucket-views
      :complete-coverage? (boolean complete-certified-coverage?)
      :info-unavailable? (and info-ok? (info-usage-unavailable? v))}))
@@ -433,22 +470,25 @@
   "Validate rustfs#10810 User-Facing API Triad completeness and invariants across
   `:scanner-usage-poll` operations.
 
-  In default (triad) mode, requires at least one valid 2xx triad poll overall,
-  and when restart/reset ops appear in `history`, requires valid triad polls
-  both before the first reset and after the last reset. Legacy data-usage-only
-  histories are exempted only when `:legacy-usage-poll? true` is set on `test`."
+  In default (triad) mode, empty-but-2xx responses never satisfy evidence gates:
+  requires valid 2xx triad polls with actual target-bucket observation or
+  certification on BOTH `datausageinfo` and `accountinfo` (both before the first
+  reset and after the last reset when restart/reset ops appear in `history`),
+  plus an eventual error-free numeric measured triad once coverage completes
+  (after the last reset when resets exist). Legacy data-usage-only histories are
+  exempted only when `:legacy-usage-poll? true` is set on `test`."
   [test history legacy-mode?]
   (let [indexed (vec (map-indexed (fn [pos op] {:pos pos :op op}) history))
         reset-positions (keep (fn [{:keys [pos op]}]
                                 (when (contains? usage-reset-ops (:f op)) pos))
                               indexed)
         poll-entries (filter (fn [{:keys [op]}] (= :scanner-usage-poll (:f op))) indexed)
-        {:keys [errors valid-triad-positions]}
+        {:keys [errors target-evidence-positions measured-triad-positions]}
         (reduce
-         (fn [{:keys [seen errors valid-triad-positions]} {:keys [pos op]}]
+         (fn [{:keys [seen errors target-evidence-positions measured-triad-positions]} {:keys [pos op]}]
            (let [v (:value op)]
              (if (map? v)
-               (let [{:keys [du-ok? acct-ok? triad-ok? bucket-views
+               (let [{:keys [du-ok? acct-ok? target-evidenced? measured-triad? bucket-views
                              complete-coverage? info-unavailable?]} (poll-triad-view v test)
                      [next-seen next-errors]
                      (reduce-kv
@@ -473,25 +513,40 @@
                                    (and complete-coverage? info-unavailable?)
                                    (conj {:type :server-info-usage-unavailable-after-complete-coverage
                                           :poll-index (:index op)}))
-                     next-valid (if (and (= :ok (:type op)) triad-ok?)
-                                  (conj valid-triad-positions pos)
-                                  valid-triad-positions)]
-                 {:seen next-seen :errors next-errors :valid-triad-positions next-valid})
-               {:seen seen :errors errors :valid-triad-positions valid-triad-positions})))
-         {:seen {} :errors [] :valid-triad-positions []}
+                     ok-op? (= :ok (:type op))
+                     next-target-ev (if (and ok-op? target-evidenced?)
+                                      (conj target-evidence-positions pos)
+                                      target-evidence-positions)
+                     next-measured (if (and ok-op? measured-triad?)
+                                     (conj measured-triad-positions pos)
+                                     measured-triad-positions)]
+                 {:seen next-seen
+                  :errors next-errors
+                  :target-evidence-positions next-target-ev
+                  :measured-triad-positions next-measured})
+               {:seen seen
+                :errors errors
+                :target-evidence-positions target-evidence-positions
+                :measured-triad-positions measured-triad-positions})))
+         {:seen {} :errors [] :target-evidence-positions [] :measured-triad-positions []}
          poll-entries)
         missing (when-not legacy-mode?
                   (cond-> []
-                    (empty? valid-triad-positions)
+                    (empty? target-evidence-positions)
                     (conj :triad-usage-polls)
 
                     (and (seq reset-positions)
-                         (not-any? #(< % (first reset-positions)) valid-triad-positions))
+                         (not-any? #(< % (first reset-positions)) target-evidence-positions))
                     (conj :pre-reset-triad-usage-poll)
 
                     (and (seq reset-positions)
-                         (not-any? #(> % (last reset-positions)) valid-triad-positions))
-                    (conj :post-reset-triad-usage-poll)))]
+                         (not-any? #(> % (last reset-positions)) target-evidence-positions))
+                    (conj :post-reset-triad-usage-poll)
+
+                    (if (seq reset-positions)
+                      (not-any? #(> % (last reset-positions)) measured-triad-positions)
+                      (empty? measured-triad-positions))
+                    (conj :measured-triad-usage-poll)))]
     {:errors errors
      :missing-evidence (vec missing)}))
 

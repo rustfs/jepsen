@@ -174,13 +174,21 @@
   (and (map? doc)
        (sequential? (get doc "buckets"))))
 
+(defn- info-section-valid?
+  [section count-key]
+  (and (map? section)
+       (let [err (get section "error")
+             val (get section count-key)]
+         (or (and (nil? err) (number? val) (not (neg? val)) (== val (bigint val)))
+             (and (string? err) (not (str/blank? err)))))))
+
 (defn- valid-server-info-doc?
   [doc]
   (when (map? doc)
     (let [body (if (contains? doc "info") (get doc "info") doc)]
       (and (map? body)
-           (map? (get body "objects"))
-           (map? (get body "usage"))))))
+           (info-section-valid? (get body "objects") "count")
+           (info-section-valid? (get body "usage") "size")))))
 
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
