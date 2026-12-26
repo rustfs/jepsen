@@ -792,11 +792,16 @@
               (seq quiet-errors)
               (into quiet-errors))
             base-verdict (verdict :scanner-usage-verify final-op v errors)
-            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing))]
+            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing))
+            fence-mode (cond
+                         legacy-mode? :legacy-usage-poll
+                         allow-unincarnated-acct? :account-info-unincarnated-compat
+                         :else :strict-two-sided)]
         {:valid? (cond
                    (seq errors) false
                    (seq missing) :unknown
                    :else (:valid? base-verdict))
+         :incarnation-fence-mode fence-mode
          :missing-evidence missing
          :errors errors}))))
 

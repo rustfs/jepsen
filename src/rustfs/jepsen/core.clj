@@ -215,6 +215,10 @@
    [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
     :default false]
 
+   [nil "--allow-unincarnated-account-info" "Allow AccountInfo?view=snapshot rows that omit bucket_incarnation (numeric + certificate-timestamp convergence mode for RustFS BucketAccessInfo wire schemas without bucket_incarnation; DataUsageInfo bucket_incarnation and populated AccountInfo incarnation equality remain required)."
+    :id :allow-unincarnated-account-info?
+    :default false]
+
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 

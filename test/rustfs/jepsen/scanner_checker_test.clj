@@ -2,11 +2,15 @@
   "Positive and negative unit tests for all 7 issue-driven RustFS Scanner Jepsen
   checkers, proving each catches real `rustfs/rustfs` failure regressions."
   (:require [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
+            [jepsen.checker.timeline :as timeline]
+            [jepsen.cli :as jcli]
             [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as core-checker]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.scanner-checkers :as sc]
             [rustfs.jepsen.scanner-workloads :as sw]
@@ -1158,3 +1162,116 @@
           (is (true? (:valid? straddled-res)) (pr-str straddled-res))
           (is (false? (:valid? bug-res)) (pr-str bug-res))
           (is (some #(= :server-info-usage-unavailable-after-complete-coverage (:type %)) (:errors bug-res))))))))
+
+(deftest scanner-usage-convergence-cli-incarnation-flag-test
+  (testing "CLI --allow-unincarnated-account-info is default-off and propagates through rustfs-test and all-tests"
+    (with-redefs [timeline/html (fn [& _] checker/unbridled-optimism)
+                  checker/perf (fn [& _] checker/unbridled-optimism)]
+      (let [single-cmd (get (jcli/single-test-cmd {:test-fn core/rustfs-test :opt-spec core/cli-opts}) "test")
+            all-cmd (get (jcli/test-all-cmd {:tests-fn core/all-tests :opt-spec core/cli-opts}) "test-all")
+            parse-cmd (fn [{:keys [opt-spec opt-fn]} args]
+                        (let [parsed (tools-cli/parse-opts args opt-spec)
+                              {:keys [options errors]} ((or opt-fn identity) parsed)]
+                          (is (empty? errors) (pr-str errors))
+                          options))
+            default-test (core/rustfs-test (parse-cmd single-cmd ["-w" "scanner-usage-convergence" "--topology" "1x4" "--bucket" "fixture" "--time-limit" "5"]))
+            compat-test (core/rustfs-test (parse-cmd single-cmd ["-w" "scanner-usage-convergence" "--topology" "1x4" "--bucket" "fixture" "--time-limit" "5"
+                                                                 "--allow-unincarnated-account-info"]))
+            suite-tests (vec (core/all-tests (parse-cmd all-cmd ["--suite" "scanner" "--topology" "4x4" "--bucket" "fixture" "--time-limit" "5"
+                                                                 "--allow-unincarnated-account-info"])))
+            suite-usage-test (some #(when (= "rustfs-4x4-scanner-usage-convergence" (:name %)) %) suite-tests)
+          poll-op {:process 0 :type :ok :f :scanner-usage-poll
+                   :value {:bucket "fixture"
+                           :data-usage-status 200
+                           :account-info-status 200
+                           :server-info-status 200
+                           :bucket-usage {"usage_value_state" "certified"
+                                          "objects_count" 6
+                                          "size" 60
+                                          "bucket_incarnation" "inc-1"
+                                          "usage_certification" {"epoch" 1 "cycle" 3}}
+                           :account-bucket {"name" "fixture"
+                                            "initial_scan" false
+                                            "usage_value_state" "certified"
+                                            "objects" 6
+                                            "size" 60
+                                            "usage_updated_at" 1798252385000}
+                           :account-buckets [{"name" "fixture"
+                                              "initial_scan" false
+                                              "usage_value_state" "certified"
+                                              "objects" 6
+                                              "size" 60
+                                              "usage_updated_at" 1798252385000}]
+                           :data-usage {:buckets-usage {"fixture" {"usage_value_state" "certified"
+                                                                   "objects_count" 6
+                                                                   "size" 60
+                                                                   "bucket_incarnation" "inc-1"
+                                                                   "usage_certification" {"epoch" 1 "cycle" 3}}}
+                                        :usage-snapshot-complete true
+                                        :usage-snapshot-converged true
+                                        :buckets-count 1}
+                           :server-info {:objects {"count" 6 "error" nil}
+                                         :usage {"size" 60 "error" nil}}}}
+          uninc-verify {:process 0 :type :ok :f :scanner-usage-verify
+                        :value {:usage-state :certified
+                                :expected-objects 6
+                                :expected-bytes 60
+                                :observed-objects 6
+                                :observed-bytes 60
+                                :certified-at-ms 1798252385000
+                                :bucket-incarnation "inc-1"
+                                :data-usage-total-objects 6
+                                :data-usage-total-bytes 60
+                                :account-info-status 200
+                                :account-bucket {"name" "fixture"
+                                                 "initial_scan" false
+                                                 "usage_value_state" "certified"
+                                                 "objects" 6
+                                                 "size" 60
+                                                 "usage_updated_at" 1798252385000}
+                                :account-objects 6
+                                :account-bytes 60
+                                :server-info-status 200
+                                :server-info {:buckets {"count" 1 "error" nil}
+                                              :objects {"count" 6 "error" nil}
+                                              :usage {"size" 60 "error" nil}}
+                                :server-info-objects 6
+                                :server-info-bytes 60
+                                :bucket-failure-debt 0
+                                :readonly-tmp-restore-ok? true
+                                :legacy-floor-self-healed? true
+                                :ilm-decrement-reflected? true
+                                :certified-bucket-quota-503s 0}}
+          mismatch-verify (assoc-in uninc-verify [:value :account-bucket "bucket_incarnation"] "inc-other")
+          no-du-inc-verify (update uninc-verify :value dissoc :bucket-incarnation)
+          run-workload-chk (fn [t vop]
+                             (:workload (checker/check (:checker t) t (mk-history [poll-op vop]) {})))]
+      (is (false? (:allow-unincarnated-account-info? default-test)))
+      (is (true? (:allow-unincarnated-account-info? compat-test)))
+      (is (some? suite-usage-test))
+      (is (true? (:allow-unincarnated-account-info? suite-usage-test)))
+
+      ;; 1. Default strict CLI returns :unknown when AccountInfo omits bucket_incarnation
+      (let [strict-res (run-workload-chk default-test uninc-verify)]
+        (is (= :unknown (:valid? strict-res)) (pr-str strict-res))
+        (is (= :strict-two-sided (:incarnation-fence-mode strict-res)))
+        (is (some #{:quiet-verify-account-info-incarnation} (:missing-evidence strict-res))))
+
+      ;; 2. Explicit --allow-unincarnated-account-info passes numeric/certificate convergence (single & test-all)
+      (doseq [t [compat-test suite-usage-test]]
+        (let [compat-res (run-workload-chk t uninc-verify)]
+          (is (true? (:valid? compat-res)) (pr-str compat-res))
+          (is (= :account-info-unincarnated-compat (:incarnation-fence-mode compat-res)))
+          (is (empty? (:missing-evidence compat-res)))
+          (is (empty? (:errors compat-res)))))
+
+      ;; 3. Populated mismatched AccountInfo incarnation is still rejected with --allow-unincarnated-account-info
+      (let [mismatch-res (run-workload-chk compat-test mismatch-verify)]
+        (is (false? (:valid? mismatch-res)) (pr-str mismatch-res))
+        (is (= :account-info-unincarnated-compat (:incarnation-fence-mode mismatch-res)))
+        (is (some #(= :quiet-verify-account-info-incarnation-mismatch (:type %)) (:errors mismatch-res))))
+
+      ;; 4. Deleting DataUsageInfo :bucket-incarnation still returns :unknown with --allow-unincarnated-account-info
+      (let [no-du-res (run-workload-chk compat-test no-du-inc-verify)]
+        (is (= :unknown (:valid? no-du-res)) (pr-str no-du-res))
+        (is (some #{:quiet-verify-data-usage-incarnation} (:missing-evidence no-du-res))))))))

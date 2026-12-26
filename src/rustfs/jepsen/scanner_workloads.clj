@@ -908,6 +908,11 @@
                                (get doc "objects_total_size"))
               certified-at-ms (timestamp->ms (:certified-at measured))
               bucket-inc (non-blank-str (:bucket-incarnation measured))
+              fence-mode (cond
+                           (true? (:legacy-usage-poll? test)) :legacy-usage-poll
+                           (or (true? (:allow-unincarnated-account-info? test))
+                               (true? (:legacy-account-info-incarnation? test))) :account-info-unincarnated-compat
+                           :else :strict-two-sided)
               readonly-restore-ok? (when (and (map? freshness)
                                               (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
@@ -931,7 +936,9 @@
                           (if (and post-q-resp (= 503 (:status post-q-resp))) 1 0))
               quota-503-count (when (pos? eff-probes) eff-503s)]
           (assoc op :type :ok :value
-                 (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)}
+                 (cond-> (merge {:admin-status (:status resp)
+                                 :admin-unavailable? (nil? measured)
+                                 :incarnation-fence-mode fence-mode}
                                 (dissoc measured :certified-at)
                                 quiet-triad)
                    (number? dirty) (assoc :bucket-failure-debt dirty)
