@@ -550,15 +550,126 @@
     {:errors errors
      :missing-evidence (vec missing)}))
 
+(defn- quiet-triad-verify-analysis
+  "Verify numeric convergence across `datausageinfo`, `accountinfo`, and
+  `/rustfs/admin/v3/info` on the quiet, post-fence `:scanner-usage-verify` op.
+  Synchronous equality is intentionally NOT enforced during active writes in
+  `:scanner-usage-poll`."
+  [raw-v legacy-mode?]
+  (if-not (map? raw-v)
+    {:errors [] :missing-evidence []}
+    (let [expected-objs (:expected-objects raw-v)
+          expected-bytes (:expected-bytes raw-v)
+          observed-bytes (:observed-bytes raw-v)
+          du-total-objs (:data-usage-total-objects raw-v)
+          du-total-bytes (:data-usage-total-bytes raw-v)
+          acct-status (:account-info-status raw-v)
+          acct-bkt (:account-bucket raw-v)
+          acct-objs (if (contains? raw-v :account-objects)
+                      (:account-objects raw-v)
+                      (map-field acct-bkt "objects" :objects "objects_count" :objects_count :objects-count))
+          acct-bytes (if (contains? raw-v :account-bytes)
+                       (:account-bytes raw-v)
+                       (map-field acct-bkt "size" :size))
+          si-status (:server-info-status raw-v)
+          si (unwrap-server-info raw-v)
+          si-raw-objs (when (map? si) (map-field (map-field si "objects" :objects) "count" :count))
+          si-raw-bytes (when (map? si) (map-field (map-field si "usage" :usage) "size" :size))
+          si-objs (if (contains? raw-v :server-info-objects)
+                    (:server-info-objects raw-v)
+                    (when (info-measured-ok? raw-v) si-raw-objs))
+          si-bytes (if (contains? raw-v :server-info-bytes)
+                     (:server-info-bytes raw-v)
+                     (when (info-measured-ok? raw-v) si-raw-bytes))
+          acct-ok? (and (http-2xx? acct-status)
+                        (map? acct-bkt)
+                        (non-neg-int? acct-objs)
+                        (non-neg-int? acct-bytes))
+          si-ok? (and (http-2xx? si-status)
+                      (info-measured-ok? raw-v)
+                      (non-neg-int? si-objs)
+                      (non-neg-int? si-bytes)
+                      (== si-objs si-raw-objs)
+                      (== si-bytes si-raw-bytes))
+          errors
+          (cond-> []
+            (and (= :certified (:usage-state raw-v))
+                 (non-neg-int? expected-bytes)
+                 (non-neg-int? observed-bytes)
+                 (not (== expected-bytes observed-bytes)))
+            (conj {:type :usage-bytes-mismatch
+                   :expected expected-bytes
+                   :observed observed-bytes})
+
+            (or (and (non-neg-int? du-total-objs) (non-neg-int? expected-objs)
+                     (< du-total-objs expected-objs))
+                (and (non-neg-int? du-total-bytes) (non-neg-int? expected-bytes)
+                     (< du-total-bytes expected-bytes)))
+            (conj {:type :quiet-verify-data-usage-totals-mismatch
+                   :data-usage-total-objects du-total-objs
+                   :data-usage-total-bytes du-total-bytes
+                   :expected-objects expected-objs
+                   :expected-bytes expected-bytes})
+
+            (and (http-2xx? acct-status) (map? acct-bkt) (not (acct-certified-row? acct-bkt)))
+            (conj {:type :quiet-verify-account-info-not-certified
+                   :account-bucket acct-bkt})
+
+            (and (http-2xx? acct-status)
+                 (or (and (non-neg-int? acct-objs) (non-neg-int? expected-objs)
+                          (not (== acct-objs expected-objs)))
+                     (and (non-neg-int? acct-bytes) (non-neg-int? expected-bytes)
+                          (not (== acct-bytes expected-bytes)))))
+            (conj {:type :quiet-verify-account-info-mismatch
+                   :expected-objects expected-objs
+                   :account-objects acct-objs
+                   :expected-bytes expected-bytes
+                   :account-bytes acct-bytes})
+
+            (and (http-2xx? si-status) (map? si) (info-usage-unavailable? raw-v))
+            (conj {:type :quiet-verify-server-info-unavailable})
+
+            (and (http-2xx? si-status)
+                 (map? si)
+                 (not (info-usage-unavailable? raw-v))
+                 (or (and (non-neg-int? si-objs) (non-neg-int? si-raw-objs) (not (== si-objs si-raw-objs)))
+                     (and (non-neg-int? si-bytes) (non-neg-int? si-raw-bytes) (not (== si-bytes si-raw-bytes)))
+                     (and (non-neg-int? si-objs) (non-neg-int? du-total-objs) (not (== si-objs du-total-objs)))
+                     (and (non-neg-int? si-bytes) (non-neg-int? du-total-bytes) (not (== si-bytes du-total-bytes)))
+                     (and (non-neg-int? si-objs) (non-neg-int? expected-objs) (< si-objs expected-objs))
+                     (and (non-neg-int? si-bytes) (non-neg-int? expected-bytes) (< si-bytes expected-bytes))))
+            (conj {:type :quiet-verify-server-info-mismatch
+                   :server-info-objects si-objs
+                   :server-info-bytes si-bytes
+                   :data-usage-total-objects du-total-objs
+                   :data-usage-total-bytes du-total-bytes
+                   :expected-objects expected-objs
+                   :expected-bytes expected-bytes}))
+          missing (when-not legacy-mode?
+                    (cond-> []
+                      (not (and (non-neg-int? du-total-objs) (non-neg-int? du-total-bytes)))
+                      (conj :quiet-verify-data-usage-totals)
+
+                      (not acct-ok?)
+                      (conj :quiet-verify-account-info)
+
+                      (not si-ok?)
+                      (conj :quiet-verify-server-info)))]
+      {:errors errors
+       :missing-evidence (vec missing)})))
+
 (defn scanner-usage-convergence-checker
   []
   (reify checker/Checker
     (check [_ test history _opts]
       (let [final-op (last-verification history :scanner-usage-verify)
+            raw-v (when (= :ok (:type final-op)) (:value final-op))
             v (when (= :ok (:type final-op)) (measured final-op))
             legacy-mode? (true? (:legacy-usage-poll? test))
             {poll-errors :errors poll-missing :missing-evidence}
             (usage-poll-analysis test history legacy-mode?)
+            {quiet-errors :errors quiet-missing :missing-evidence}
+            (quiet-triad-verify-analysis raw-v legacy-mode?)
             errors
             (cond-> (vec poll-errors)
               (#{:usage-not-durable :partial} (:usage-state v))
@@ -581,9 +692,12 @@
               (conj {:type :usage-did-not-decrement-after-ilm-expiry})
 
               (and v (pos? (or (:certified-bucket-quota-503s v) 0)))
-              (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)}))
+              (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)})
+
+              (seq quiet-errors)
+              (into quiet-errors))
             base-verdict (verdict :scanner-usage-verify final-op v errors)
-            missing (into [] (concat (:missing-evidence base-verdict) poll-missing))]
+            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing))]
         {:valid? (cond
                    (seq errors) false
                    (seq missing) :unknown

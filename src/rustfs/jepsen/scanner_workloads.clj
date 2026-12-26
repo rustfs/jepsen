@@ -138,7 +138,8 @@
                (number? epoch) (number? cycle) (number? observed)
                (== epoch (:epoch fence)) (> cycle (:cycle fence)))
       (cond-> {:usage-state :certified :observed-objects observed}
-        (number? obs-bytes) (assoc :observed-bytes obs-bytes)))))
+        (number? obs-bytes) (assoc :observed-bytes obs-bytes)
+        (some? (get certificate "certified_at")) (assoc :certified-at (get certificate "certified_at"))))))
 
 (defn- checked-version [conn bucket {:keys [key version-id sha256]}]
   (when (and version-id sha256)
@@ -174,12 +175,27 @@
   (and (map? doc)
        (sequential? (get doc "buckets"))))
 
+(defn- non-neg-int-val?
+  [x]
+  (and (number? x) (not (neg? x)) (== x (bigint x))))
+
+(defn- timestamp->ms
+  [ts]
+  (cond
+    (number? ts) (long ts)
+    (and (map? ts)
+         (non-neg-int-val? (get ts "secs_since_epoch"))
+         (non-neg-int-val? (get ts "nanos_since_epoch")))
+    (+ (* (long (get ts "secs_since_epoch")) 1000)
+       (quot (long (get ts "nanos_since_epoch")) 1000000))
+    :else nil))
+
 (defn- info-section-valid?
   [section count-key]
   (and (map? section)
        (let [err (get section "error")
              val (get section count-key)]
-         (or (and (nil? err) (number? val) (not (neg? val)) (== val (bigint val)))
+         (or (and (nil? err) (non-neg-int-val? val))
              (and (string? err) (not (str/blank? err)))))))
 
 (defn- valid-server-info-doc?
@@ -189,6 +205,74 @@
       (and (map? body)
            (info-section-valid? (get body "objects") "count")
            (info-section-valid? (get body "usage") "size")))))
+
+(defn- fetch-quiet-triad-surfaces
+  "After a certified `datausageinfo` snapshot arrives in the quiet verify phase,
+  fetch `accountinfo?view=snapshot` and `/info` with bounded retries so transient
+  publication straddling settles before checking three-surface numeric equality."
+  [http test endpoint bucket expected-live expected-bytes du-total-objs du-total-bytes]
+  (let [live? (boolean (seq (:nodes test)))
+        deadline (+ (System/currentTimeMillis)
+                    (* 1000 (long (if live? (:quiet-triad-wait-sec test 10) 0))))]
+    (loop []
+      (let [acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+            acct-doc (admin/response-json acct-resp)
+            info-resp (probe-admin http test endpoint (:info admin/paths))
+            info-doc (admin/response-json info-resp)
+            acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
+            acct-bucket (when acct-ok?
+                          (some #(when (and (map? %) (= bucket (get % "name"))) %)
+                                (get acct-doc "buckets")))
+            acct-state (some-> (get acct-bucket "usage_value_state") str str/lower-case)
+            acct-objs (when (non-neg-int-val? (get acct-bucket "objects"))
+                        (get acct-bucket "objects"))
+            acct-bytes (when (non-neg-int-val? (get acct-bucket "size"))
+                         (get acct-bucket "size"))
+            acct-settled? (and acct-ok?
+                               (map? acct-bucket)
+                               (false? (get acct-bucket "initial_scan"))
+                               (contains? #{"certified" "carried"} acct-state)
+                               (non-neg-int-val? acct-objs)
+                               (non-neg-int-val? acct-bytes)
+                               (or (nil? expected-live) (== acct-objs expected-live))
+                               (or (nil? expected-bytes) (== acct-bytes expected-bytes)))
+            info-ok? (and (http-2xx? (:status info-resp)) (boolean (valid-server-info-doc? info-doc)))
+            info-body (when (map? info-doc)
+                        (if (contains? info-doc "info") (get info-doc "info") info-doc))
+            info-objs (when (and info-ok?
+                                 (nil? (get-in info-body ["objects" "error"]))
+                                 (non-neg-int-val? (get-in info-body ["objects" "count"])))
+                        (get-in info-body ["objects" "count"]))
+            info-bytes (when (and info-ok?
+                                  (nil? (get-in info-body ["usage" "error"]))
+                                  (non-neg-int-val? (get-in info-body ["usage" "size"])))
+                         (get-in info-body ["usage" "size"]))
+            info-settled? (and info-ok?
+                               (non-neg-int-val? info-objs)
+                               (non-neg-int-val? info-bytes)
+                               (or (nil? du-total-objs) (== info-objs du-total-objs))
+                               (or (nil? du-total-bytes) (== info-bytes du-total-bytes))
+                               (or (nil? expected-live) (>= info-objs expected-live))
+                               (or (nil? expected-bytes) (>= info-bytes expected-bytes)))
+            server-info (when (map? info-body)
+                          (cond-> {}
+                            (map? (get info-body "buckets")) (assoc :buckets (get info-body "buckets"))
+                            (map? (get info-body "objects")) (assoc :objects (get info-body "objects"))
+                            (map? (get info-body "usage")) (assoc :usage (get info-body "usage"))))]
+        (if (or (and acct-settled? info-settled?)
+                (not live?)
+                (>= (System/currentTimeMillis) deadline))
+          (cond-> {:account-info-status (:status acct-resp)
+                   :server-info-status (:status info-resp)}
+            (map? acct-bucket) (assoc :account-bucket acct-bucket)
+            (non-neg-int-val? acct-objs) (assoc :account-objects acct-objs)
+            (non-neg-int-val? acct-bytes) (assoc :account-bytes acct-bytes)
+            (map? server-info) (assoc :server-info server-info)
+            (non-neg-int-val? info-objs) (assoc :server-info-objects info-objs)
+            (non-neg-int-val? info-bytes) (assoc :server-info-bytes info-bytes))
+          (do
+            (Thread/sleep 500)
+            (recur)))))))
 
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
@@ -732,8 +816,23 @@
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
               ;; LIST is an independent namespace observation.
-              visible (try (into #{} (map :key) (s3/list-objects! conn bucket)) (catch Exception _ nil))
+              listed (try (s3/list-objects! conn bucket) (catch Exception _ nil))
+              visible (when (some? listed) (into #{} (map :key) listed))
               expected-live (when (some? visible) (count visible))
+              expected-bytes (when (some? listed)
+                               (cond
+                                 (empty? listed) 0
+                                 (every? #(non-neg-int-val? (:size %)) listed)
+                                 (reduce + 0 (map #(long (:size %)) listed))))
+              du-total-objs (when (non-neg-int-val? (get doc "objects_total_count"))
+                              (get doc "objects_total_count"))
+              du-total-bytes (when (non-neg-int-val? (get doc "objects_total_size"))
+                               (get doc "objects_total_size"))
+              certified-at-ms (timestamp->ms (:certified-at measured))
+              quiet-triad (when measured
+                            (fetch-quiet-triad-surfaces http test endpoint bucket
+                                                        expected-live expected-bytes
+                                                        du-total-objs du-total-bytes))
               readonly-restore-ok? (when (and (map? freshness)
                                               (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
@@ -757,9 +856,15 @@
                           (if (and post-q-resp (= 503 (:status post-q-resp))) 1 0))
               quota-503-count (when (pos? eff-probes) eff-503s)]
           (assoc op :type :ok :value
-                 (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)} measured)
+                 (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)}
+                                (dissoc measured :certified-at)
+                                quiet-triad)
                    (number? dirty) (assoc :bucket-failure-debt dirty)
                    (number? expected-live) (assoc :expected-objects expected-live)
+                   (non-neg-int-val? expected-bytes) (assoc :expected-bytes expected-bytes)
+                   (non-neg-int-val? du-total-objs) (assoc :data-usage-total-objects du-total-objs)
+                   (non-neg-int-val? du-total-bytes) (assoc :data-usage-total-bytes du-total-bytes)
+                   (number? certified-at-ms) (assoc :certified-at-ms certified-at-ms)
                    (boolean? readonly-restore-ok?) (assoc :readonly-tmp-restore-ok? readonly-restore-ok?)
                    (boolean? legacy-floor-ok?) (assoc :legacy-floor-self-healed? legacy-floor-ok?)
                    (boolean? ilm-decrement-ok?) (assoc :ilm-decrement-reflected? ilm-decrement-ok?)
