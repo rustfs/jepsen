@@ -224,6 +224,40 @@
         (is (= :multipool-stale-version-resurrection
                (get-in (checker/check chk {} stale-during-v3 {}) [:errors 0 :type])))))
 
+    (testing "healthy client :pool/:pools placement metadata is not misattributed as an active pool fault"
+      (let [hist (mk-history
+                  [{:process 0 :type :invoke :f :multipool-put :value {:key "obj-h" :pool :pool-0}}
+                   {:process 0 :type :ok :f :multipool-put
+                    :value {:key "obj-h" :version-id "v1" :sha256 "sha-v1" :pool :pool-0}}
+                   {:process 1 :type :invoke :f :multipool-get :value {:key "obj-h" :pool :pool-0}}
+                   {:process 1 :type :ok :f :multipool-get
+                    :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1" :pool :pool-0}}
+                   ;; Explicit client :degraded-pools annotation still marks that read as degraded without leaking
+                   {:process 2 :type :invoke :f :multipool-get :value {:key "obj-h" :degraded-pools [:pool-1]}}
+                   {:process 2 :type :ok :f :multipool-get
+                    :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1"}}
+                   ;; Subsequent healthy client read with :pools placement metadata remains healthy
+                   {:process 1 :type :invoke :f :multipool-get :value {:key "obj-h" :pools [:pool-0 :pool-1]}}
+                   {:process 1 :type :ok :f :multipool-get
+                    :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1" :pools [:pool-0 :pool-1]}}
+                   ;; Nemesis :pool start/stop still controls active pool faults accurately
+                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-2}}
+                   {:process 1 :type :invoke :f :multipool-get :value {:key "obj-h" :pool :pool-0}}
+                   {:process 1 :type :ok :f :multipool-get
+                    :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1" :pool :pool-0}}
+                   {:process :nemesis :type :info :f :pool-fault-end :value {:pool :pool-2}}])
+            res (checker/check (tc/non-quiescent-temporal-checker {:window-ops 4 :slide-ops 4}) {} hist {})
+            [pre-fault-window degraded-window nemesis-window] (:windows res)]
+        (is (true? (:valid? res)))
+        (is (false? (:fault-active? pre-fault-window)))
+        (is (= #{} (:faulty-pools pre-fault-window)))
+        (is (true? (:fault-active? degraded-window)))
+        (is (= #{:pool-1} (:faulty-pools degraded-window)))
+        (is (true? (:fault-active? nemesis-window)))
+        (is (= #{:pool-2} (:faulty-pools nemesis-window)))
+        (is (= 4 (get-in res [:multipool-degraded-reads :reads-checked])))
+        (is (= 2 (get-in res [:multipool-degraded-reads :degraded-fault-reads])))))
+
     (testing "ignores explicit pinned historical version reads (:requested-version-id)"
       (let [hist (mk-history
                   [{:process 0 :type :ok :f :multipool-put :value {:key "obj-v" :version-id "v1" :sha256 "sha-v1"}}

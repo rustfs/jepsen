@@ -139,25 +139,46 @@
 ;; Pool-Fault Interval Tracking (Live, Non-Quiescent)
 ;; ---------------------------------------------------------------------------
 
-(defn- extract-fault-pools
+(defn- normalize-pool-set
+  [raw]
+  (cond
+    (nil? raw) nil
+    (set? raw) (when (seq raw) raw)
+    (sequential? raw) (when (seq raw) (set raw))
+    :else #{raw}))
+
+(defn- extract-explicit-fault-pools
+  "Extract pools explicitly annotated as faulty/degraded on an operation.
+  Non-nemesis client ops only contribute explicit fault annotations so healthy
+  target-pool placement metadata (`:pool` / `:pools`) is never misattributed
+  as an active pool fault."
   [op]
   (let [v (:value op)
-        raw (or (:faulty-pools op)
-                (:degraded-pools op)
-                (:pools op)
-                (:pool op)
-                (when (map? v)
-                  (or (:faulty-pools v)
-                      (:degraded-pools v)
-                      (:pools v)
-                      (:pool v)
-                      (get v "pool")
-                      (get v "pools"))))]
-    (cond
-      (nil? raw) nil
-      (set? raw) raw
-      (sequential? raw) (set raw)
-      :else #{raw})))
+        candidates (concat [(:faulty-pools op)
+                            (:degraded-pools op)]
+                           (when (map? v)
+                             [(:faulty-pools v)
+                              (:degraded-pools v)
+                              (get v "faulty-pools")
+                              (get v "faulty_pools")
+                              (get v "degraded-pools")
+                              (get v "degraded_pools")]))]
+    (some normalize-pool-set candidates)))
+
+(defn- extract-nemesis-fault-pools
+  "Extract target pools from `:nemesis` fault start/stop operations, accepting
+  both explicit fault annotations and nemesis `:pool` / `:pools` targets."
+  [op]
+  (or (extract-explicit-fault-pools op)
+      (let [v (:value op)
+            candidates (concat [(:pools op)
+                                (:pool op)]
+                               (when (map? v)
+                                 [(:pools v)
+                                  (:pool v)
+                                  (get v "pools")
+                                  (get v "pool")]))]
+        (some normalize-pool-set candidates))))
 
 (defn- pool-fault-active-at-op
   "Track active faulty pools at every history index without requiring fault end
@@ -171,20 +192,20 @@
       (let [idx (:index op)
             f (:f op)
             nemesis? (= :nemesis (:process op))
-            op-pools (extract-fault-pools op)
             next-active
             (cond
               (and nemesis? (contains? fault-start-ops f))
-              (into active-pools (or op-pools #{:pool-1}))
+              (into active-pools (or (extract-nemesis-fault-pools op) #{:pool-1}))
 
               (and nemesis? (contains? fault-stop-ops f))
-              (if (seq op-pools)
-                (apply disj active-pools op-pools)
+              (if-let [stop-pools (extract-nemesis-fault-pools op)]
+                (apply disj active-pools stop-pools)
                 #{})
 
               :else active-pools)
-            effective (if (and (not nemesis?) (seq op-pools))
-                        (into next-active op-pools)
+            client-fault-pools (when-not nemesis? (extract-explicit-fault-pools op))
+            effective (if (seq client-fault-pools)
+                        (into next-active client-fault-pools)
                         next-active)]
         [(assoc by-idx idx effective) next-active]))
     [{} #{}]
