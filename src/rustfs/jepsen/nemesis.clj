@@ -338,6 +338,89 @@
      :injected? (pos? (+ (or pf 0) (or pt 0)))
      :manual-heal-called? false}))
 
+(defn- validate-orphan-key!
+  [orphan-key]
+  (let [k (str orphan-key)]
+    (when (or (str/blank? k)
+              (str/starts-with? k "/")
+              (str/includes? k "..")
+              (str/includes? k ".rustfs.sys")
+              (str/includes? k "format.json")
+              (not (re-matches #"[A-Za-z0-9._/-]+" k)))
+      (throw (ex-info "Invalid orphan-key for orphan erasure payload fault."
+                      {:orphan-key orphan-key})))
+    k))
+
+(defn inject-orphan-erasure-payload-on-node!
+  "Inject an unhealable orphan erasure payload (missing `xl.meta` with `part.*`
+  residue) inside `bucket` on `node` drive `drive-idx` (rustfs/rustfs#10746).
+  Never touches `.rustfs.sys` or `format.json`. If `orphan-key` already has an
+  `xl.meta`, deletes `xl.meta*` while keeping `part.*`; otherwise writes an
+  orphan `part.1` shard without `xl.meta`."
+  ([test node drive-idx bucket]
+   (inject-orphan-erasure-payload-on-node! test node drive-idx bucket {}))
+  ([test node drive-idx bucket {:keys [orphan-key payload-bytes]
+                                :or {orphan-key "orphan-residue/unhealable-0"
+                                     payload-bytes 4096}}]
+   (let [safe-key (validate-orphan-key! orphan-key)
+         bytes-n (max 1 (long payload-bytes))
+         dir (str (topo/data-dir drive-idx) "/" bucket)
+         orphan-dir (str dir "/" safe-key)
+         part-dir (str orphan-dir "/00000000-0000-0000-0000-000000000001")
+         part-path (str part-dir "/part.1")
+         script (str "set -e; "
+                     "rm_meta=0; cr_part=0; target_part=''; "
+                     "if [ -d \"" orphan-dir "\" ]; then "
+                     "  if find \"" orphan-dir "\" -maxdepth 3 -type f -name 'xl.meta*' 2>/dev/null | grep -q .; then "
+                     "    find \"" orphan-dir "\" -maxdepth 3 -type f -name 'xl.meta*' -delete; "
+                     "    rm_meta=1; "
+                     "  fi; "
+                     "  target_part=$(find \"" orphan-dir "\" -type f -name 'part.*' 2>/dev/null | sort | head -n 1 || true); "
+                     "fi; "
+                     "if [ -z \"$target_part\" ]; then "
+                     "  owner=$(stat -c '%u:%g' \"" dir "\" 2>/dev/null || echo 'root:root'); "
+                     "  mkdir -p \"" part-dir "\"; "
+                     "  dd if=/dev/zero of=\"" part-path "\" bs=1 count=" bytes-n " status=none; "
+                     "  chown -R \"$owner\" \"" orphan-dir "\" 2>/dev/null || true; "
+                     "  cr_part=1; "
+                     "  target_part=\"" part-path "\"; "
+                     "fi; "
+                     "echo \"$rm_meta|$cr_part|$target_part\"")
+         res (c/on-nodes test [node]
+                         (fn [_ _]
+                           (c/su (c/exec :bash :-c script))))
+         raw (str/trim (str (get res node "0|0|")))
+         [rm-s cr-s out-path] (str/split raw #"\|" 3)
+         rm? (= "1" rm-s)
+         cr? (= "1" cr-s)]
+     {:node node
+      :drive-idx drive-idx
+      :bucket bucket
+      :dir dir
+      :orphan-dir orphan-dir
+      :part-path (when-not (str/blank? out-path) out-path)
+      :xl-meta-removed? rm?
+      :orphan-part-created? cr?
+      :injected? (or rm? cr?)})))
+
+(defn cleanup-orphan-erasure-payload-on-node!
+  "Remove a previously injected orphan erasure payload directory under `bucket`
+  on `node` drive `drive-idx`."
+  ([test node drive-idx bucket]
+   (cleanup-orphan-erasure-payload-on-node! test node drive-idx bucket {}))
+  ([test node drive-idx bucket {:keys [orphan-key]
+                                :or {orphan-key "orphan-residue/unhealable-0"}}]
+   (let [safe-key (validate-orphan-key! orphan-key)
+         orphan-dir (str (topo/data-dir drive-idx) "/" bucket "/" safe-key)]
+     (c/on-nodes test [node]
+                 (fn [_ _]
+                   (c/su (c/exec :rm :-rf "--" orphan-dir))))
+     {:node node
+      :drive-idx drive-idx
+      :bucket bucket
+      :orphan-dir orphan-dir
+      :cleaned? true})))
+
 (defn snapshot-drive-files!
   "Collect `{path {:size n :sha256 hex :xl-valid? bool}}` for `part.*` and
   `xl.meta` files under `<data<drive-idx>>/<bucket>` on `node` via SSH."

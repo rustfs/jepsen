@@ -327,6 +327,24 @@
                                                        :scanner-deep-bitrot}
                                                      domain))
             (case domain
+              :scanner-hdd-convergence
+              (do
+                (dotimes [i 4]
+                  (let [k (str "hdd/healthy-" i)
+                        res (s3/put-object! c bucket k (str "hdd-healthy-payload-" i))]
+                    (swap! state assoc-in [:written k] {:key k :sha256 (:sha256 res)
+                                                        :version-id (:version-id res)
+                                                        :size (count (str "hdd-healthy-payload-" i))})))
+                (when (seq (:nodes test))
+                  (let [orphan-res (rnem/inject-orphan-erasure-payload-on-node! test first-node 1 bucket)]
+                    (swap! state assoc :orphan-residue orphan-res)))
+                (let [s-doc (admin/response-json (probe-admin h test ep (:scanner-status admin/paths)))
+                      snap (scanner-snapshot s-doc)
+                      init-pt {:epoch (long (or (:leader-epoch snap) 0))
+                               :cycle (long (or (:cycle snap) 0))}]
+                  (when snap
+                    (swap! state update :hdd-samples (fnil conj []) init-pt))))
+
               :scanner-usage-convergence
               (do
                 (try
@@ -1046,7 +1064,103 @@
                    (number? source-orphans) (assoc :source-orphans-after-cleanup source-orphans)
                    (= "FileCorrupt" list-result) (assoc :list-file-corrupt-errors 1)
                    (= :ok list-result) (assoc :list-file-corrupt-errors 0)
-                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected)))))))
+                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected))))
+
+        :put
+        (let [{:keys [key body seed size]} (:value op)
+              payload (cond
+                        (some? body) body
+                        (and seed size) (s3/deterministic-payload-bytes seed size)
+                        :else (str "hdd-fg-" key))
+              t0 (System/nanoTime)]
+          (try
+            (let [res (s3/put-object! conn bucket key payload)
+                  dt (- (System/nanoTime) t0)]
+              (swap! state assoc-in [:written key] {:key key :sha256 (:sha256 res)
+                                                    :version-id (:version-id res)})
+              (assoc op :type :ok :latency-ns dt :value {:key key :sha256 (:sha256 res)}))
+            (catch Throwable e
+              (assoc (write-err op e) :latency-ns (- (System/nanoTime) t0)))))
+
+        :get
+        (let [{:keys [key]} (:value op)
+              t0 (System/nanoTime)]
+          (try
+            (let [res (s3/get-object! conn bucket key)
+                  dt (- (System/nanoTime) t0)]
+              (assoc op :type :ok :latency-ns dt :value {:key key :found? true :sha256 (:sha256 res)}))
+            (catch Throwable e
+              (let [dt (- (System/nanoTime) t0)]
+                (if (= :not-found (:class (s3/classify-exception e)))
+                  (assoc op :type :ok :latency-ns dt :value {:key key :found? false})
+                  (assoc (read-err op e) :latency-ns dt))))))
+
+        :scanner-hdd-sample
+        (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
+              doc (admin/response-json resp)
+              snap (scanner-snapshot doc)]
+          (if snap
+            (let [freshness (:usage-freshness snap)
+                  pt {:epoch (long (or (:leader-epoch snap) 0))
+                      :cycle (long (or (:cycle snap) 0))
+                      :bucket-failure-debt (long (or (get freshness "bucket_failure_debt")
+                                                     (:dirty-buckets snap)
+                                                     0))
+                      :bkp-timeout-loops (long (or (get freshness "bkp_timeout_loops")
+                                                   (get freshness "usage_cache_bkp_timeouts")
+                                                   0))}]
+              (swap! state update :hdd-samples (fnil conj []) pt)
+              (assoc op :type :ok :value pt))
+            (assoc op :type :fail :error [:scanner-status-unavailable (:status resp)])))
+
+        :scanner-hdd-verify
+        (let [scan-resp (probe-admin http test endpoint (:scanner-status admin/paths))
+              scan-doc (admin/response-json scan-resp)
+              snap (scanner-snapshot scan-doc)
+              usage-resp (probe-admin http test endpoint (:data-usage admin/paths))
+              usage-doc (admin/response-json usage-resp)
+              entry (get-in usage-doc ["buckets_usage" bucket])
+              freshness (:usage-freshness snap)
+              raw-state (some-> (get entry "usage_value_state") str/lower-case)
+              usage-state (case raw-state
+                            "certified" :certified
+                            "partial" :partial
+                            "usage_not_durable" :usage-not-durable
+                            nil)
+              visible (try (into #{} (map :key) (s3/list-objects! conn bucket))
+                           (catch Throwable _ nil))
+              expected-cnt (when (some? visible) (count visible))
+              observed-cnt (get entry "objects_count")
+              debt (or (safe-num (get freshness "bucket_failure_debt"))
+                       (safe-num (:dirty-buckets snap))
+                       (when (some? snap) 0))
+              bkp-loops (or (safe-num (get freshness "bkp_timeout_loops"))
+                            (safe-num (get freshness "usage_cache_bkp_timeouts"))
+                            (when (some? snap) 0))
+              save-res (get freshness "last_usage_save_result")
+              deferred (get freshness "last_deferred_reason")
+              samples (:hdd-samples @state [])
+              end-pt (when snap
+                       {:epoch (long (or (:leader-epoch snap) 0))
+                        :cycle (long (or (:cycle snap) 0))})
+              cycle-obs (cond-> (mapv #(select-keys % [:epoch :cycle]) samples)
+                          end-pt (conj end-pt))
+              debt-series (mapv #(long (:bucket-failure-debt % 0)) samples)]
+          (assoc op :type :ok :value
+                 (cond-> {:admin-status (:status scan-resp)
+                          :usage-status (:status usage-resp)
+                          :admin-unavailable? (or (nil? snap) (nil? usage-doc))
+                          :cycle-observations cycle-obs
+                          :orphan-residue-injected? (boolean (get-in @state [:orphan-residue :injected?]))}
+                   usage-state (assoc :usage-state usage-state)
+                   (number? expected-cnt) (assoc :expected-objects expected-cnt)
+                   (number? observed-cnt) (assoc :observed-objects (long observed-cnt))
+                   (number? debt) (assoc :bucket-failure-debt debt)
+                   (seq debt-series) (assoc :bucket-failure-debt-series debt-series)
+                   (number? bkp-loops) (assoc :bkp-timeout-loops bkp-loops
+                                              :bkp-timeout-loop? (pos? bkp-loops))
+                   (string? save-res) (assoc :last-usage-save-result save-res)
+                   (string? deferred) (assoc :last-deferred-reason deferred)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -1158,6 +1272,37 @@
         poll (fn [_ _] {:type :invoke :f :scanner-status-poll})]
     (mk-scanner-workload :scanner-pool-fence opts (gen/mix [put get-op poll])
                          :scanner-pool-fence-verify (scheck/scanner-pool-fence-checker))))
+
+(defn scanner-hdd-convergence-workload
+  "Verify Scanner cycle certification, zero stuck `bucket_failure_debt`, absence
+  of `.usage-cache.bin.bkp` timeout loops, and foreground S3 `put`/`get` SLA
+  compliance under HDD `:slow-disk` and orphan erasure payload residue
+  (rustfs/rustfs#10746)."
+  [opts]
+  (let [n (atom 0)
+        put-op (fn [_ _]
+                 (let [i (swap! n inc)]
+                   {:type :invoke :f :put :phase :scanner-fault
+                    :value {:key (str "hdd/fg-" (mod i 8))
+                            :body (str "hdd-fg-payload-" i)}}))
+        get-op (fn [_ _]
+                 {:type :invoke :f :get :phase :scanner-fault
+                  :value {:key (str "hdd/healthy-" (rand-int 4))}})
+        poll-op (fn [_ _] {:type :invoke :f :scanner-hdd-sample})]
+    {:client (ScannerJepsenClient. nil nil nil (:bucket opts "jepsen") :scanner-hdd-convergence
+                                   (atom {:written {} :deleted #{} :key-locks {} :hdd-samples []}))
+     :db-env {:RUSTFS_SCANNER_ENABLED "true"
+              :RUSTFS_SCANNER_CYCLE "3"
+              :RUSTFS_SCANNER_SPEED "default"
+              :RUSTFS_HEAL_ENABLED "true"
+              :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"}
+     :generator (gen/mix [put-op get-op get-op poll-op])
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :scanner-hdd-sample})
+                       (gen/once {:type :invoke :f :scanner-hdd-verify}))
+     :checker (scheck/scanner-hdd-convergence-checker
+               (select-keys opts [:sla-put-p99-ms :sla-get-p99-ms :sla-p99-ratio
+                                  :max-fg-error-rate :max-bkp-timeouts :target-phase]))}))
 
 (def scanner-workloads
   {:scanner-checkpoint-failover scanner-checkpoint-failover-workload

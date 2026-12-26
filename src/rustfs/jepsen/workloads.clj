@@ -905,4 +905,5 @@
    :replacement-delete-remnant replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-   :http1-expect-continue expansion/http1-expect-continue-workload})
+   :http1-expect-continue expansion/http1-expect-continue-workload
+   :scanner-hdd-convergence swork/scanner-hdd-convergence-workload})
