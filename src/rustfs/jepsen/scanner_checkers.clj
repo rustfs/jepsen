@@ -279,6 +279,7 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [final-op (last-verification history :scanner-pool-fence-verify)
+            raw (when (= :ok (:type final-op)) (:value final-op))
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
@@ -307,5 +308,33 @@
               (conj {:type :decommission-list-file-corrupt :count (:list-file-corrupt-errors v)})
 
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
-              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
+              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)})
+
+              ;; Sibling startup & transition latch invariants (rustfs#10949 family):
+              ;; Bugs 1, 3, 4A/4B, 5, 6, 7A/7B, 8A/8B, 9A/9B (optional fields on raw value)
+              (and raw (false? (:cutover-write-fence-armed-on-read-error? raw)))
+              (conj {:type :cutover-write-fence-failed-open-on-startup-read-error})
+
+              (and raw (number? (:cross-generation-writes-accepted raw))
+                   (pos? (:cross-generation-writes-accepted raw)))
+              (conj {:type :cutover-cross-generation-split-brain-write
+                     :count (:cross-generation-writes-accepted raw)})
+
+              (and raw (false? (:cleanup-pending-resumed-on-enabled-start? raw)))
+              (conj {:type :scanner-stuck-cleanup-pending-on-enabled-start})
+
+              (and raw (true? (:dirty-journal-overwritten-null-on-read-error? raw)))
+              (conj {:type :scanner-dirty-journal-clobbered-null-on-startup-read-error})
+
+              (and raw (false? (:root-heal-startup-recovered? raw)))
+              (conj {:type :heal-root-recovery-permanently-deferred})
+
+              (and raw (false? (:guarded-mrf-unknown-recovered-and-fenced? raw)))
+              (conj {:type :heal-mrf-guarded-manifest-unknown-latched})
+
+              (and raw (false? (:replication-startup-resync-and-force-delete-recovered? raw)))
+              (conj {:type :replication-startup-resync-or-force-delete-abandoned})
+
+              (and raw (false? (:audit-and-kms-startup-recovered? raw)))
+              (conj {:type :audit-or-kms-startup-permanently-degraded}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))
