@@ -279,6 +279,7 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [final-op (last-verification history :scanner-pool-fence-verify)
+            raw (when (= :ok (:type final-op)) (:value final-op))
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
@@ -310,29 +311,30 @@
               (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)})
 
               ;; Sibling startup & transition latch invariants (rustfs#10949 family):
-              ;; Bugs 1, 3, 4A/4B, 5, 6, 7A/7B, 8A/8B, 9A/9B
-              (and v (false? (:cutover-write-fence-armed-on-read-error? v)))
+              ;; Bugs 1, 3, 4A/4B, 5, 6, 7A/7B, 8A/8B, 9A/9B (optional fields on raw value)
+              (and raw (false? (:cutover-write-fence-armed-on-read-error? raw)))
               (conj {:type :cutover-write-fence-failed-open-on-startup-read-error})
 
-              (and v (pos? (or (:cross-generation-writes-accepted v) 0)))
+              (and raw (number? (:cross-generation-writes-accepted raw))
+                   (pos? (:cross-generation-writes-accepted raw)))
               (conj {:type :cutover-cross-generation-split-brain-write
-                     :count (:cross-generation-writes-accepted v)})
+                     :count (:cross-generation-writes-accepted raw)})
 
-              (and v (false? (:cleanup-pending-resumed-on-enabled-start? v)))
+              (and raw (false? (:cleanup-pending-resumed-on-enabled-start? raw)))
               (conj {:type :scanner-stuck-cleanup-pending-on-enabled-start})
 
-              (and v (true? (:dirty-journal-overwritten-null-on-read-error? v)))
+              (and raw (true? (:dirty-journal-overwritten-null-on-read-error? raw)))
               (conj {:type :scanner-dirty-journal-clobbered-null-on-startup-read-error})
 
-              (and v (false? (:root-heal-startup-recovered? v)))
+              (and raw (false? (:root-heal-startup-recovered? raw)))
               (conj {:type :heal-root-recovery-permanently-deferred})
 
-              (and v (false? (:guarded-mrf-unknown-recovered-and-fenced? v)))
+              (and raw (false? (:guarded-mrf-unknown-recovered-and-fenced? raw)))
               (conj {:type :heal-mrf-guarded-manifest-unknown-latched})
 
-              (and v (false? (:replication-startup-resync-and-force-delete-recovered? v)))
+              (and raw (false? (:replication-startup-resync-and-force-delete-recovered? raw)))
               (conj {:type :replication-startup-resync-or-force-delete-abandoned})
 
-              (and v (false? (:audit-and-kms-startup-recovered? v)))
+              (and raw (false? (:audit-and-kms-startup-recovered? raw)))
               (conj {:type :audit-or-kms-startup-permanently-degraded}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))

@@ -417,9 +417,15 @@
 (deftest startup-transient-latch-recovery-checker-invariants-test
   (testing "S7 checker flags all 8 sibling startup/transition transient latch violations"
     (let [chk (sc/scanner-pool-fence-checker)
-          base-ok {:measured? true
+          base-ok {:peak-cache-entries 64
+                   :cache-cap 128
                    :concurrency-recovered? true
                    :drive-recovered-without-restart? true
+                   :status-read-lock-timeouts 0
+                   :over-64-parts-probed? true
+                   :source-orphans-after-cleanup 0
+                   :list-file-corrupt-errors 0
+                   :odm-resurrected-tombstones 0
                    :cutover-write-fence-armed-on-read-error? true
                    :cross-generation-writes-accepted 0
                    :cleanup-pending-resumed-on-enabled-start? true
@@ -429,7 +435,7 @@
                    :replication-startup-resync-and-force-delete-recovered? true
                    :audit-and-kms-startup-recovered? true}]
       (is (true? (:valid? (checker/check chk nil
-                                         (mk-history [{:type :ok :f :scanner-pool-fence-verify :value base-ok}])
+                                         (mk-history [{:process 0 :type :ok :f :scanner-pool-fence-verify :value base-ok}])
                                          {}))))
       (doseq [[patch expected-err]
               [[{:cutover-write-fence-armed-on-read-error? false} :cutover-write-fence-failed-open-on-startup-read-error]
@@ -441,7 +447,7 @@
                [{:replication-startup-resync-and-force-delete-recovered? false} :replication-startup-resync-or-force-delete-abandoned]
                [{:audit-and-kms-startup-recovered? false} :audit-or-kms-startup-permanently-degraded]]]
         (let [res (checker/check chk nil
-                                 (mk-history [{:type :ok :f :scanner-pool-fence-verify :value (merge base-ok patch)}])
+                                 (mk-history [{:process 0 :type :ok :f :scanner-pool-fence-verify :value (merge base-ok patch)}])
                                  {})]
           (is (false? (:valid? res)) (str "expected failure for " expected-err))
           (is (some #(= expected-err (:type %)) (:errors res))
