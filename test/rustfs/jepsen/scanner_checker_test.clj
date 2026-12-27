@@ -413,3 +413,36 @@
             (is (= s3-is-deleted? state-has-deleted?))
             (when s3-is-deleted?
               (is (true? (get-in ver-op [:value :repl-delete-converged?]))))))))))
+
+(deftest startup-transient-latch-recovery-checker-invariants-test
+  (testing "S7 checker flags all 8 sibling startup/transition transient latch violations"
+    (let [chk (sc/scanner-pool-fence-checker)
+          base-ok {:measured? true
+                   :concurrency-recovered? true
+                   :drive-recovered-without-restart? true
+                   :cutover-write-fence-armed-on-read-error? true
+                   :cross-generation-writes-accepted 0
+                   :cleanup-pending-resumed-on-enabled-start? true
+                   :dirty-journal-overwritten-null-on-read-error? false
+                   :root-heal-startup-recovered? true
+                   :guarded-mrf-unknown-recovered-and-fenced? true
+                   :replication-startup-resync-and-force-delete-recovered? true
+                   :audit-and-kms-startup-recovered? true}]
+      (is (true? (:valid? (checker/check chk nil
+                                         (mk-history [{:type :ok :f :scanner-pool-fence-verify :value base-ok}])
+                                         {}))))
+      (doseq [[patch expected-err]
+              [[{:cutover-write-fence-armed-on-read-error? false} :cutover-write-fence-failed-open-on-startup-read-error]
+               [{:cross-generation-writes-accepted 1} :cutover-cross-generation-split-brain-write]
+               [{:cleanup-pending-resumed-on-enabled-start? false} :scanner-stuck-cleanup-pending-on-enabled-start]
+               [{:dirty-journal-overwritten-null-on-read-error? true} :scanner-dirty-journal-clobbered-null-on-startup-read-error]
+               [{:root-heal-startup-recovered? false} :heal-root-recovery-permanently-deferred]
+               [{:guarded-mrf-unknown-recovered-and-fenced? false} :heal-mrf-guarded-manifest-unknown-latched]
+               [{:replication-startup-resync-and-force-delete-recovered? false} :replication-startup-resync-or-force-delete-abandoned]
+               [{:audit-and-kms-startup-recovered? false} :audit-or-kms-startup-permanently-degraded]]]
+        (let [res (checker/check chk nil
+                                 (mk-history [{:type :ok :f :scanner-pool-fence-verify :value (merge base-ok patch)}])
+                                 {})]
+          (is (false? (:valid? res)) (str "expected failure for " expected-err))
+          (is (some #(= expected-err (:type %)) (:errors res))
+              (str "missing error " expected-err " in " (:errors res))))))))

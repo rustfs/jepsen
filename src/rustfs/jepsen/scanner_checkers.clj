@@ -307,5 +307,32 @@
               (conj {:type :decommission-list-file-corrupt :count (:list-file-corrupt-errors v)})
 
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
-              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
+              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)})
+
+              ;; Sibling startup & transition latch invariants (rustfs#10949 family):
+              ;; Bugs 1, 3, 4A/4B, 5, 6, 7A/7B, 8A/8B, 9A/9B
+              (and v (false? (:cutover-write-fence-armed-on-read-error? v)))
+              (conj {:type :cutover-write-fence-failed-open-on-startup-read-error})
+
+              (and v (pos? (or (:cross-generation-writes-accepted v) 0)))
+              (conj {:type :cutover-cross-generation-split-brain-write
+                     :count (:cross-generation-writes-accepted v)})
+
+              (and v (false? (:cleanup-pending-resumed-on-enabled-start? v)))
+              (conj {:type :scanner-stuck-cleanup-pending-on-enabled-start})
+
+              (and v (true? (:dirty-journal-overwritten-null-on-read-error? v)))
+              (conj {:type :scanner-dirty-journal-clobbered-null-on-startup-read-error})
+
+              (and v (false? (:root-heal-startup-recovered? v)))
+              (conj {:type :heal-root-recovery-permanently-deferred})
+
+              (and v (false? (:guarded-mrf-unknown-recovered-and-fenced? v)))
+              (conj {:type :heal-mrf-guarded-manifest-unknown-latched})
+
+              (and v (false? (:replication-startup-resync-and-force-delete-recovered? v)))
+              (conj {:type :replication-startup-resync-or-force-delete-abandoned})
+
+              (and v (false? (:audit-and-kms-startup-recovered? v)))
+              (conj {:type :audit-or-kms-startup-permanently-degraded}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))
