@@ -260,6 +260,7 @@
    :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v3/scanner/status"
    :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
+   :account-info            "/rustfs/admin/v3/accountinfo"
    :data-usage              "/rustfs/admin/v3/datausageinfo"
    :heal                    "/rustfs/admin/v3/heal/"
    :background-heal-status  "/rustfs/admin/v3/background-heal/status"
