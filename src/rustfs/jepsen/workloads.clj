@@ -29,6 +29,7 @@
             [rustfs.jepsen.mixed-replication :as mixed-repl]
             [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
+            [rustfs.jepsen.iceberg-noop :as ino]
             [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
@@ -1007,6 +1008,7 @@
    :concurrent-list-ready (partial fg/workload false)
    :expansion-gate expansion/workload
    :list-pressure lp/workload
+   :s3-tables-merge ino/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :mixed-version-replication mixed-repl/workload
