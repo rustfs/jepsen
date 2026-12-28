@@ -220,6 +220,10 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--scanner-hdd-control" "Run the #10746 slow disk control without introducing an orphan shard."
+    :id :scanner-hdd-control?
+    :default false]
+
    [nil "--scanner-account-progress-only" "RustFS 1.1.0 AccountInfo has scan_progress only. Missing observed_usage is inconclusive."
     :id :scanner-account-progress-only?
     :default false]

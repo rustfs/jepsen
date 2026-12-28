@@ -519,6 +519,33 @@
         result (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))]
     (parse-long (str/trim (str (get result node))))))
 
+(defn- hdd-members [http test]
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ n]
+      (let [ep (topo/endpoint-url n (:s3-port test))
+            doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))]
+        {:enabled? (get doc "enabled")
+         :process (c/su (db/node-process!))}))))
+
+(defn- hdd-start-scanner! [http test]
+  (let [before (hdd-members http test)
+        _ (db/reconfigure-and-restart-cluster! test {:RUSTFS_SCANNER_ENABLED "true"})
+        after (hdd-members http test)]
+    {:before before :after after
+     :leader (wait-for-usage-leader http test)}))
+
+(defn- hdd-orphan-observations [test bucket]
+  ;; Look for the actual scanner decision, not just the injected file.
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ _]
+      (let [output (c/su (c/exec :bash :-c
+                                  (str "test -s " db/log-file " || exit 2; "
+                                       "grep -F orphan_erasure_data_unhealable " db/log-file
+                                       " || test $? -eq 1")))]
+        (count (filter #(and (str/includes? % bucket)
+                             (str/includes? % "orphan-residue/unhealable-0"))
+                       (str/split-lines output)))))))
+
 (defn- hdd-replica [http test bucket written fence node]
   (try
     (let [ep (topo/endpoint-url node (:s3-port test))
@@ -581,8 +608,9 @@
                     (swap! state assoc-in [:written k] {:key k :sha256 (:sha256 res)
                                                         :version-id (:version-id res)
                                                         :size (count (str "hdd-healthy-payload-" i))})))
-                (swap! state assoc :orphan-residue
-                       (rnem/inject-orphan-erasure-payload-on-node! test first-node 1 bucket)))
+                (when-not (:scanner-hdd-control? test)
+                  (swap! state assoc :orphan-residue
+                         (rnem/inject-orphan-erasure-payload-on-node! test first-node 1 bucket))))
 
               :scanner-usage-convergence
               (when-not (:scanner-append-only? test)
@@ -1464,6 +1492,9 @@
               (assoc (read-err op e) :latency-ns (- (System/nanoTime) t0)
                      :value {:key k :found? false :expected-sha256 expected}))))
 
+        :scanner-hdd-start
+        (assoc op :type :ok :value (hdd-start-scanner! http test))
+
         :scanner-hdd-sample
         (if-let [leader (hdd-leader http test)]
           (do (swap! state assoc :hdd-fence (dissoc leader :freshness))
@@ -1475,8 +1506,11 @@
               ;; Captured after foreground quiescence, before recovery.
               fence hdd-fence
               replicas (when fence
-                         (into {} (for [n (topo/site-a-nodes test)]
-                                    [n (hdd-replica http test bucket written fence n)])))
+                         ;; Give each node the same post-restore deadline.
+                         (let [jobs (mapv (fn [n]
+                                            (future [n (hdd-replica http test bucket written fence n)]))
+                                          (topo/site-a-nodes test))]
+                           (into {} (map deref jobs))))
               leader (hdd-leader http test)
               freshness (:freshness leader)
               debt (get freshness "bucket_failure_debt")
@@ -1485,6 +1519,8 @@
           (assoc op :type :ok
                  :value {:fence (dissoc fence :freshness)
                          :replicas replicas
+                         :orphan-observations (hdd-orphan-observations test bucket)
+                         :control? (boolean (:scanner-hdd-control? test))
                          :orphan-residue-injected? (and (true? (:injected? orphan-residue))
                                                        (boolean (seq (:part-path orphan-residue))))
                          :final-cycle (:cycle leader)
@@ -1659,13 +1695,16 @@
         sample (gen/clients (gen/once {:f :scanner-hdd-sample}))]
     {:client (ScannerJepsenClient. nil nil nil (:bucket opts "jepsen") :scanner-hdd-convergence
                                    (atom {:written {} :deleted #{} :key-locks {}}))
-     :db-env {:RUSTFS_SCANNER_ENABLED "true" :RUSTFS_SCANNER_START_DELAY_SECS "1"
+     :db-env {:RUSTFS_SCANNER_ENABLED "false" :RUSTFS_SCANNER_START_DELAY_SECS "1"
               :RUSTFS_SCANNER_CYCLE "2" :RUSTFS_SCANNER_SPEED "fastest"
               :RUSTFS_HEAL_ENABLED "true" :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"}
      :phased-generator-fn
      (fn [{:keys [time-limit]} _ recovery]
        (gen/phases
         (stream :baseline (/ time-limit 3.0))
+        ;; Exceed the 30s in-flight rename grace without altering mtimes.
+        (gen/sleep 31)
+        (gen/clients (gen/once {:f :scanner-hdd-start}))
         (gen/nemesis (gen/once {:type :info :f :slow-disk}))
         sample
         (stream :scanner-fault (* 2/3 time-limit))

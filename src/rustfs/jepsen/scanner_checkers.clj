@@ -1255,6 +1255,24 @@
                                              (when (and (= f (:f op)) (pred op)) i))
                                            events)))
         nem? #(and (= :nemesis (:process %)) (= :info (:type %)))
+        boot (first-index :scanner-hdd-start #(= :ok (:type %)))
+        {:keys [before after leader]} (:value (get events boot))
+        switched? (and (= nodes (set (keys before)) (set (keys after)))
+                       (nodes (:node leader))
+                       (every? (fn [n]
+                                 (let [a (before n) b (after n)]
+                                   (and (false? (:enabled? a)) (true? (:enabled? b))
+                                        (every? #(and (pos-int? (:pid %)) (seq (:start-ticks %)))
+                                                [(:process a) (:process b)])
+                                        (not= (:process a) (:process b))))) nodes))
+        observation (:orphan-observations v)
+        control? (true? (:scanner-hdd-control? test))
+        covered? (and (= nodes (set (keys observation)))
+                      (every? nat-int? (vals observation))
+                      (= control? (:control? v))
+                      (if control?
+                        (and (false? (:orphan-residue-injected? v)) (every? zero? (vals observation)))
+                        (and (true? (:orphan-residue-injected? v)) (some pos? (vals observation)))))
         start (first-index :slow-disk #(and (nem? %) (map? (:value %))))
         {:keys [node dir mode]} (:value (get events start))
         stop (first-index :restore-slow-disk nem?)
@@ -1282,7 +1300,8 @@
                          (= :certified usage-state) (number? observed-objects)
                          (nat-int? bkp-timeouts) (true? payloads-match?) (true? list-matches?)))]
     {:missing (cond-> []
-                (not (true? (:orphan-residue-injected? v))) (conj :orphan-residue)
+                (not (and boot start (< boot start) switched?)) (conj :scanner-restart)
+                (not covered?) (conj :orphan-residue)
                 (or (not (seq window)) (< (count samples) 2)
                     (not-every? #(pos? (get-in during [:scanner-fault :by-op % :ok-ops] 0))
                                 [:put :get])) (conj :slow-disk-window)
@@ -1455,6 +1474,9 @@
                     (seq missing) :unknown
                     :else true)
           :missing-evidence missing
+          :control? (boolean (:scanner-hdd-control? test))
+          :orphan-observations (:orphan-observations v)
+          :scanner-restart-verified? (not (some #{:scanner-restart} (:missing run)))
           :fg-phase fg-phase-key
           :cycle-observations cycle-pts
           :put-stats put-stats

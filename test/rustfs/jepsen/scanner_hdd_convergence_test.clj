@@ -104,6 +104,11 @@
 (def cluster {:nodes ["n1" "n2" "n3"] :topology :3x2 :faults #{:slow-disk}})
 (def replica {:usage-state :certified :observed-objects 4 :bkp-timeouts 0
               :certificate [1 4] :list-matches? true :payloads-match? true})
+(defn members [enabled? pid]
+  (zipmap (:nodes cluster)
+          (repeat {:enabled? enabled? :process {:pid pid :start-ticks (str pid)}})))
+(def boot {:process 0 :type :ok :f :scanner-hdd-start
+           :value {:before (members false 3) :after (members true 4) :leader {:node "n1"}}})
 (def start {:process :nemesis :type :info :f :slow-disk
             :value {:node "n1" :dir "data1" :mode "io-stress"}})
 (def stop {:process :nemesis :type :info :f :restore-slow-disk :value [["n1" "data1"]]})
@@ -118,18 +123,32 @@
         fault-ops (mk-fg-ops :scanner-fault 1000000000 12 30.0)
         final {:process 0 :type :ok :f :scanner-hdd-verify
                :value {:usage-state :certified :orphan-residue-injected? true
+                       :control? false :orphan-observations {"n1" 1 "n2" 0 "n3" 0}
                        :replicas (zipmap (:nodes cluster) (repeat replica))
                        :fence {:epoch 1 :cycle 3}
                        :expected-objects 4 :observed-objects 4
                        :bucket-failure-debt 0 :bkp-timeout-loops 0
                        :last-usage-save-result "saved" :final-epoch 1 :final-cycle 4}}
         run (fn [ops] (checker/check chk cluster (mk-history ops) {}))
-        window (concat base-ops [start (sample 1)] fault-ops [(sample 2) stop])
+        window (concat base-ops [boot start (sample 1)] fault-ops [(sample 2) stop])
         result (fn [f] (run (concat window [f])))]
     (let [res (result final)]
       (is (true? (:valid? res)) (pr-str res))
       (is (= :scanner-fault (:fg-phase res)))
       (is (= [[1 1] [1 2] [1 4]] (:cycle-observations res))))
+    (testing "scanner must actually restart after a disabled baseline on every member"
+      (doseq [invalid [(assoc-in boot [:value :before "n1" :enabled?] true)
+                       (assoc-in boot [:value :after "n2" :enabled?] false)
+                       (assoc-in boot [:value :after "n3" :process] {:pid 3 :start-ticks "3"})
+                       (update-in boot [:value :after] dissoc "n1")]]
+        (is (= :unknown (:valid? (run (concat (replace {boot invalid} window) [final])))))))
+    (testing "an unobserved orphan cannot pass as a regression or a control"
+      (let [f (assoc-in final [:value :orphan-observations "n1"] 0)
+            ctl (update f :value assoc :control? true :orphan-residue-injected? false)]
+        (is (= :unknown (:valid? (result f))))
+        (is (= :unknown (:valid? (result ctl))))
+        (is (true? (:valid? (checker/check chk (assoc cluster :scanner-hdd-control? true)
+                                          (mk-history (concat window [ctl])) {}))))))
     (testing "a higher epoch may reset the local cycle"
       (is (true? (:valid? (result (update final :value assoc :final-epoch 2 :final-cycle 1))))))
     (testing "a phase label alone, a failed injection or an unmatched restore never count"
@@ -267,7 +286,9 @@
                     :sla-put-p99-ms 250.0 :sla-get-p99-ms 250.0)
           w ((get core/cli-workloads :scanner-hdd-convergence) test-cfg)
           cycle-num (atom 1)]
-      (with-redefs [c/on-nodes (fn [_ [n] _] {n "0"})
+      (with-redefs [c/on-nodes (fn [_ ns _] (if (= ns (:nodes cluster))
+                                              {"n1" 1 "n2" 0 "n3" 0}
+                                              {(first ns) "0"}))
                     s3/make-client (constantly :fake-s3)
                     s3/close-client! (constantly nil)
                     s3/ensure-bucket! (constantly :ok)
@@ -301,7 +322,7 @@
                 samp-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-sample})
                 ver-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-verify})
                 chk-res (checker/check (:checker w) test-cfg
-                                       (mk-history [start first-sample
+                                       (mk-history [boot start first-sample
                                                     {:process 0 :type :invoke :f :put :phase :scanner-fault}
                                                     (assoc put-op :process 0)
                                                     {:process 0 :type :invoke :f :get :phase :scanner-fault}
