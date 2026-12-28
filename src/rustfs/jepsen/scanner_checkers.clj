@@ -444,6 +444,7 @@
      ;; there is no bucket recreation. A later account row may already be
      ;; certified, but must not revert to progress alone after an observation.
      :missing-projection? (and (:scanner-append-only? test)
+                               (not (:scanner-account-progress-only? test))
                                (:du-observed? target) acct-ok?
                                (:acct-present? target)
                                (not (:acct-observed? target))
@@ -511,8 +512,19 @@
                 (reduce-kv
                  (fn [[s errs] b {:keys [du-certified? du-observed? du-incarnation
                                          acct-certified? acct-observed? acct-initial-scan acct-incarnation]}]
-                   (let [[du errs] (if du-ok?
-                                     (update-surface-state (get-in prior [b :du]) (get-in s [b :du])
+                   (let [;; RustFS 1.1.0 only exposes provisional observations
+                         ;; for the active publication epoch. Certified rows
+                         ;; remain comparable across leadership changes.
+                         epoch (get-in op [:value :data-usage :scanner-epoch])
+                         du-state (fn [snapshot]
+                                    (let [du (get-in snapshot [b :du])]
+                                      (if (and (:scanner-account-progress-only? test)
+                                               (number? epoch) (number? (:epoch du))
+                                               (> epoch (:epoch du)))
+                                        (dissoc du :observed?)
+                                        du)))
+                         [du errs] (if du-ok?
+                                     (update-surface-state (du-state prior) (du-state s)
                                                            :datausageinfo du-certified? du-observed? du-incarnation
                                                            ::not-found (:index op) b errs)
                                      [(get-in s [b :du]) errs])
@@ -521,7 +533,10 @@
                                                              :accountinfo acct-certified? acct-observed? acct-incarnation
                                                              acct-initial-scan (:index op) b errs)
                                        [(get-in s [b :acct]) errs])]
-                     [(assoc s b {:du du :acct acct}) errs]))
+                     [(assoc s b {:du (if (and du-ok? (number? epoch))
+                                        (assoc du :epoch (max epoch (or (get-in s [b :du :epoch]) 0)))
+                                        du)
+                                  :acct acct}) errs]))
                  [seen errors] bucket-views)]
             (cond-> (assoc state :seen seen' :errors errors')
               missing-projection?
@@ -723,10 +738,13 @@
                    :expected expected-bytes
                    :observed observed-bytes})
 
-            (or (and (non-neg-int? du-total-objs) (non-neg-int? expected-objs)
-                     (< du-total-objs expected-objs))
-                (and (non-neg-int? du-total-bytes) (non-neg-int? expected-bytes)
-                     (< du-total-bytes expected-bytes)))
+            ;; The last response on timeout can predate the quiet fence.
+            ;; It has diagnostic value, but is not a post-write certificate.
+            (and (= :certified (:usage-state raw-v)) (not (:admin-unavailable? raw-v))
+                 (or (and (non-neg-int? du-total-objs) (non-neg-int? expected-objs)
+                          (< du-total-objs expected-objs))
+                     (and (non-neg-int? du-total-bytes) (non-neg-int? expected-bytes)
+                          (< du-total-bytes expected-bytes))))
             (conj {:type :quiet-verify-data-usage-totals-mismatch
                    :data-usage-total-objects du-total-objs
                    :data-usage-total-bytes du-total-bytes

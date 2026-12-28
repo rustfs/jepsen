@@ -219,6 +219,10 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--scanner-account-progress-only" "RustFS 1.1.0 AccountInfo has scan_progress only. Missing observed_usage is inconclusive."
+    :id :scanner-account-progress-only?
+    :default false]
+
    [nil "--scanner-append-only" "Exercise #10810 with distinct PUTs, no deletes, lifecycle rules or quota fixture (scanner-usage-convergence)."
     :id :scanner-append-only?
     :default false]

@@ -1469,3 +1469,32 @@
       (is (= #{"n2"} (:missing-nodes res))))
     (is (false? (:valid? (run (assoc-in n1 [:value :observed-objects] 9)))))
     (is (false? (:valid? (run (assoc-in n1 [:value :observed-objects] 9) n2))))))
+
+(deftest replay-110-progress-only-and-unfenced-totals
+  ;; Minimized from a 4x1 kill run, polls 102 / 4163 and final 4208.
+  (let [progress {"name" "fixture" "initial_scan" true
+                  "scan_progress" {"stage" "completed" "objects" 0 "size" 0
+                                   "partial" false "converged" true "updated_at" 1798420783839}}
+        poll (fn [state epoch]
+               (-> (usage-sample state)
+                   (assoc-in [:value :data-usage :scanner-epoch] epoch)
+                   (update :value assoc :account-buckets [progress] :account-bucket progress)))
+        observed (assoc-in (poll :observed 1) [:value :data-usage :observed-buckets "fixture"]
+                           {"objects" 0 "size" 0
+                            "completed_at" {"secs_since_epoch" 1798420783 "nanos_since_epoch" 839720930}})
+        fresh (poll :initial 2)
+        cert (assoc-in (usage-sample :certified) [:value :data-usage :scanner-epoch] 1)
+        timeout {:process 1 :type :ok :f :scanner-usage-verify
+                 :value {:admin-unavailable? true :expected-objects 550 :expected-bytes 12808
+                         :data-usage-total-objects 546 :data-usage-total-bytes 12716}}
+        compat {:scanner-append-only? true :scanner-account-progress-only? true}
+        result (check-usage compat [observed fresh timeout])]
+    (is (= :unknown (:valid? result)) (pr-str result))
+    (is (empty? (:errors result)))
+    (is (= 0 (get-in result [:poll-counts :live-observed])))
+    (is (false? (:valid? (check-usage compat [observed (poll :initial 1) timeout]))))
+    (is (false? (:valid? (check-usage compat [cert fresh timeout]))))
+    (is (false? (:valid? (check-usage {:scanner-append-only? true} [observed fresh timeout]))))
+    (let [bad (assoc-in (usage-final) [:value :data-usage-total-objects] 1)]
+      (is (some #(= :quiet-verify-data-usage-totals-mismatch (:type %))
+                (:errors (check-usage {} [cert bad])))))))
