@@ -21,12 +21,17 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 68 (count workloads/workloads)))
+  (is (= 61 (count workloads/workloads)))
   (is (= 6 (count workloads/express-workloads)))
   (is (= 3 (count workloads/ephyra-workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 7 (count workloads/storage-workloads)))
-  (is (= 19 (count workloads/enterprise-workloads)))
+  (is (= 12 (count workloads/enterprise-workloads)))
+  (is (= 7 (count workloads/enterprise-stubs)))
+  (doseq [k [:pool-expansion :pool-decommission :pool-rebalance :audit :tiering :tiered-restore :s3-tables]]
+    (is (not (some #{k} (core/suite-workloads :enterprise))))
+    (is (not (some #{k} (core/suite-workloads :all))))
+    (is (:unimplemented-stub? ((get core/cli-workloads k) {:bucket "test"}))))
   (is (= 9 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
