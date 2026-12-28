@@ -19,3 +19,14 @@ lein run test --topology 3x2 --workload encrypted-tier-history \
 ```
 
 These histories record S3 responses and the named tier reported by RustFS. Verifying ciphertext physically written on remote media requires storage-side evidence.
+
+## SSE-S3 with no service default KMS key
+
+`sse-s3-without-kms-default` runs the versioned history with explicit `AES256`. Before writes, each node must reject an SSE-KMS PUT with the error indicating that the running KMS service has no default key. Two acknowledged SSE-S3 versions and all final full and range reads must report `AES256`, omit the KMS key ID and return their expected bytes.
+
+Enable a KMS backend on every test node without setting `RUSTFS_KMS_DEFAULT_KEY_ID`. Provision the same `RUSTFS_SSE_S3_MASTER_KEY` on every node. For the local backend, also configure its key directory and local KMS master key. Then run the workload against the test cluster.
+
+```sh
+lein run test --topology 3x2 --workload sse-s3-without-kms-default \
+  --bucket jepsen-sse-s3
+```

@@ -1,5 +1,5 @@
 (ns rustfs.jepsen.encrypted-versions
-  "Version-pinned SSE-KMS histories, including a retry of an ILM transition after overwrite."
+  "Version-pinned encrypted histories, including an ILM transition retry after overwrite."
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -21,6 +21,18 @@
 
 (def ^:private selections [[:old :full] [:old :range] [:new :full] [:new :range] [:current :full]])
 (defn- good-id? [id] (and (string? id) (not (str/blank? id)) (not= "null" id)))
+(defn- sse-s3? [test] (= :sse-s3-without-kms-default (:workload test)))
+
+(defn- check-missing-default! [conn bucket key op]
+  (try
+    (s3/put-object! conn bucket key "KMS default control" :encryption "aws:kms")
+    (assoc op :type :fail :error :unexpected-kms-write)
+    (catch Exception e
+      (let [{:keys [status code message]} (s3/classify-exception e)]
+        (if (and (= [400 "InvalidRequest"] [status code])
+                 (some-> message (str/includes? "KMS service has no default key")))
+          (assoc op :type :ok)
+          (assoc op :type :fail :error [:unverified-kms-default status code]))))))
 
 (defn- install-tier! [http conn test endpoint bucket key]
   (let [{:keys [cold-tier-endpoint cold-tier-bucket transition-storage-class]} test]
@@ -49,7 +61,7 @@
              :conn (s3/make-client {:endpoint ep :access-key (:access-key test) :secret-key (:secret-key test)
                                     :timeout-ms (:request-timeout-ms test 5000)}))))
   (setup! [_ test]
-    (when (seq (:kms-key-id test))
+    (when (or (sse-s3? test) (seq (:kms-key-id test)))
       (locking versions
         (when-not (:bucket-ready? @versions)
           (s3/ensure-bucket! conn bucket :versioned? true)
@@ -58,15 +70,20 @@
           (swap! versions assoc :bucket-ready? true)))))
   (invoke! [_ test op]
     (let [{:keys [key slot part]} (:value op)
-          key-id (:kms-key-id test)
+          sse-s3 (sse-s3? test)
+          key-id (when-not sse-s3 (:kms-key-id test))
           tier (:transition-storage-class test)
           slot-id (get-in @versions [key slot])
           op (update op :value assoc :node node)]
       (try
         (cond
-          (str/blank? key-id) (assoc op :type :fail :error :kms-key-not-configured)
+          (= :kms-default-probe (:f op))
+          (check-missing-default! conn bucket (str key "-probe-" node) op)
+
+          (and (not sse-s3) (str/blank? key-id)) (assoc op :type :fail :error :kms-key-not-configured)
           (= :kms-put (:f op))
-          (let [res (s3/put-object! conn bucket key (get-in fixtures [slot :body]) :kms-key-id key-id)]
+          (let [res (s3/put-object! conn bucket key (get-in fixtures [slot :body])
+                                    :encryption (when sse-s3 "AES256") :kms-key-id key-id)]
             (when (good-id? (:version-id res))
               (swap! versions assoc-in [key slot] (:version-id res)))
             (-> op (assoc :type :ok)
@@ -106,7 +123,7 @@
 (defn- paired-ops [history]
   (second
    (reduce (fn [[pending done] {:keys [process type index f value] :as op}]
-             (if-not (#{:kms-put :kms-transition :kms-cold-observation :kms-load-get :kms-final-get} f)
+             (if-not (#{:kms-default-probe :kms-put :kms-transition :kms-cold-observation :kms-load-get :kms-final-get} f)
                [pending done]
                (if (= :invoke type)
                  [(assoc pending process {:f f :start index :query value}) done]
@@ -114,14 +131,14 @@
                    [(dissoc pending process) (cond-> done (= f (:f call)) (conj (merge op call)))]))))
            [{} []] history)))
 
-(defn- observed-errors [op acks key-id ready?]
+(defn- observed-errors [op acks encryption key-id ready?]
   (let [{:keys [key slot part]} (:query op)
         {:keys [requested-version] :as actual} (:value op)
         written-slot (if (= :current slot) :new slot)
         ack (get acks [key written-slot])
         vid (get-in ack [:value :version-id])
         expected (merge (get-in fixtures [written-slot part])
-                        {:version-id vid :kms-key-id key-id :encryption "aws:kms"
+                        {:version-id vid :kms-key-id key-id :encryption encryption
                          :requested-version (when-not (= :current slot) vid)})]
     (when (and ack (< (:index ack) (:start op)))
       (cond
@@ -137,7 +154,11 @@
     (check [_ test history _]
       (let [ops (paired-ops history)
             nodes (set (:nodes test))
-            key-id (:kms-key-id test)
+            sse-s3 (sse-s3? test)
+            encryption (if sse-s3 "AES256" "aws:kms")
+            key-id (when-not sse-s3 (:kms-key-id test))
+            default-probes (filter #(= :kms-default-probe (:f %)) ops)
+            verified-defaults (into #{} (map #(get-in % [:value :node])) (filter #(= :ok (:type %)) default-probes))
             tier (:transition-storage-class test)
             puts (filter #(and (= :kms-put (:f %)) (= :ok (:type %))) ops)
             acks (into {} (map (fn [op] [(mapv (:query op) [:key :slot]) op]) puts))
@@ -155,14 +176,18 @@
             ready? (fn [op] (or (empty? (:faults test)) (and barrier (< barrier (:start op)))))
             errors (vec
                     (concat
+                     (when sse-s3
+                       (for [op ops
+                             :when (and (= :fail (:type op)) (#{:kms-default-probe :kms-put} (:f op)))]
+                         {:type :sse-s3-setup-failure :index (:index op) :error (:error op)}))
                      (for [op puts
                            :let [v (:value op)]
                            :when (or (not (good-id? (:version-id v)))
-                                     (not= key-id (:kms-key-id v)) (not= "aws:kms" (:encryption v)))]
+                                     (not= key-id (:kms-key-id v)) (not= encryption (:encryption v)))]
                        {:type :invalid-encrypted-write-ack :index (:index op) :value v})
                      (when (and old new (= (get-in old [:value :version-id]) (get-in new [:value :version-id])))
                        [{:type :reused-version-id}])
-                     (keep (fn [op] (when-let [err (observed-errors op acks key-id (ready? op))]
+                     (keep (fn [op] (when-let [err (observed-errors op acks encryption key-id (ready? op))]
                                       (assoc err :index (:index op) :node (get-in op [:value :node])
                                              :selection (select-keys (:query op) [:slot :part])))) reads)))
             transition (fn [attempt] (first (filter #(and (= :ok (:type %)) (= :kms-transition (:f %))
@@ -188,7 +213,8 @@
             missing (vec (for [n (sort nodes) [slot part] selections :when (not (seen [n slot part]))] [n slot part]))
             load-sample? (some #(and (= :kms-load-get (:f %)) (= :ok (:type %)) new
                                      (= k (get-in % [:query :key])) (< (:index new) (:start %))) reads)
-            complete? (and (seq key-id) (= 1 (count keys-written)) (= 2 (count puts)) old new
+            complete? (and (if sse-s3 (= nodes verified-defaults) (seq key-id))
+                           (= 1 (count keys-written)) (= 2 (count puts)) old new
                            (< (:index old) (:start new)) (seq nodes) (empty? missing) load-sample?
                            (or (empty? (:faults test)) barrier) (or (not cold?) cold-order?))]
         {:valid? (cond (seq errors) false complete? true :else :unknown)
@@ -209,6 +235,7 @@
         during (atom -1)]
     {:client (->EncryptedClient nil nil nil nil bucket versions cold? key)
      :warmup-generator (gen/phases
+                        (when (sse-s3? opts) (gen/each-node (one :kms-default-probe {})))
                         (one :kms-put {:slot :old})
                         (when cold? (one :kms-transition {:attempt :initial}))
                         (when (and cold? (seq (:kms-key-id opts)) (seq (:transition-storage-class opts)))

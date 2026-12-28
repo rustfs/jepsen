@@ -11,14 +11,17 @@
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
             [jepsen.tests :as tests]
+            [rustfs.jepsen.cert-verdict :as cert-verdict]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.ephyra-prop :as eprop]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork])
   (:import [java.net URI]
            [java.security MessageDigest]
+           [java.time Instant]
            [java.util HexFormat]))
 
 (defn parse-csv-keywords
@@ -55,7 +58,9 @@
     :expansion-rebalance-all-features
     :expansion-gate})
 
-(def ^:private cli-workloads
+(def cli-workloads
+  "All workloads accepted by `-w / --workload`, including `:bulk-delete-windowed-s3c1307`
+  (`:advanced`) and `:unversioned-overwrite-recovery` (`:storage`)."
   (merge rwork/workloads rwork/explicitly-configured-workloads))
 
 (defn- file-sha256 [path]
@@ -96,7 +101,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, 16x4, 32x2, 32x4, 64x2, 64x4, 128x2, 128x4, 256x2, 256x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -111,11 +116,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :ephyra :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -204,6 +209,12 @@
     :parse-fn #(Long/parseLong %)
     :validate [#(>= % 5242880) "S3/RustFS requires non-final multipart parts >= 5242880 bytes (5 MiB)."]]
 
+   [nil "--verify-http1-etag" "Probe exact HTTP/1.0 UploadPart ETag spelling on every recovered multipart coordinator."
+    :default false]
+
+   [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
+    :default false]
+
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 
@@ -239,6 +250,11 @@
    [nil "--s3-port PORT" "RustFS S3 HTTP port."
     :default 9000
     :parse-fn #(Long/parseLong %)]
+
+   [nil "--ssh-port PORT" "SSH port for Jepsen control connections."
+    :default 22
+    :parse-fn #(Long/parseLong %)
+    :validate [#(<= 1 % 65535) "Must be between 1 and 65535."]]
 
    [nil "--access-key KEY" "RustFS root access key."
     :default "rustfsadmin"]
@@ -291,13 +307,29 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--ready-timeout-sec SEC" "Override the S3 readiness deadline for this run (default 60 seconds)."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--request-timeout-ms MS" "Per-request S3 HTTP/socket timeout in milliseconds."
     :default 5000
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
    [nil "--skip-os-setup" "Use jepsen.os/noop when target VMs/containers are already provisioned."
-    :default false]])
+    :default false]
+
+   [nil "--ephyra-seed SEED" "Deterministic PRNG seed for Ephyra stateful S3 workloads."
+    :default 20261208
+    :parse-fn #(Long/parseLong %)]
+
+   [nil "--ephyra-replay SPEC" "Replay an Ephyra seed[:iter] or EDN op-sequence file/vector."
+    :default nil
+    :validate [#(or (nil? %)
+                    (try
+                      (boolean (eprop/parse-replay-spec %))
+                      (catch Throwable _ false)))
+               "Invalid --ephyra-replay spec; expected <seed>[:iter], EDN file, or EDN vector."]]])
 
 (defn rustfs-test
   "Construct a complete Jepsen test map for RustFS (invoking the workload
@@ -325,7 +357,12 @@
                              :active-pools-atom active-pools-atom
                              :dynamic-env-atom dynamic-env-atom
                              :nodes nodes
-                             :db db-impl)
+                             :db db-impl
+                             :test-start-time (or (:test-start-time opts) (Instant/now))
+                             :ssh (assoc (or (:ssh opts) {})
+                                         :port (long (or (:ssh-port opts)
+                                                         (get-in opts [:ssh :port])
+                                                         22))))
                 expansion?
                 (assoc :node-drives (expansion/node-drives-map nodes (:topology opts) (:expansion-scenario opts))
                        :active-expansion-nodes
@@ -383,31 +420,40 @@
                                :timeline (timeline/html)
                                :workload (:checker workload)})
                     :generator full-gen}
-             (:db-fixture workload) (assoc :workload-db-fixture (:db-fixture workload))
+             (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
+                                       (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
+             (:replay-plan workload) (assoc :ephyra-plan (:replay-plan workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
+
+(defn suite-workloads
+  "Return the ordered collection of workload keywords selected by `--suite`."
+  [suite]
+  (case (or suite :core)
+    :core (keys rwork/core-workloads)
+    :storage (sort (keys rwork/storage-workloads))
+    :enterprise (sort (keys rwork/enterprise-workloads))
+    :scanner (sort (keys rwork/scanner-workloads))
+    :scanner-full (sort (keys rwork/scanner-full-workloads))
+    :composite (sort (keys rwork/composite-workloads))
+    :upgrade (sort (keys rwork/upgrade-workloads))
+    :advanced (sort (keys rwork/advanced-workloads))
+    :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
+    :cert [:register :append :conditional-cas :repl-delete-marker-chaos :rolling-upgrade-cas]
+    :ephyra (sort (keys rwork/ephyra-workloads))
+    :all (sort (keys rwork/workloads))))
 
 (defn all-tests
   "Matrix of workloads for `lein run test-all` selected by `--suite`."
   [opts]
-  (let [selected (case (:suite opts :core)
-                   :core (keys rwork/core-workloads)
-                   :storage (sort (keys rwork/storage-workloads))
-                   :enterprise (sort (keys rwork/enterprise-workloads))
-                   :scanner (sort (keys rwork/scanner-workloads))
-                   :scanner-full (sort (keys rwork/scanner-full-workloads))
-                   :composite (sort (keys rwork/composite-workloads))
-                   :upgrade (sort (keys rwork/upgrade-workloads))
-                   :advanced (sort (keys rwork/advanced-workloads))
-                   :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
-                   :all (sort (keys rwork/workloads)))]
-    (for [w selected]
-      (rustfs-test (assoc opts :workload w)))))
+  (for [w (suite-workloads (:suite opts :core))]
+    (rustfs-test (assoc opts :workload w))))
 
 (defn -main
   [& args]
   (cli/run!
    (merge (cli/single-test-cmd {:test-fn rustfs-test :opt-spec cli-opts})
           (cli/test-all-cmd {:tests-fn all-tests :opt-spec cli-opts})
-          (cli/serve-cmd))
+          (cli/serve-cmd)
+          (cert-verdict/cert-verdict-cmd))
    args))

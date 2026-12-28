@@ -131,10 +131,15 @@
               :head405-heal-retries 0
               :premature-restore-expiry? false
               :tierless-bucket-walks 0
-              :tier-corrupt-orphan-skipped? true}]
-    (testing "accepts clean scanner ILM/replication/tier coupling"
+              :tier-corrupt-orphan-skipped? true
+              :in-flight 0
+              :repl-delete-converged? true}]
+    (testing "accepts clean scanner ILM/replication/tier coupling with 0 in-flight and 100% delete convergence"
       (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value base}]) {})))))
-    (testing "rejects deleted ILM resurrection (#8620), backfill abandon (#8768), HEAD 405 loop (#7959), restore race (#8834), tierless walk (#8758)"
+    (testing "returns :unknown when :in-flight or :repl-delete-converged? evidence is absent"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value (dissoc base :in-flight)}]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value (dissoc base :repl-delete-converged?)}]) {})))))
+    (testing "rejects deleted ILM resurrection (#8620), backfill abandon (#8768), HEAD 405 loop (#7959), restore race (#8834), tierless walk (#8758), leaked in-flight & unconverged deletes (#9892)"
       (doseq [bad [(assoc base :deleted-rule-still-expiring? true)
                    (assoc base :already-deleted-error-storm 31000)
                    (assoc base :backfill-completed? false)
@@ -142,8 +147,16 @@
                    (assoc base :head405-heal-retries 12)
                    (assoc base :premature-restore-expiry? true)
                    (assoc base :tierless-bucket-walks 5)
-                   (assoc base :tier-corrupt-orphan-skipped? false)]]
-        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value bad}]) {}))))))))
+                   (assoc base :tier-corrupt-orphan-skipped? false)
+                   (assoc base :in-flight 2)
+                   (assoc base :repl-delete-converged? false)]]
+        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value bad}]) {})))))
+      (is (= :replication-in-flight-leaked
+             (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value (assoc base :in-flight 3)}]) {})
+                 :errors first :type)))
+      (is (= :replication-delete-convergence-failed
+             (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-ilm-repl-verify :value (assoc base :repl-delete-converged? false)}]) {})
+                 :errors first :type))))))
 
 (deftest scanner-pool-fence-checker-test
   (let [chk (sc/scanner-pool-fence-checker)
@@ -296,4 +309,92 @@
                                          {:status 200 :body body} {:baseline {"n1" {:last-cycle-end 5}}})]
           (is (false? (:valid? result)))
           (is (some #(= :scanner-concurrency-pinned-at-one (:type %)) (:errors result)))
-          (is (some #(= :online-drive-stuck-faulty-until-restart (:type %)) (:errors result))))))))
+          (is (some #(= :online-drive-stuck-faulty-until-restart (:type %)) (:errors result)))))))
+
+  (testing "S6 :scanner-repl-config-reload churns replication config and :scanner-ilm-repl-verify captures :in-flight and delete convergence"
+    (let [{:keys [client]} ((sw/scanner-workloads :scanner-ilm-repl-coupling) {:bucket "fixture"})
+          st (atom {:repl-configured? true
+                    :repl-arn "arn:rustfs:replication::fixture-replica"
+                    :repl-target-endpoint "http://n1:9000"
+                    :repl-target-bucket "fixture-replica"
+                    :repl-deleted-keys #{"ilm-repl/del-churn-0"}})
+          c (assoc client :node "n1" :conn :mock-conn :http :mock-http :state st)
+          reloads (atom [])]
+      (with-redefs [s3/put-bucket-replication! (fn [_ b arn & {:keys [priority rule-id]}]
+                                                 (swap! reloads conj {:bucket b :arn arn :priority priority :rule-id rule-id})
+                                                 :ok)
+                    s3/make-client (constantly :mock-tc)
+                    s3/close-client! (constantly nil)
+                    s3/list-versions! (fn [_ _ & _]
+                                        {:versions []
+                                         :delete-markers [{:key "ilm-repl/del-churn-0" :version-id "dm-1" :latest? true}]})
+                    admin/admin-request! (fn [{:keys [path]}]
+                                           (if (clojure.string/includes? path "replication/mrf")
+                                             {:status 200 :body "{\"PendingCount\":0,\"QueuedCount\":0,\"TotalFailedCount\":0,\"InFlightCount\":0}"}
+                                             {:status 200 :body "{}"}))]
+        (let [rel-op (client/invoke! c {:s3-port 9000}
+                                     {:type :invoke :f :scanner-repl-config-reload
+                                      :value {:priority 2 :rule-id "s6-repl-reload-churn"}})
+              ver-op (client/invoke! c {:s3-port 9000}
+                                     {:type :invoke :f :scanner-ilm-repl-verify})]
+          (is (= :ok (:type rel-op)))
+          (is (= 1 (count @reloads)))
+          (is (= 2 (:priority (first @reloads))))
+          (is (= 0 (get-in ver-op [:value :in-flight])))
+          (is (true? (get-in ver-op [:value :repl-delete-converged?])))
+          (is (= 1 (get-in ver-op [:value :repl-config-reloads]))))))))
+
+(deftest scanner-ilm-repl-per-key-lock-serialization-test
+  (testing "ScannerJepsenClient serializes S3 put/delete + :repl-deleted-keys state updates per key"
+    (let [{:keys [client]} ((sw/scanner-workloads :scanner-ilm-repl-coupling) {:bucket "fixture"})
+          _ (swap! (:state client) assoc
+                   :repl-configured? true
+                   :repl-arn "arn:rustfs:replication::fixture-replica"
+                   :repl-target-endpoint "http://n1:9000"
+                   :repl-target-bucket "fixture-replica")
+          c1 (assoc client :node "n1" :conn :c1 :http :h1)
+          c2 (assoc client :node "n2" :conn :c2 :http :h2)
+          s3-latest (atom {})
+          s3-lock (Object.)
+          target-key "ilm-repl/del-churn-0"]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (Thread/sleep 2)
+                                     (locking s3-lock
+                                       (swap! s3-latest assoc k :live))
+                                     {:sha256 (s3/sha256-hex body) :version-id "v1"})
+                    s3/delete-object! (fn [_ _ k & _]
+                                        (Thread/sleep 2)
+                                        (locking s3-lock
+                                          (swap! s3-latest assoc k :deleted))
+                                        {:version-id "dm-1" :delete-marker? true})
+                    s3/make-client (constantly :mock-tc)
+                    s3/close-client! (constantly nil)
+                    s3/list-versions! (fn [_ _ & _]
+                                        (let [st (get @s3-latest target-key)]
+                                          (if (= :deleted st)
+                                            {:versions []
+                                             :delete-markers [{:key target-key :version-id "dm-1" :latest? true}]}
+                                            {:versions [{:key target-key :version-id "v1" :latest? true}]
+                                             :delete-markers []})))
+                    admin/admin-request! (fn [{:keys [path]}]
+                                           (if (clojure.string/includes? path "replication/mrf")
+                                             {:status 200 :body "{\"PendingCount\":0,\"QueuedCount\":0,\"TotalFailedCount\":0,\"InFlightCount\":0}"}
+                                             {:status 200 :body "{}"}))]
+        (let [f1 (future
+                   (dotimes [i 15]
+                     (client/invoke! c1 {:s3-port 9000}
+                                     {:type :invoke :f (if (even? i) :scanner-put :scanner-delete)
+                                      :value {:key target-key}})))
+              f2 (future
+                   (dotimes [i 15]
+                     (client/invoke! c2 {:s3-port 9000}
+                                     {:type :invoke :f (if (odd? i) :scanner-put :scanner-delete)
+                                      :value {:key target-key}})))]
+          @f1
+          @f2
+          (let [s3-is-deleted? (= :deleted (get @s3-latest target-key))
+                state-has-deleted? (contains? (:repl-deleted-keys @(:state client)) target-key)
+                ver-op (client/invoke! c1 {:s3-port 9000} {:type :invoke :f :scanner-ilm-repl-verify})]
+            (is (= s3-is-deleted? state-has-deleted?))
+            (when s3-is-deleted?
+              (is (true? (get-in ver-op [:value :repl-delete-converged?]))))))))))
