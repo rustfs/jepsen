@@ -134,6 +134,7 @@
             Tag
             Tagging
             Transition
+            UploadPartCopyRequest
             UploadPartRequest
             UploadPartRequest$Builder
             UploadPartResponse
@@ -529,9 +530,9 @@
 
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
-  `if-match`, `if-none-match`, `write-offset-bytes` (S3 Express append),
+  `metadata`, `if-match`, `if-none-match`, `write-offset-bytes` (S3 Express append),
   SSE-KMS/SSE-S3, SSE-C (`:ssec-key`), or checksum headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match write-offset-bytes
+  [^S3Client client bucket key body & {:keys [metadata if-match if-none-match write-offset-bytes
                                               encryption kms-key-id
                                               ssec-key ssec-algorithm ssec-key-md5
                                               checksum-algorithm checksum-sha256 checksum-crc32]}]
@@ -560,6 +561,7 @@
         _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
         _ (when (some? write-offset-bytes)
             (.writeOffsetBytes b (Long/valueOf (long write-offset-bytes))))
+        _ (when metadata (.metadata b ^java.util.Map metadata))
         ^PutObjectRequest req (.build b)
         ^PutObjectResponse resp (.putObject client req (RequestBody/fromBytes bytes))]
     (cond-> {:etag (normalize-etag (.eTag resp))
@@ -586,10 +588,10 @@
                     {:range range-spec}))))
 
 (defn get-object!
-  "Read object at `bucket`/`key` (optionally specific `version-id`, `:range`,
+  "Read object at `bucket`/`key` (optionally specific `version-id`, `:range`, `:if-match`, `:if-none-match`,
   or SSE-C `:ssec-key`). Returns payload bytes, SHA-256, ETag, version ID,
   content-range, SSE-C headers, and storage class."
-  [^S3Client client bucket key & {:keys [version-id range ssec-key ssec-algorithm ssec-key-md5 checksum-mode]}]
+  [^S3Client client bucket key & {:keys [version-id range if-match if-none-match ssec-key ssec-algorithm ssec-key-md5 checksum-mode]}]
   (let [^GetObjectRequest$Builder b (-> (GetObjectRequest/builder)
                                         (.bucket ^String bucket)
                                         (.key ^String key))
@@ -604,12 +606,15 @@
         _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
         _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
         _ (when checksum-mode (.checksumMode b ^String checksum-mode))
+        _ (when if-match (.ifMatch b ^String if-match))
+        _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
         ^GetObjectRequest req (.build b)
         ^ResponseBytes resp-bytes (.getObjectAsBytes client req)
         ^bytes raw (.asByteArray resp-bytes)
         ^GetObjectResponse resp (.response resp-bytes)]
     {:body (String. raw StandardCharsets/UTF_8)
      :bytes raw
+     :metadata (into {} (.metadata resp))
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :encryption (.serverSideEncryptionAsString resp)
@@ -642,17 +647,17 @@
 
 (defn list-objects-v2!
   "List objects in `bucket` via ListObjectsV2 with optional `:prefix`,
-  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?`.
+  `:delimiter`, `:start-after`, `:continuation-token`, `:max-keys`, and `:paginate?`.
   When `:max-keys` is supplied without `:paginate? true`, `:paginate?` defaults to
   `false` so single-page bounded calls preserve `:truncated?` and
   `:next-continuation-token`; otherwise `:paginate?` defaults to `true`.
   Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ...
   :next-continuation-token ... :pages ...}`."
-  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]}]
+  [^S3Client client bucket & {:keys [prefix delimiter start-after continuation-token max-keys paginate?]}]
   (let [auto-paginate? (if (some? paginate?)
                          (boolean paginate?)
                          (nil? max-keys))]
-    (loop [token nil
+    (loop [token continuation-token
            seen-tokens #{}
            objects []
            prefixes []
@@ -908,12 +913,13 @@
 
 (defn copy-object!
   "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`."
-  [^S3Client client src-bucket src-key dst-bucket dst-key & {:keys [metadata-directive metadata]}]
+  [^S3Client client src-bucket src-key dst-bucket dst-key & {:keys [metadata-directive metadata if-match]}]
   (let [b (-> (CopyObjectRequest/builder)
               (.sourceBucket src-bucket)
               (.sourceKey src-key)
               (.destinationBucket dst-bucket)
               (.destinationKey dst-key))
+        _ (when if-match (.copySourceIfMatch b ^String if-match))
         _ (when metadata-directive
             (.metadataDirective b (if (= :replace metadata-directive)
                                     MetadataDirective/REPLACE
@@ -923,6 +929,20 @@
         resp (.copyObject client (.build b))]
     {:etag (some-> (.copyObjectResult resp) (.eTag) normalize-etag)
      :version-id (.versionId resp)}))
+
+(defn upload-part-copy!
+  "Copy the source object into a multipart upload and return the completion entry."
+  [^S3Client client src-bucket src-key dst-bucket dst-key upload-id part-number]
+  (let [resp (.uploadPartCopy client
+                              (-> (UploadPartCopyRequest/builder)
+                                  (.sourceBucket src-bucket)
+                                  (.sourceKey src-key)
+                                  (.destinationBucket dst-bucket)
+                                  (.destinationKey dst-key)
+                                  (.uploadId upload-id)
+                                  (.partNumber (int part-number))
+                                  (.build)))]
+    {:part-number part-number :etag (some-> (.copyPartResult resp) (.eTag))}))
 
 (defn put-object-retention!
   "Apply WORM Object Lock retention (`:compliance` or `:governance`) until `retain-until-instant`."

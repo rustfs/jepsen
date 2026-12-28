@@ -7,7 +7,10 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as ctl]
+            [rustfs.jepsen.nemesis :as rnem]
             [jepsen.generator :as gen]
+            [jepsen.generator.context :as gctx]
             [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
@@ -252,33 +255,54 @@
 ;; 4. :donor-shard-provenance
 ;; ---------------------------------------------------------------------------
 
-(deftest donor-shard-provenance-checker-test
-  (let [chk (ac/donor-shard-provenance-checker)
-        base [{:process 0 :type :ok :f :seed-target-donor-pair
-               :value {:target-key "target-0" :target-sha256 "t-sha"
-                       :donor-key "donor-0" :donor-sha256 "d-sha" :size 262144}}
-              {:process :nemesis :type :info :f :swap-donor-shard :value {:node "n1" :swapped? true}}
-              {:process 1 :type :ok :f :provenance-get
-               :value {:key "target-0" :status 200 :found? true :sha256 "t-sha"
-                       :matches-target? true :matches-donor? false}}
-              {:process 0 :type :ok :f :provenance-deep-heal
-               :value {:swap-observed? true :marked-verified-healthy-unrepaired? false
-                       :donor-bytes-returned? false :repaired-or-rejected? true}}]]
-    (testing "PASS when swapped shard is repaired/rejected and never serves donor bytes"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when no swap was observed or no deep heal ran"
-      (let [no-swap (-> (vec (remove #(= :swap-donor-shard (:f %)) base))
-                        (assoc-in [2 :value :swap-observed?] false))
-            no-heal (pop base)]
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-swap) {}))))
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-heal) {}))))))
-    (testing "FAIL when GetObject returns HTTP 200 with donor SHA-256 or deep heal falsely marks verified_healthy"
-      (let [donor-200 (assoc-in base [2 :value] {:key "target-0" :status 200 :found? true
-                                                 :sha256 "d-sha" :matches-donor? true})
-            false-healthy (assoc-in base [3 :value :marked-verified-healthy-unrepaired?] true)]
-        (is (= :donor-shard-bytes-served-as-200 (-> (checker/check chk nil (mk-history donor-200) {}) :errors first :type)))
-        (is (= :deep-heal-false-verified-healthy-on-swapped-shard
-               (-> (checker/check chk nil (mk-history false-healthy) {}) :errors first :type)))))))
+(deftest donor-shard-provenance-client-physical-disk-check-test
+  (let [opts {:nodes ["n1" "n2" "n3"] :bucket "prov-bkt" :s3-port 9000 :topology :3x1}
+        wl (aw/donor-shard-provenance-workload opts)
+        c (assoc (:client wl) :conn :c :http :h :endpoint "http://n1:9000")
+        chk (:checker wl)
+        seed-op {:process 0 :type :ok :f :seed-target-donor-pair
+                 :value {:target-key "target-0" :target-sha256 "t-obj-sha"
+                         :donor-key "donor-0" :donor-sha256 "d-obj-sha" :size 262144}}
+        get-op {:process 1 :type :ok :f :provenance-get
+                :value {:key "target-0" :status 200 :found? true :sha256 "t-obj-sha"}}
+        check (fn [ops] (checker/check chk opts (mk-history ops) {}))
+        run (fn [digest summary]
+              (with-redefs [rnem/inject-donor-shard-swap!
+                            (constantly {:node "n1" :drive-idx 1 :bucket "prov-bkt"
+                                         :target-part "/drive/target-0/part.1"
+                                         :donor-part "/drive/donor-0/part.1"
+                                         :backup-part "/backup/part.1"
+                                         :target-shard-sha256 "orig" :donor-shard-sha256 "donor"
+                                         :swapped? true})
+                            admin/trigger-bucket-heal! (constantly {:status 200 :body (str "{\"summary\":\"" summary "\"}")})
+                            s3/get-object! (constantly {:sha256 "t-obj-sha" :bytes (.getBytes "ok")})
+                            ctl/on-nodes (fn [_ [node] _] {node (str digest "|orig|donor\n")})]
+                (let [heal-op (client/invoke! c opts {:process 0 :type :invoke :f :provenance-deep-heal})]
+                  (into [seed-op get-op heal-op]
+                        (map #(client/invoke! (assoc c :endpoint (topo/endpoint-url % 9000))
+                                              opts {:process 1 :type :invoke :f :provenance-final-get})
+                             (:nodes opts))))))]
+    (swap! (:state c) assoc-in [:pairs "target-0"] (:value seed-op))
+    (let [ok (run "orig" "healed")
+          failed (check (run "donor" "verified_healthy"))]
+      (is (true? (:valid? (check ok))) (pr-str (check ok)))
+      (is (false? (:valid? failed)))
+      (is (= #{:swapped-shard-still-contains-donor-bytes :deep-heal-false-verified-healthy-on-swapped-shard}
+             (set (map :type (:errors failed)))))
+      (doseq [ops [(pop ok) (assoc ok 5 (nth ok 4))
+                   (run nil "healed") (run "donor" "running")
+                   (assoc-in ok [2 :value :during] {:status 0})
+                   (assoc-in ok [2 :value :swap-details :donor-shard-sha256] "orig")
+                   (assoc-in ok [2 :value :physical-shard-check :node] "n2")
+                   (assoc-in ok [2 :value :heal-status] 503)
+                   (assoc-in ok [4 :type] :fail)
+                   (update-in ok [4 :value] dissoc :sha256)]]
+        (is (= :unknown (:valid? (check ops))) (pr-str (check ops))))
+      (doseq [ops [(run "other" "healed") (assoc-in ok [1 :value :sha256] "d-obj-sha")
+                   (assoc-in ok [2 :value :during :sha256] "d-obj-sha")
+                   (assoc-in ok [3 :value :found?] false)
+                   (assoc-in ok [4 :value :sha256] "wrong")]]
+        (is (false? (:valid? (check ops))) (pr-str (check ops)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. :quota-v2-sharded-chaos
@@ -287,32 +311,117 @@
 (deftest quota-v2-sharded-chaos-checker-test
   (let [chk (ac/quota-v2-sharded-chaos-checker)
         lim (* 16 1024 1024)
+        cluster-test {:bucket "q" :nodes ["n1" "n2" "n3"] :s3-port 9000}
         base [{:process 0 :type :ok :f :qv2-put
                :value {:key "qv2/k1" :write-bytes 131072 :live-bytes-before 0 :live-bytes-after 131072 :limit-bytes lim}}
               {:process 1 :type :ok :f :qv2-trailing-slash-put
                :value {:key "qv2/dir/" :write-bytes 65536 :live-bytes-before 131072 :live-bytes-after 196608 :limit-bytes lim}}
               {:process 2 :type :ok :f :qv2-upload-part
                :value {:key "qv2/mpu" :write-bytes 5242880 :aborted? true :live-bytes-before 196608 :live-bytes-after 196608 :limit-bytes lim}}
+              {:process 0 :type :fail :f :qv2-put
+               :value {:key "qv2/over-quota-post-heal" :write-bytes (+ lim 65536) :live-bytes-before 196608
+                       :limit-bytes lim :over-quota-probe? true :quota-exceeded? true :code "QuotaExceeded"}
+               :error [:definite-fail 403 "QuotaExceeded" "Bucket quota exceeded"]}
               {:process 0 :type :ok :f :qv2-final-verify
-               :value {:limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}]]
-    (testing "PASS when all low-water writes succeed and usage stays within hard quota"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when quota unconfigured or no writes verified"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (last base) [:value :unconfigured?] true)]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (pop base)) {})))))
-    (testing "FAIL on false QuotaExceeded below 50% limit or admitted over-quota write"
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n1:9000" :limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}
+              {:process 1 :type :ok :f :qv2-final-verify
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n2:9000" :limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}
+              {:process 2 :type :ok :f :qv2-final-verify
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n3:9000" :limit-bytes lim :reported-used-bytes 200704 :live-committed-bytes 196608}}]]
+    (testing "PASS when low-water writes succeed, over-quota probe is rejected, and all nodes converge within drift bound"
+      (let [res (checker/check chk cluster-test (mk-history base) {})]
+        (is (true? (:valid? res)))
+        (is (= 3 (:verified-endpoints res)))
+        (is (= 4096 (:max-observed-drift-bytes res)))
+        (is (= (* 256 1024) (:drift-bound-bytes res)))))
+    (testing "A quota service outage is not a low-water quota rejection"
+      (let [unavailable {:process 0 :type :info :f :qv2-put
+                         :value {:key "qv2/k2" :write-bytes 131072 :live-bytes-before 196608
+                                 :limit-bytes lim :quota-exceeded? false}
+                         :error [:indeterminate 503 "ServiceUnavailable" "quota service unavailable"]}]
+        (is (true? (:valid? (checker/check chk cluster-test (mk-history (conj base unavailable)) {}))))))
+    (testing ":unknown when quota unconfigured, over-quota probe never rejected, or fewer than all cluster nodes verified"
+      (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history [(assoc-in (last base) [:value :unconfigured?] true)]) {}))))
+      (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history (subvec base 0 4)) {}))))
+      (doseq [history [(assoc-in base [6 :value :endpoint] "http://unrelated:9000")
+                       (assoc-in base [6 :value :endpoint] "http://n1:9000")
+                       (assoc-in base [6 :value :reported-used-bytes] -1)
+                       (assoc-in base [6 :value :reported-used-bytes] nil)
+                       (assoc-in base [6 :value :stats-status] 503)
+                       (assoc-in base [6 :value :config-status] 503)
+                       (assoc-in base [6 :value :stats-bucket] "another")
+                       (assoc-in base [6 :value :config-limit-bytes] 1000)
+                       (assoc-in base [6 :value :protocol] 1)
+                       (assoc-in base [5 :value :protocol] nil)
+                       (assoc-in base [3 :value :quota-exceeded?] false)
+                       (assoc-in base [3 :error] [:indeterminate 503 "ServiceUnavailable" "quota service unavailable"])
+                       (assoc-in base [3 :type] :info)
+                       (assoc-in base [3 :value :key] "qv2/over-quota-during")
+                       (conj base (last base))]]
+        (is (not= true (:valid? (checker/check chk cluster-test (mk-history history) {})))))
+      ;; Missing over-quota probe rejection -> :unknown (anti-vacuous)
+      (let [no-over-probe (vec (concat (subvec base 0 3) (subvec base 4)))]
+        (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history no-over-probe) {})))))
+      ;; Only 1 of 3 nodes verified -> :unknown
+      (let [one-node-only (subvec base 0 5)]
+        (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history one-node-only) {}))))))
+    (testing "FAIL on false QuotaExceeded below 50% limit, admitted over-quota probe, |reported - live| drift exceeded, or cross-node divergence"
       (let [false-qe (conj base {:process 1 :type :fail :f :qv2-put
                                  :value {:key "qv2/k2" :write-bytes 131072 :live-bytes-before 196608
                                          :limit-bytes lim :quota-exceeded? true}
                                  :error [:definite-fail 403 "QuotaExceeded" "quota exceeded"]})
-            over-admitted (conj base {:process 1 :type :ok :f :qv2-put
-                                      :value {:key "qv2/big" :write-bytes 1048576
-                                              :live-bytes-before lim :live-bytes-after (+ lim 1048576)
-                                              :limit-bytes lim}})
-            over-final (assoc-in base [3 :value :reported-used-bytes] (+ lim 4096))]
-        (is (= :false-quota-exceeded-below-half-limit (-> (checker/check chk nil (mk-history false-qe) {}) :errors first :type)))
-        (is (= :over-quota-write-admitted (-> (checker/check chk nil (mk-history over-admitted) {}) :errors first :type)))
-        (is (= :post-heal-usage-exceeds-hard-quota (-> (checker/check chk nil (mk-history over-final) {}) :errors first :type)))))))
+            over-probe-admitted (conj base {:process 1 :type :ok :f :qv2-put
+                                            :value {:key "qv2/over-quota-admitted" :write-bytes (+ lim 65536)
+                                                    :live-bytes-before 196608 :live-bytes-after (+ 196608 lim 65536)
+                                                    :limit-bytes lim :over-quota-probe? true}})
+            over-final (assoc-in base [4 :value :reported-used-bytes] (+ lim 4096))
+            drift-exceeded (assoc-in base [4 :value :reported-used-bytes] (+ 196608 (* 512 1024)))
+            reported-diverge (-> base
+                                 (assoc-in [4 :value :reported-used-bytes] 196608)
+                                 (assoc-in [5 :value :reported-used-bytes] (+ 196608 (* 512 1024))))
+            live-diverge (assoc-in base [5 :value :live-committed-bytes] (+ 196608 131072))]
+        (is (= :false-quota-exceeded-below-half-limit (-> (checker/check chk cluster-test (mk-history false-qe) {}) :errors first :type)))
+        (is (= :over-quota-write-admitted (-> (checker/check chk cluster-test (mk-history over-probe-admitted) {}) :errors first :type)))
+        (is (= :post-heal-usage-exceeds-hard-quota (-> (checker/check chk cluster-test (mk-history over-final) {}) :errors first :type)))
+        (is (= :quota-reported-live-drift-exceeded (-> (checker/check chk cluster-test (mk-history drift-exceeded) {}) :errors first :type)))
+        (is (some #(= :quota-cross-node-reported-divergence (:type %))
+                  (:errors (checker/check chk cluster-test (mk-history reported-diverge) {}))))
+        (is (= :quota-cross-node-live-divergence (-> (checker/check chk cluster-test (mk-history live-diverge) {}) :errors first :type)))
+        ;; Tight explicit drift bound catches small 4 KiB drift on node 3
+        (is (= :quota-reported-live-drift-exceeded
+               (-> (checker/check chk cluster-test (mk-history base) {:max-quota-drift-bytes 1024}) :errors first :type)))))))
+
+(deftest quota-v2-workload-emits-over-quota-probes-and-verifies-all-nodes-test
+  (let [opts {:bucket "qv2-bkt" :quota-limit-bytes 65536 :nodes ["n1" "n2" "n3"] :s3-port 9000}
+        wl (aw/quota-v2-sharded-chaos-workload opts)
+        c (assoc (:client wl) :conn :c :http :h :endpoint "http://n1:9000")
+        test-map (merge opts {:concurrency 3})
+        ctx (gctx/context test-map)
+        complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 1000000)))
+        final-ops (gtest/invocations (gtest/simulate test-map ctx (gen/clients (:final-generator wl)) complete))
+        main-ops (gtest/invocations (gtest/simulate test-map ctx (gen/clients (gen/limit 200 (:generator wl))) complete))
+        over-ops (filter #(true? (get-in % [:value :over-quota-probe?])) final-ops)
+        main-over-ops (filter #(true? (get-in % [:value :over-quota-probe?])) main-ops)
+        verify-ops (filter #(= :qv2-final-verify (:f %)) final-ops)]
+    (is (= 1 (count over-ops)))
+    (is (> (get-in (first over-ops) [:value :size]) 65536))
+    (is (pos? (count main-over-ops)))
+    (is (every? #(> (get-in % [:value :size]) 65536) main-over-ops))
+    (is (= 3 (count verify-ops)))
+    (is (= #{0 1 2} (set (map :process verify-ops))))
+    (testing "client preserves :over-quota-probe? true on QuotaExceeded rejection"
+      (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "quota exceeded" {:class :definite-fail :status 403 :code "QuotaExceeded" :message "Bucket quota exceeded"})))
+                    s3/classify-exception ex-data]
+        (let [res (client/invoke! c opts (first over-ops))]
+          (is (= :fail (:type res)))
+          (is (true? (get-in res [:value :over-quota-probe?])))
+          (is (true? (get-in res [:value :quota-exceeded?]))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. :slow-lock-rpc-h2-chaos
@@ -398,37 +507,12 @@
 
 (deftest s3-tables-rename-chaos-checker-test
   (let [chk (ac/s3-tables-rename-chaos-checker)
-        base [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b" :status 204}}
-              {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
-              {:process 0 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n1:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}
-              {:process 1 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n2:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}]]
-    (testing "PASS when warehouse recovers cleanly with matching cross-node catalog metadata"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when S3 Tables is unconfigured or no rename attempts observed"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :table-rename-final-verify
-                                                                    :value {:unconfigured? true}}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (nth base 2) [:value :rename-attempts-observed?] false)]) {})))))
-    (testing "FAIL on permanent 503 active_rename_id wedge, cross-node divergence, or table lost"
-      (let [wedged (assoc-in base [2 :value :active-rename-id-stuck?] true)
-            diverged (assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
-            lost (assoc-in base [2 :value :table-lost?] true)]
-        (is (= :permanent-503-active-rename-id-wedge (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))
-        (is (= :cross-node-table-catalog-divergence (-> (checker/check chk nil (mk-history diverged) {}) :errors first :type)))
-        (is (= :table-lost-during-rename (-> (checker/check chk nil (mk-history lost) {}) :errors first :type)))))))
+        legacy [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b"}}
+                {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
+                {:process 0 :type :ok :f :table-rename-final-verify
+                 :value {:endpoint "http://n1:9000" :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}}}]]
+    (testing "A snapshot id and a single LIST cannot prove a competing commit or a complete cluster recovery"
+      (is (= :unknown (:valid? (checker/check chk {} (mk-history legacy) {})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. :versioned-site-repl-bulk-purge
@@ -1434,3 +1518,43 @@
                (-> (checker/check chk nil (mk-history dup-sched) {}) :errors first :type)))
         (is (= :mrf-responsibility-not-cleared-after-recheck
                (-> (checker/check chk nil (mk-history not-cleared) {}) :errors first :type)))))))
+
+(deftest quota-v2-wire-evidence-per-endpoint
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0 :quota-limit-bytes 1024}
+        c (:client (aw/quota-v2-sharded-chaos-workload opts))
+        reqs (atom [])
+        samples (atom [])
+        invoke (fn [node]
+                 (:value (client/invoke! (assoc c :endpoint (str "http://" node ":9100"))
+                                         opts {:type :invoke :f :qv2-final-verify})))
+        response (fn [{:keys [method path] :as req}]
+                   (swap! reqs conj req)
+                   (cond
+                     (= "PUT" method) {:status 200}
+                     (= "/rustfs/admin/v3/quota/q" path)
+                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":1024,\"quota_type\":\"HARD\",\"reservation_protocol\":2}"}
+                     (= "/rustfs/admin/v3/quota-stats/q" path)
+                     (let [doc (first @samples)]
+                       (swap! samples rest) doc)))
+        no-usage {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":null,\"size\":0}"}
+        measured {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":0}"}]
+    (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
+                  admin/make-http-client (constantly :h) admin/close-http-client! (constantly nil)
+                  s3/ensure-bucket! (constantly nil) s3/list-objects! (constantly [])
+                  admin/admin-request! response]
+      (client/setup! c opts)
+      (is (== 2 (get (admin/parse-json-body (first @reqs)) "reservation_protocol")))
+      (reset! samples [no-usage {:status 503} measured])
+      (let [missing (invoke "n1") failed (invoke "n2") zero (invoke "n2")]
+        (is (nil? (:reported-used-bytes missing)))
+        (is (= :quota-unmeasured (:reason missing)))
+        (is (= 503 (:stats-status failed)))
+        (is (= :quota-stats-unavailable (:reason failed)))
+        (is (admin/quota-evidence? "q" 2 1024 zero))
+        (is (= 0 (:reported-used-bytes zero)))
+        (is (= ["http://n2:9100" "http://n2:9100"] (mapv :endpoint (take-last 2 @reqs)))))
+      (reset! samples [no-usage measured])
+      (let [v (admin/await-quota-evidence! {:endpoint "http://n1:9100" :bucket "q" :protocol 2
+                                          :limit-bytes 1024 :quota-wait-ms 2000 :live-bytes 0})]
+        (is (= 0 (:reported-used-bytes v)))
+        (is (empty? @samples))))))

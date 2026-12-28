@@ -260,6 +260,7 @@
    :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v3/scanner/status"
    :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
+   :account-info            "/rustfs/admin/v3/accountinfo"
    :data-usage              "/rustfs/admin/v3/datausageinfo"
    :heal                    "/rustfs/admin/v3/heal/"
    :background-heal-status  "/rustfs/admin/v3/background-heal/status"
@@ -361,15 +362,22 @@
                             (false? (get doc "healing"))
                             (= 404 (:status r)))]
               (if done?
-                start-resp
+                (assoc start-resp
+                       :poll-status (:status r)
+                       :heal-complete? (boolean (and (map? doc) (not= "stopped" summary)
+                                                     (or (= "finished" summary)
+                                                         (false? (get doc "healing"))))))
                 (do (Thread/sleep 500)
                     (recur r))))))))))
 
 (defn set-bucket-quota!
   "Configure a bucket quota via `PUT /rustfs/admin/v3/quota/{bucket}`."
-  [{:keys [http endpoint bucket quota-bytes quota-type access-key secret-key timeout-ms]
+  [{:keys [http endpoint bucket quota-bytes quota-type reservation-protocol access-key secret-key timeout-ms]
     :or {quota-type "hard" timeout-ms 10000}}]
-  (let [body (format "{\"quota\":%d,\"quota_type\":\"%s\"}" (long quota-bytes) (name quota-type))]
+  (let [body (format "{\"quota\":%d,\"quota_type\":\"%s\"%s}"
+                     (long quota-bytes) (name quota-type)
+                     (if reservation-protocol
+                       (format ",\"reservation_protocol\":%d" (long reservation-protocol)) ""))]
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "PUT"
@@ -391,6 +399,55 @@
                    :access-key access-key
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
+
+(defn- quota-bytes [x]
+  ;; Admin JSON numbers are BigDecimals. Reject fractions instead of truncating.
+  (when (and (number? x) (<= 0 x Long/MAX_VALUE) (== x (long x))) (long x)))
+
+(defn quota-evidence?
+  "Both reads must independently identify the requested bucket and hard limit.
+  QuotaStats deliberately has no reservation_protocol field."
+  [bucket protocol limit v]
+  (and (string? bucket) (= bucket (:bucket v) (:stats-bucket v))
+       (= 200 (:config-status v) (:stats-status v))
+       (= protocol (:protocol v)) (= :hard (:mode v))
+       (integer? limit) (pos? limit) (= limit (:config-limit-bytes v) (:limit-bytes v))
+       (integer? (:reported-used-bytes v)) (<= 0 (:reported-used-bytes v))))
+
+(defn await-quota-evidence!
+  "Read configuration and usage from this endpoint. A successful stats response
+  with current_usage=null is an unmeasured scanner baseline, never zero.
+  Retain the last HTTP and wire evidence on timeout."
+  [{:keys [endpoint bucket protocol limit-bytes live-bytes quota-wait-ms] :as opts}]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long (or quota-wait-ms 45000))))
+        request (select-keys opts [:http :endpoint :bucket :access-key :secret-key])
+        read! (fn [f req] (try (f req) (catch java.io.IOException _ {:status 0})))]
+    (loop []
+      (let [config-resp (read! admin-request! (assoc request :method "GET" :path (quota-bucket-path bucket)))
+            stats-resp (read! get-bucket-quota-stats! request)
+            config (response-json config-resp)
+            stats (response-json stats-resp)
+            sample {:endpoint endpoint :config-status (:status config-resp) :stats-status (:status stats-resp)
+                    :bucket (get config "bucket") :stats-bucket (get stats "bucket")
+                    :mode (when (= "hard" (some-> (get config "quota_type") str str/lower-case)) :hard)
+                    :protocol (quota-bytes (get config "reservation_protocol"))
+                    :config-limit-bytes (quota-bytes (get config "quota"))
+                    :limit-bytes (quota-bytes (get stats "quota_limit"))
+                    :reported-used-bytes (quota-bytes (get stats "current_usage"))}
+            known? (quota-evidence? bucket protocol limit-bytes sample)
+            reason (cond
+                     (not= 200 (:config-status sample)) :quota-config-unavailable
+                     (not= 200 (:stats-status sample)) :quota-stats-unavailable
+                     (not= bucket (:bucket sample) (:stats-bucket sample)) :quota-wrong-bucket
+                     (not= protocol (:protocol sample)) :quota-wrong-protocol
+                     (nil? (:reported-used-bytes sample)) :quota-unmeasured
+                     (not known?) :quota-config-mismatch)]
+        (if (and (< (System/nanoTime) deadline)
+                 (or (not known?)
+                     (and (some? live-bytes) (not= live-bytes (:reported-used-bytes sample))
+                          (<= (max live-bytes (:reported-used-bytes sample)) limit-bytes))))
+          (do (Thread/sleep 500) (recur))
+          (cond-> sample reason (assoc :reason reason)))))))
 
 (defn get-top-locks!
   "Inspect active distributed locks via `GET /rustfs/admin/v3/top/locks`."

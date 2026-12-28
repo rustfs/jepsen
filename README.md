@@ -23,12 +23,12 @@ The `versioned` workload also seeds two plain versions before faults and repeats
 Three additional workloads exercise versioned SSE-KMS reads, encrypted ILM transition retries and OIDC key rotation. Select them individually with `--workload` or together with `--suite identity-encryption`. See [encrypted version and tier histories](docs/encrypted-history.md) and [OIDC rotation](docs/oidc-rotation.md).
 
 Plus 7 dedicated distributed storage-engine chaos workloads (`--suite storage`):
-- `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`:crash-all`)
+- `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`--faults crash-all`). Two warmup objects must survive a confirmed kill and restart of all nodes, then be readable on every endpoint.
 - `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
 - `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
 - `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
 - `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
-- `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
+- `hdd-slow-disk`: Single-drive HDD gray-failure (`--faults slow-disk`, require successful reads and writes inside a confirmed fault window and verification through every restored endpoint) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
 - [`unversioned-overwrite-recovery`](docs/overwrite-recovery.md) checks overwrite rollback, acknowledged writes, version tags and residue on every endpoint after restart. The four-node matrix includes process, partition and drive faults.
 
 For [RustFS #10197](https://github.com/rustfs/rustfs/issues/10197), run `crash-recovery` with `--faults crash-all --rustfs-env RUSTFS_DURABILITY_MODE=strict --rustfs-env RUSTFS_DELETE_LOG_ENABLE=true`. This records two unversioned deletes and a same-key replacement, then sends one DeleteObjects request for the newest explicit version of each of two keys in a separate versioned bucket. After restart, every endpoint must omit the deleted unversioned key and return the replacement's exact payload. On the versioned bucket, each deleted VersionId must remain absent, each older version must be readable by VersionId and as the current version with its original bytes, and ListObjectVersions must report exactly the older versions as current with no delete markers. The result's `:crash-recovery-evidence` covers the acknowledged mutations, process crash, restart and endpoint reads. Verify delete-log activation separately with evidence from the candidate. A power-loss run also needs a block-device fault that discards unsynced writes.
@@ -137,6 +137,27 @@ For [RustFS #10671](https://github.com/rustfs/rustfs/issues/10671), run `--topol
 For rustfs/rustfs#9933, use `--topology 4x4 --pools 1 --workload degraded-put-register --faults kill --request-timeout-ms 15000` with at least four clients. The workload stops a known node, drives ordinary concurrent writes to one unversioned key, and waits for a complete MRF observation with zero active responsibilities after the node returns. It reads all four endpoints, stops a different coordinator, and repeats the reads with the returning node required for quorum. Knossos checks the history. The outage checker requires successful writes through two surviving endpoints and flags failed or indeterminate writes from surviving coordinators. For rustfs/rustfs#10164, the same run also requires every surviving coordinator to read an intact canary while the first victim remains offline. This checks S3 availability at read quorum during degraded writes; the RustFS native tests separately exercise heal dispatch and MRF cooldown. The second cut must be witnessed in the history, and only reads that finish before the cut node restarts count toward recovered quorum. This case uses an actual node outage and does not inject MRF receipt delays.
 
 For rustfs/rustfs#10266 and #10267, run `--topology 4x4 --pools 1 --workload delete-marker-recovery --faults stale-disk-rejoin`. The workload repeats a suspended-bucket null delete while a node is isolated and once more after it rejoins. The checker requires a complete empty MRF checkpoint observation before the fault, a positive active count and tracked bytes during isolation, and a complete empty MRF observation after recovery. It also verifies the sole current null marker and the older version bytes through every S3 endpoint. Use a fresh test cluster so the MRF observations reflect this workload's writes.
+
+#### Scanner usage during continuous writes
+
+For [RustFS #10810](https://github.com/rustfs/rustfs/issues/10810), use a fresh unversioned bucket on a disposable cluster. This example assumes an AccountInfo schema that omits `bucket_incarnation`.
+
+```bash
+lein run test \
+  --topology 4x4 --workload scanner-usage-convergence --bucket usage-hot \
+  --local-binary /path/to/linux-rustfs --scanner-append-only \
+  --faults kill --concurrency 8 --rate 40 --time-limit 120 \
+  --scanner-usage-wait-sec 90 --allow-unincarnated-account-info
+```
+
+Run a baseline with `--faults none` and a full restart with `--faults crash-all`. The generator issues writes and polls before the first fault, continues through the timed workload, then polls after recovery before final verification. `--scanner-usage-wait-sec` sets separate time budgets for warmup, recovery sampling and waiting for a later scanner certificate. Each defaults to 30 seconds. Allow enough time for a full sweep.
+
+- `--scanner-append-only` uses distinct PUTs and skips deletes, lifecycle rules and the quota fixture. The default workload retains mixed writes, deletes, ILM and quota checks.
+- RustFS 1.1.0 exposes only scan progress on AccountInfo. Use `--scanner-account-progress-only` to replay that schema. The checker does not equate progress with a completed estimate. Missing cross-API evidence is `:unknown`, and a certified row regressing to initial scan still fails.
+- The append-only mode requires a matching completed estimate in DataUsageInfo and AccountInfo between acknowledged PUTs. A changing publication does not count toward `:poll-counts :live-observed`. A certified-only run returns `:unknown` when it misses the hot-bucket path. Increase the workload or rate to keep the first scan busy.
+- With `--scanner-append-only` and either `--faults kill` or `--faults crash-all`, the checker requires a successful stop and subsequent restart of the affected nodes. A full crash must cover every configured node. The recovery poll must start after the cluster reports all nodes ready. Missing evidence yields `:unknown`. Mixed fault schedules do not guarantee that each requested fault runs.
+- While a bucket has only an estimate, `initial_scan` can remain true, `scan_progress` can restart and `/info` can report snapshot unavailability. Once observed, a bucket must retain an estimate or a measurement. The checker compares non-overlapping polls and requires complete samples on both sides of a restart.
+- After writes stop, each Site A coordinator must independently return a complete final observation. Missing, failed or duplicated coordinator observations leave the run inconclusive. The checker compares object counts and bytes against paginated LIST, checks that the append-only inventory retains acknowledged keys and verifies the cluster totals in `/info`. Strict mode requires matching bucket incarnations on both DataUsageInfo and AccountInfo. `--allow-unincarnated-account-info` permits a missing AccountInfo incarnation and records `:account-info-unincarnated-compat`. It still checks the DataUsageInfo incarnation, certificate timestamp and any populated incarnation mismatch.
 
 ### 3. Testing a Locally Built RustFS Binary
 

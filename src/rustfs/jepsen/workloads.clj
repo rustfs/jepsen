@@ -14,6 +14,7 @@
             [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.api-compat :as api]
             [rustfs.jepsen.availability :as availability]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
@@ -25,12 +26,14 @@
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
             [rustfs.jepsen.express-workloads :as exwork]
+            [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
+            [rustfs.jepsen.suspended-versioning :as suspended]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.replacement-timeout :as replacement-timeout]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
@@ -1000,14 +1003,19 @@
          {:expired-retention-chaos rdm/expired-retention-chaos-workload
           :availability availability/workload
           :expansion-gate expansion/workload
+          :list-pressure lp/workload
           :scanner-hot-observation hot/workload
           :sse-s3-without-kms-default (partial enc/workload false)
           :degraded-put-register degraded-put-register-workload
           :delete-marker-recovery delete-markers/workload
           :unmounted-drive-restart unmounted-drive/workload
           :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+          :suspended-versioning suspended/workload
           :replacement-timeout replacement-timeout/workload
           :replacement-delete-remnant replacement-timeout/workload
           :partition-delete-storm expansion/partition-delete-storm-workload
           :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-          :http1-expect-continue expansion/http1-expect-continue-workload}))
+          :http1-expect-continue expansion/http1-expect-continue-workload
+          :conditional-get (partial api/workload :conditional-get)
+          :copy-object (partial api/workload :copy-object)
+          :create-bucket-compat (partial api/workload :create-bucket-compat)}))

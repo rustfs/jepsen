@@ -17,6 +17,7 @@
             [rustfs.jepsen.ephyra-prop :as eprop]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.temporal-checker :as temporal]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork])
   (:import [java.net URI]
@@ -216,6 +217,22 @@
    [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
     :default false]
 
+   [nil "--scanner-usage-wait-sec SEC" "Override the 30-second scanner usage warmup, recovery and final certificate deadlines."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--scanner-account-progress-only" "RustFS 1.1.0 AccountInfo has scan_progress only. Missing observed_usage is inconclusive."
+    :id :scanner-account-progress-only?
+    :default false]
+
+   [nil "--scanner-append-only" "Exercise #10810 with distinct PUTs, no deletes, lifecycle rules or quota fixture (scanner-usage-convergence)."
+    :id :scanner-append-only?
+    :default false]
+
+   [nil "--allow-unincarnated-account-info" "Allow AccountInfo?view=snapshot rows that omit bucket_incarnation (numeric + certificate-timestamp convergence mode for RustFS BucketAccessInfo wire schemas without bucket_incarnation; DataUsageInfo bucket_incarnation and populated AccountInfo incarnation equality remain required)."
+    :id :allow-unincarnated-account-info?
+    :default false]
+
    [nil "--verify-degraded-empty-list-parts" "Require at least one successful degraded empty ListParts observation under tolerated node or drive faults."
     :default false]
 
@@ -336,6 +353,16 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--list-object-count N" "Seed count for list-pressure. Use 622669 for rustfs/rustfs#9395 scale."
+    :default 2000
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--list-object-bytes N" "Bytes per object for list-pressure. Use 66657 to approximate the reported average."
+    :default 1
+    :parse-fn #(Integer/parseInt %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--key-count N" "Number of distinct object keys for multi-key workloads."
     :default 4
     :parse-fn #(Long/parseLong %)
@@ -447,12 +474,18 @@
                     :pure-generators true
                     :plot {:nemeses (:perf nem-pkg)}
                     :checker (checker/compose
-                              {:perf (checker/perf {:nemeses (:perf nem-pkg)})
-                               :stats (rcheck/operation-stats-checker)
-                               :exceptions (checker/unhandled-exceptions)
-                               :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
-                               :timeline (timeline/html)
-                               :workload (:checker workload)})
+                              (cond-> {:perf (checker/perf {:nemeses (:perf nem-pkg)})
+                                       :stats (rcheck/operation-stats-checker)
+                                       :exceptions (checker/unhandled-exceptions)
+                                       :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
+                                       :timeline (timeline/html)
+                                       :workload (:checker workload)}
+                                (and (= :scanner-usage-convergence (:workload opts'))
+                                     (:scanner-append-only? opts'))
+                                (assoc :temporal (temporal/non-quiescent-temporal-checker
+                                                  {:require-monotonic-evidence? true
+                                                   :scanner-nodes (topo/site-a-nodes opts')
+                                                   :bucket (:bucket opts' "jepsen")}))))
                     :generator full-gen}
              (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
                                        (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))

@@ -837,17 +837,19 @@
                             "  mkdir -p \"" slow-disk-cgroup "\" 2>/dev/null || true; "
                             "  if [ -w \"" slow-disk-cgroup "/io.max\" ] && [ -f \"" rdb/pid-file "\" ]; then "
                             "    pid=$(cat \"" rdb/pid-file "\" 2>/dev/null || true); "
-                            "    if [ -n \"$pid\" ]; then echo \"$pid\" > \"" slow-disk-cgroup "/cgroup.procs\" 2>/dev/null || true; fi; "
+                            "    [ -n \"$pid\" ] && echo \"$pid\" > \"" slow-disk-cgroup "/cgroup.procs\" 2>/dev/null && "
+                            "    grep -qx \"$pid\" \"" slow-disk-cgroup "/cgroup.procs\" && "
                             "    echo \"$mm rbps=" rbps " wbps=" wbps " riops=" iops " wiops=" wiops "\" > \"" slow-disk-cgroup "/io.max\" 2>/dev/null && "
                             "      { echo \"cgroup-v2 $mm\"; exit 0; }; "
                             "  fi; "
                             "fi; "
                             ;; Fallback: bounded direct-IO + fsync loop saturating only this drive
+                            "dd if=/dev/zero of=\"" dir "/" slow-disk-load-name "\" bs=64k count=64 conv=fdatasync status=none; "
                             "nohup bash -c 'while true; do dd if=/dev/zero of=\"" dir "/" slow-disk-load-name "\" bs=64k count=64 conv=fdatasync status=none 2>/dev/null || sleep 0.2; done' >/dev/null 2>&1 & "
                             "echo $! > \"" dir "/" slow-disk-pid-name "\"; "
-                            "echo \"io-stress none\"")
+                            "kill -0 $!; echo \"io-stress none\"")
                 res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-                raw (str/trim (str (get res node "io-stress none")))
+                raw (str/trim (str (get res node)))
                 [mode mm] (str/split raw #"\s+" 2)
                 maj-min (when (and mm (not= "none" mm)) mm)
                 rec {:node node :dir dir :mode mode :maj-min maj-min
@@ -1315,9 +1317,6 @@
         script (str "set -e; "
                     "if [ ! -d \"" dir "\" ]; then echo 'SKIPPED|missing-bucket-dir'; exit 0; fi; "
                     "target=$(find \"" dir "\" -type f -name 'part.1' -path '*/" target-prefix "*' 2>/dev/null | sort | head -n 1); "
-                    "if [ -z \"$target\" ]; then "
-                    "  target=$(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort | head -n 1); "
-                    "fi; "
                     "if [ -z \"$target\" ]; then echo 'SKIPPED|no-target-part1'; exit 0; fi; "
                     "tsz=$(stat -c '%s' \"$target\"); "
                     "donor=''; "
@@ -1326,31 +1325,30 @@
                     "    donor=\"$cand\"; break; "
                     "  fi; "
                     "done; "
-                    "if [ -z \"$donor\" ]; then "
-                    "  for cand in $(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort); do "
-                    "    if [ \"$cand\" != \"$target\" ] && [ \"$(stat -c '%s' \"$cand\")\" = \"$tsz\" ]; then "
-                    "      donor=\"$cand\"; break; "
-                    "    fi; "
-                    "  done; "
-                    "fi; "
                     "if [ -z \"$donor\" ]; then echo 'SKIPPED|no-equal-length-donor-part1'; exit 0; fi; "
+                    "tsha=$(sha256sum \"$target\" 2>/dev/null | awk '{print $1}'); "
+                    "dsha=$(sha256sum \"$donor\" 2>/dev/null | awk '{print $1}'); "
+                    "if [ -z \"$tsha\" ] || [ -z \"$dsha\" ] || [ \"$tsha\" = \"$dsha\" ]; then echo 'SKIPPED|unproven-substitution'; exit 0; fi; "
                     "mkdir -p \"" donor-backup-dir "\"; "
                     "cp -f \"$target\" \"" backup-file "\"; "
-                    "cat \"$donor\" > \"$target\"; "
-                    "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz\"")
+                    "if ! cat \"$donor\" > \"$target\" || ! cmp -s \"$donor\" \"$target\"; then "
+                    "cat \"" backup-file "\" > \"$target\"; echo 'SKIPPED|swap-write-failed'; exit 0; fi; "
+                    "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz|$tsha|$dsha\"")
         res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
         raw (str/trim (str (get res node "SKIPPED|no-output")))
         parts (str/split raw #"\|")]
     (if (= "SWAPPED" (first parts))
-      (let [[_ target-part donor-part backup-path sz-str] parts
-            entry {:node node
-                   :drive-idx drive-idx
-                   :bucket bucket
-                   :target-part target-part
-                   :donor-part donor-part
-                   :backup-part backup-path
-                   :size (try (Long/parseLong sz-str) (catch Throwable _ 0))
-                   :swapped? true}]
+      (let [[_ target-part donor-part backup-path sz-str target-sha donor-sha] parts
+            entry (cond-> {:node node
+                           :drive-idx drive-idx
+                           :bucket bucket
+                           :target-part target-part
+                           :donor-part donor-part
+                           :backup-part backup-path
+                           :size (try (Long/parseLong sz-str) (catch Throwable _ 0))
+                           :swapped? true}
+                    (not (str/blank? target-sha)) (assoc :target-shard-sha256 (str/trim target-sha))
+                    (not (str/blank? donor-sha)) (assoc :donor-shard-sha256 (str/trim donor-sha)))]
         (when backups-atom
           (swap! backups-atom conj entry))
         entry)
