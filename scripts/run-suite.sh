@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Execute a Jepsen workload suite (core, storage, enterprise, scanner, scanner-full, composite, or all)
+# Execute a Jepsen workload suite (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, or all)
 # against a running topology.
 
 TOPO="${1:-4x4}"
@@ -13,21 +13,21 @@ SSH_USER="${JEPSEN_SSH_USER:-jepsen}"
 SSH_KEY="${JEPSEN_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 POOLS="${JEPSEN_POOLS:-1}"
 
-if [[ "${TOPO}" == "4x4" || "${TOPO}" == "4x2" ]]; then
+if [[ "${TOPO}" == "4x4" || "${TOPO}" == "4x2" || "${TOPO}" == "4x1" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-8}"
-elif [[ "${TOPO}" == "3x2" ]]; then
+elif [[ "${TOPO}" == "3x2" || "${TOPO}" == "3x1" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-6}"
 elif [[ "${TOPO}" == "dual-3x2" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-12}"
 else
-  echo "Usage: $0 <4x4|3x2|4x2|dual-3x2> [core|storage|enterprise|scanner|scanner-full|composite|all]" >&2
+  echo "Usage: $0 <4x4|3x2|4x2|3x1|4x1|dual-3x2> [core|storage|enterprise|scanner|scanner-full|composite|upgrade|advanced|identity-encryption|all]" >&2
   exit 1
 fi
 
 case "${SUITE}" in
-  core|storage|enterprise|scanner|scanner-full|composite|all) ;;
+  core|storage|enterprise|scanner|scanner-full|composite|upgrade|advanced|identity-encryption|all) ;;
   *)
-    echo "Unknown suite '${SUITE}'. Expected one of: core, storage, enterprise, scanner, scanner-full, composite, all" >&2
+    echo "Unknown suite '${SUITE}'. Expected one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all" >&2
     exit 1
     ;;
 esac
