@@ -27,6 +27,7 @@
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
+            [rustfs.jepsen.suspended-versioning :as suspended]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.replacement-timeout :as replacement-timeout]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
@@ -903,6 +904,7 @@
    :delete-marker-recovery delete-markers/workload
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+   :suspended-versioning suspended/workload
    :replacement-timeout replacement-timeout/workload
    :replacement-delete-remnant replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
