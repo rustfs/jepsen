@@ -421,7 +421,7 @@
           worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])
           incomplete-body (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "IncompleteBody" :extract-partial-stored? false}}])
           partial-stored (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? true}}])]
-      (is (true? (:valid? (checker/check chk nil good {}))))
+      (is (= :unknown (:valid? (checker/check chk nil good {}))) "one stats snapshot alone is insufficient")
       (is (false? (:valid? (checker/check chk nil over {}))))
       (is (false? (:valid? (checker/check chk nil worm {}))))
       (is (false? (:valid? (checker/check chk nil incomplete-body {}))))
@@ -628,3 +628,45 @@
       (is (number? put-seed-idx))
       (is (number? copy-seed-idx))
       (is (< put-seed-idx copy-seed-idx)))))
+
+(deftest quota-reservation-deletes-and-quiet-burst
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9000 :quota-wait-ms 0}
+        {:keys [client checker]} (ew/quota-workload opts)
+        c (assoc client :node "n1")
+        inventory (atom {"q-seed" 64})
+        put! (fn [_ _ k v]
+               (when (re-find #"q-burst" k) (Thread/sleep 20))
+               (swap! inventory assoc k (count v)))
+        invoke (fn [node f]
+                 (client/invoke! (assoc c :node node) opts {:process 0 :type :invoke :f f}))
+        run (fn [ops] (checker/check checker opts (mk-history ops) {}))]
+    (swap! (:state c) assoc :quota-limit-bytes 4096)
+    (with-redefs [s3/put-object! put!
+                  s3/list-objects! (fn [& _] (mapv (fn [[k size]] {:key k :size size}) @inventory))
+                  s3/delete-object! (fn [_ _ k] (swap! inventory dissoc k))
+                  admin/admin-request! (fn [req]
+                                         (is (= "/rustfs/admin/v3/quota/q" (:path req)))
+                                         {:status 200 :body "{\"bucket\":\"q\",\"reservation_protocol\":1}"})
+                  admin/get-bucket-quota-stats!
+                  (constantly {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":3584}"})]
+      (let [ops [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)
+                 (invoke "n1" :quota-check) (invoke "n2" :quota-check)]]
+        (is (true? (:valid? (run ops))) (pr-str (run ops)))
+        (is (= 3584 (reduce + (vals @inventory))))
+        (is (true? (get-in ops [0 :value :empty-after-delete?])))
+        (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
+                   (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
+                   (assoc-in ops [2 :value :protocol] 2)
+                   (assoc-in ops [0 :value :empty-after-delete?] false)
+                   (update-in ops [1 :value :outcomes]
+                              #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
+          (is (= :unknown (:valid? (run h))) (pr-str (run h))))
+        (doseq [[path value expected]
+                [[[0 :value :second-put :outcome] :quota-exceeded :quota-delete-did-not-free-bytes]
+                 [[1 :value :outcomes 1 :outcome] :lock-timeout :quota-lock-serializes-puts]
+                 [[1 :value :outcomes 2 :outcome] :quota-exceeded :quota-burst-refused-below-limit]
+                 [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
+                 [[3 :value :objects] {} :quota-final-inventory-mismatch]]]
+          (let [result (run (assoc-in ops path value))]
+            (is (false? (:valid? result)))
+            (is (some #(= expected (:type %)) (:errors result)))))))))

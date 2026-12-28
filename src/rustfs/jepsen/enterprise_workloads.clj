@@ -260,6 +260,88 @@
         (s3/close-client! c)
         (admin/close-http-client! h)))))
 
+(defn- quota-put [conn bucket key size]
+  (let [payload (byte-array size)
+        start (System/nanoTime)
+        outcome (try
+                  (s3/put-object! conn bucket key payload)
+                  :ok
+                  (catch Exception e
+                    (let [{:keys [status code message]} (s3/classify-exception e)
+                          reason (str code " " message)]
+                      (cond
+                        (re-find #"(?i)namespace[_ -]?lock[_ -]?timeout" reason) :lock-timeout
+                        (and (number? status) (re-find #"(?i)quota.*exceed" reason)) :quota-exceeded
+                        :else :unavailable))))]
+    {:key key :size size :start start :end (System/nanoTime) :outcome outcome}))
+
+(defn- quota-inventory [conn bucket]
+  (let [rows (s3/list-objects! conn bucket)
+        objects (into {} (map (juxt :key :size)) rows)]
+    (when (and (sequential? rows) (= (count rows) (count objects))
+               (every? string? (keys objects))
+               (every? #(and (integer? %) (not (neg? %))) (vals objects)))
+      objects)))
+
+(defn- release-quota! [conn bucket limit]
+  ;; The two distinct writes fit individually, but not together. A small
+  ;; post-delete PUT might succeed even if no reservation was credited.
+  (let [before (quota-inventory conn bucket)]
+    (when (and (number? limit) (pos? limit) (seq before)
+               (every? #(re-matches #"q-(?:seed|[0-9]+|copy-[0-9]+)" %) (keys before)))
+      (doseq [key (keys before)] (s3/delete-object! conn bucket key))
+      (when (= {} (quota-inventory conn bucket))
+        (let [size (quot (* 3 limit) 4)
+              first-put (quota-put conn bucket "q-release" size)
+              deleted? (and (= :ok (:outcome first-put))
+                            (= {"q-release" size} (quota-inventory conn bucket))
+                            (do (s3/delete-object! conn bucket "q-release")
+                                (= {} (quota-inventory conn bucket))))]
+          {:limit-bytes limit :deleted-bytes (reduce + (vals before))
+           :first-put first-put :empty-after-delete? (boolean deleted?)
+           :second-put (when deleted? (quota-put conn bucket "q-refill" size))})))))
+
+(defn- quota-burst! [conn bucket]
+  ;; Rendezvous outside the per-key locks. Preserve actual SDK call intervals
+  ;; so an accidentally sequential run cannot establish concurrent coverage.
+  (let [ready (java.util.concurrent.CountDownLatch. 8)
+        start (promise)
+        workers (mapv (fn [i]
+                        (future
+                          (.countDown ready)
+                          (when @start (quota-put conn bucket (str "q-burst-" i) 64))))
+                      (range 8))
+        ready? (try (.await ready 10 java.util.concurrent.TimeUnit/SECONDS)
+                    (catch InterruptedException _ false))]
+    (deliver start ready?)
+    (when ready? (mapv deref workers))))
+
+(defn- quota-final [conn http test endpoint bucket]
+  (let [objects (quota-inventory conn bucket)
+        live (when objects (reduce + 0 (vals objects)))
+        opts {:http http :endpoint endpoint :bucket bucket
+              :access-key (:access-key test) :secret-key (:secret-key test)}
+        config (admin/response-json (signed-admin-get http test endpoint (admin/quota-bucket-path bucket)))
+        protocol (get config "reservation_protocol")
+        deadline (+ (System/currentTimeMillis) (:quota-wait-ms test 45000))]
+    (loop []
+      (let [doc (admin/response-json (admin/get-bucket-quota-stats! opts))
+            limit (get doc "quota_limit")
+            usage (get doc "current_usage")
+            valid? (and (= bucket (get doc "bucket")) (number? usage) (not (neg? usage))
+                        (number? limit) (pos? limit) (some? live))]
+        (cond
+          (and (or (not valid?) (and (<= (max usage live) limit) (not (== usage live))))
+               (< (System/currentTimeMillis) deadline))
+          (do (Thread/sleep 500) (recur))
+
+          valid?
+          {:bucket bucket :mode :hard :endpoint endpoint :objects objects
+           :protocol protocol :limit-bytes limit :reported-used-bytes usage
+           :actual-live-bytes live :used-bytes (max usage live)}
+
+          :else {:endpoint endpoint :unconfigured? true :reason :quota-stats-unavailable})))))
+
 (defrecord EnterpriseS3Client [conn http node bucket domain state lock-map]
   client/Client
   (open! [this test node]
@@ -469,35 +551,25 @@
             (catch Throwable e
               (write-err op e))))
 
+        :quota-release
+        (try
+          (if-let [proof (release-quota! conn bucket (:quota-limit-bytes @state))]
+            (do (swap! state assoc :quota-release proof)
+                (assoc op :type :ok :value proof))
+            (assoc op :type :fail :error :quota-fixture-not-ready))
+          (catch Throwable e (read-err op e)))
+
+        :quota-concurrency
+        (try
+          (if (= :ok (get-in @state [:quota-release :second-put :outcome]))
+            (assoc op :type :ok :value {:outcomes (quota-burst! conn bucket)})
+            (assoc op :type :fail :error :quota-refill-not-acknowledged))
+          (catch Throwable e (read-err op e)))
+
         :quota-check
         (try
-          (let [stats-resp (admin/get-bucket-quota-stats! {:http http
-                                                           :endpoint endpoint
-                                                           :bucket bucket
-                                                           :access-key (:access-key test)
-                                                           :secret-key (:secret-key test)})
-                doc (admin/response-json stats-resp)
-                limit-bytes (or (get doc "quota_limit") (:quota-limit-bytes @state))
-                used-bytes (get doc "current_usage")]
-            (if (and (<= 200 (:status stats-resp) 299)
-                     (number? limit-bytes) (pos? limit-bytes)
-                     (number? used-bytes))
-              (let [live-objects (s3/list-objects! conn bucket)
-                    actual-live-bytes (reduce + 0 (map #(long (or (:size %) 0)) live-objects))]
-                (assoc op :type :ok
-                       :value {:bucket bucket
-                               :mode :hard
-                               :used-bytes (long (max (long used-bytes) actual-live-bytes))
-                               :reported-used-bytes (long used-bytes)
-                               :limit-bytes (long limit-bytes)
-                               :actual-live-bytes actual-live-bytes
-                               :leaked-bytes 0
-                               :worm-evicted? false}))
-              (assoc op :type :ok :value {:unconfigured? true
-                                          :admin-status (:status stats-resp)
-                                          :reason :quota-stats-unavailable})))
-          (catch Throwable e
-            (read-err op e)))
+          (assoc op :type :ok :value (quota-final conn http test endpoint bucket))
+          (catch Throwable e (read-err op e)))
 
         :oidc-auth
         ;; Actively test fail-closed rejection of forged (alg=none) and expired JWTs
@@ -1098,6 +1170,11 @@
                         {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
             (echeck/quota-checker)
             :final-op :quota-check)
+           :db-env {:RUSTFS_SCANNER_ENABLED "true" :RUSTFS_SCANNER_CYCLE "3"}
+           :final-generator (gen/phases
+                             (gen/once {:type :invoke :f :quota-release})
+                             (gen/once {:type :invoke :f :quota-concurrency})
+                             (gen/each-node (gen/once {:type :invoke :f :quota-check})))
            :warmup-generator (gen/phases
                               (gen/once {:type :invoke :f :put
                                          :value {:key "q-seed" :body (apply str (repeat 64 "S"))}})

@@ -6,7 +6,8 @@
   (never a vacuous `true`) when zero verification operations succeeded or when
   the required external fixture / cluster feature was unconfigured."
   (:require [clojure.set :as set]
-            [jepsen.checker :as checker]))
+            [jepsen.checker :as checker]
+            [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
@@ -716,11 +717,65 @@
 ;; 18. Capacity Quota Checker (`HARD` & `FIFO`)
 ;; ---------------------------------------------------------------------------
 
+(defn- quota-evidence [test history]
+  (let [release (last (ok-ops history :quota-release))
+        burst (last (ok-ops history :quota-concurrency))
+        checks (ok-ops history :quota-check)
+        {:keys [limit-bytes deleted-bytes first-put second-put empty-after-delete?]} (:value release)
+        outcomes (get-in burst [:value :outcomes])
+        live-keys (into {} (map (juxt :key :size)) (cons second-put outcomes))
+        expected (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+        configured? (and (number? limit-bytes) (pos? limit-bytes))
+        exercised? (and configured? (pos? (or deleted-bytes 0))
+                        empty-after-delete? (= :ok (:outcome first-put) (:outcome second-put))
+                        (not= (:key first-put) (:key second-put))
+                        (every? #(and (number? %) (<= % limit-bytes) (> (* 2 %) limit-bytes))
+                                [(:size first-put) (:size second-put)]))
+        budget? (and exercised? (= 8 (count outcomes)) (= 9 (count live-keys))
+                     (every? #(and (number? %) (pos? %)) (vals live-keys))
+                     (< (reduce + (vals live-keys)) limit-bytes))
+        concurrent? (and budget? (every? #(and (number? (:start %)) (number? (:end %))
+                                                (< (:start %) (:end %))) outcomes)
+                         (some (fn [a] (some #(and (not= (:key a) (:key %))
+                                                  (< (:start %) (:end a)) (< (:start a) (:end %)))
+                                            outcomes)) outcomes))
+        burst-ok? (and concurrent? (every? #(= :ok (:outcome %)) outcomes))
+        finals (map :value checks)
+        protocol? (and (seq finals) (every? #(and (number? (:protocol %)) (== 1 (:protocol %))) finals))
+        errors (concat
+                (when (and configured? (some #(= :quota-exceeded (:outcome %)) [first-put second-put]))
+                  [{:type :quota-delete-did-not-free-bytes}])
+                (when (and concurrent? (some #(= :lock-timeout (:outcome %)) outcomes))
+                  [{:type :quota-lock-serializes-puts}])
+                (when (and budget? (some #(= :quota-exceeded (:outcome %)) outcomes))
+                  [{:type :quota-burst-refused-below-limit}])
+                (for [{:keys [endpoint objects reported-used-bytes actual-live-bytes]} finals
+                      :when (and burst-ok? (map? objects) (not= objects live-keys))]
+                  {:type :quota-final-inventory-mismatch :endpoint endpoint})
+                (for [{:keys [endpoint reported-used-bytes actual-live-bytes]} finals
+                      :when (and (number? reported-used-bytes) (number? actual-live-bytes)
+                                 (not (== reported-used-bytes actual-live-bytes)))]
+                  {:type :quota-usage-did-not-converge :endpoint endpoint
+                   :reported reported-used-bytes :actual actual-live-bytes}))]
+    {:errors errors
+     :concurrent? (boolean concurrent?)
+     :released? (boolean exercised?)
+     :complete? (and burst-ok? protocol? (seq expected)
+                     (= (frequencies expected) (frequencies (map :endpoint finals)))
+                     (< (:index release) (:index burst))
+                     (every? #(< (:index burst) (:index %)) checks)
+                     (every? #(and (= (:bucket test) (:bucket %))
+                                   (number? (:limit-bytes %)) (== limit-bytes (:limit-bytes %))
+                                   (number? (:actual-live-bytes %)) (number? (:reported-used-bytes %))
+                                   (map? (:objects %))
+                                   (== (:actual-live-bytes %) (reduce + (vals (:objects %))))) finals))}))
+
 (defn quota-checker
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [checks (ok-ops history :quota-check)
+            evidence (quota-evidence test history)
             errors
             (vec
              (for [op checks
@@ -743,11 +798,15 @@
                                (true? extract-partial-stored?)
                                {:type :quota-extract-partial-entry-stored :bucket bucket})]
                    :when err]
-               err))]
+               err))
+            errors (into errors (:errors evidence))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks) (not (:complete? evidence))) :unknown
                    :else true)
+         :released? (:released? evidence)
+         :concurrent? (:concurrent? evidence)
+         :verified-endpoints (count (distinct (keep #(get-in % [:value :endpoint]) checks)))
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
