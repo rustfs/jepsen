@@ -21,6 +21,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.missing-shard :as shard]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
@@ -899,6 +900,8 @@
    :expansion-gate expansion/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
+   :ec0-fail-closed (partial shard/workload 0)
+   :ec1-heal (partial shard/workload 1)
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload
    :unmounted-drive-restart unmounted-drive/workload
