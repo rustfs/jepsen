@@ -1051,132 +1051,150 @@
            :else
            (throw ^Throwable (:err res))))))))
 
+(defn- overwrite-on-slots!
+  "Run one strict Bash script per node. A successful node must finish every drive."
+  [test slots bucket key slot-script]
+  (let [by-node (group-by :node slots)
+        ids (map (juxt :node :drive-idx :dir) slots)
+        expected (when (and (:topology test) (seq (:nodes test)))
+                   (map (juxt :node :drive-idx :dir) (cluster-drive-slots test)))]
+    (when-not (and (seq slots) (= (count ids) (count (distinct ids)))
+                   (or (nil? expected) (= (frequencies expected) (frequencies ids))))
+      (throw (ex-info "Incomplete or duplicate overwrite slots" {:key key :slots slots})))
+    (let [results
+          (c/on-nodes
+           test (vec (keys by-node))
+           (fn [_ node]
+             (let [script (apply str "set -euo pipefail\n"
+                                 (for [{:keys [dir drive-idx] :as slot} (by-node node)]
+                                   (str "obj=" (c/escape (str dir "/" bucket "/" key)) "\n"
+                                        "base=" (c/escape (str dir "/../.jepsen-ovr-snaps/" bucket "/" key "/d" drive-idx)) "\n"
+                                        (slot-script slot) "\n")))]
+               (c/su (c/exec :bash :-c script)))))]
+      (when-not (every? #(string? (get results %)) (keys by-node))
+        (throw (ex-info "Missing overwrite node response" {:key key :nodes (keys results)})))
+      results)))
+
+(def ^:private overwrite-generation
+  ;; Each probe is a single, non-inline PUT. Never choose an arbitrary old UUID.
+  "generation() {
+     local parts=(\"$1\"/*/part.1)
+     [[ -s \"$1/xl.meta\" && ${#parts[@]} == 1 && -s ${parts[0]} ]]
+     uuid=${parts[0]%/part.1}
+     uuid=${uuid##*/}
+     [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
+   }
+")
+
 (defn- snapshot-gen-on-slots!
-  "Save a binary-exact snapshot of `<dir>/<bucket>/<key>` (both `xl.meta` and
-  physical UUID `data_dir/part.*` shards) on every drive slot under
-  `/var/lib/rustfs/.jepsen-ovr-snaps`."
+  "Snapshot each drive's unversioned xl.meta and its physical part.1 shard."
   [test slots bucket key gen-tag]
-  (let [by-node (group-by :node slots)]
-    (doseq [[node nslots] by-node]
-      (let [script
-            (str/join
-             "\n"
-             (for [{:keys [drive-idx dir]} nslots]
-               (format
-                (str "obj='%s/%s/%s'; snap='/var/lib/rustfs/.jepsen-ovr-snaps/%s/%s/d%d/%s'; "
-                     "rm -rf \"$snap\"; mkdir -p \"$snap\"; "
-                     "if [ -f \"$obj/xl.meta\" ]; then "
-                     "  cp -a \"$obj/.\" \"$snap/\"; "
-                     "  ddir=$(find \"$obj\" -mindepth 1 -maxdepth 1 -type d -printf '%%f\\n' 2>/dev/null | head -n 1); "
-                     "  printf '%%s' \"$ddir\" > \"$snap/data_dir\"; "
-                     "fi")
-                dir bucket key bucket key drive-idx gen-tag)))]
-        (try
-          (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-          (catch Throwable _))))))
+  (overwrite-on-slots!
+   test slots bucket key
+   (fn [_]
+     (str overwrite-generation
+          "generation \"$obj\"
+           snap=\"$base/" gen-tag "\"
+           rm -rf \"$snap\"
+           mkdir -p \"$snap\"
+           cp -p \"$obj/xl.meta\" \"$snap/\"
+           cp -a \"$obj/$uuid\" \"$snap/\"
+           rm -f \"$snap/$uuid/xl.meta.bkp\" \"$snap/$uuid/xl.meta.overwrite-aborted\"
+           cmp \"$obj/xl.meta\" \"$snap/xl.meta\"
+           cmp \"$obj/$uuid/part.1\" \"$snap/$uuid/part.1\""))))
 
 (defn- stage-overwrite-split!
-  "Stage an exact on-disk sub-W overwrite split across `aborted-slots` and
-  `surviving-slots` (restoring both `xl.meta` and physical `part.*` data shards).
-  When `write-receipt?` is true, writes the 64-byte raw `OverwriteRollbackProof`
-  (`sha256(live xl.meta) || sha256(backup xl.meta.bkp)`) to
-  `<backup-data-dir>/xl.meta.overwrite-aborted`."
+  "Install the selected generation per slot. Rollback proof is the two raw SHA-256
+  digests of live xl.meta and xl.meta.bkp in that order."
   [test aborted-slots surviving-slots bucket key
-   {:keys [live-gen surviving-gen backup-gen write-receipt? skew-mtime?]}]
-  (let [tagged (concat (map #(assoc % :role :aborted) aborted-slots)
-                       (map #(assoc % :role :surviving) surviving-slots))
-        by-node (group-by :node tagged)]
-    (doseq [[node nslots] by-node]
-      (let [script
-            (str/join
-             "\n"
-             (for [{:keys [drive-idx dir role]} nslots]
-               (if (= role :surviving)
-                 (format
-                  (str "obj='%s/%s/%s'; sdir='/var/lib/rustfs/.jepsen-ovr-snaps/%s/%s/d%d/%s'; "
-                       "if [ -f \"$sdir/xl.meta\" ]; then "
-                       "  mkdir -p \"$obj\"; "
-                       "  find \"$obj\" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; "
-                       "  cp -a \"$sdir/.\" \"$obj/\"; "
-                       "  rm -f \"$obj/data_dir\"; "
-                       "  find \"$obj\" -type f \\( -name 'xl.meta.bkp' -o -name 'xl.meta.overwrite-aborted' \\) -delete 2>/dev/null || true; "
-                       "fi")
-                  dir bucket key bucket key drive-idx surviving-gen)
-                 (format
-                  (str "obj='%s/%s/%s'; "
-                       "live_s='/var/lib/rustfs/.jepsen-ovr-snaps/%s/%s/d%d/%s'; "
-                       "bkp_s='/var/lib/rustfs/.jepsen-ovr-snaps/%s/%s/d%d/%s'; "
-                       "if [ -f \"$live_s/xl.meta\" ] && [ -f \"$bkp_s/xl.meta\" ]; then "
-                       "  mkdir -p \"$obj\"; "
-                       "  find \"$obj\" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; "
-                       "  cp -a \"$live_s/.\" \"$obj/\"; "
-                       "  rm -f \"$obj/data_dir\"; "
-                       "  find \"$obj\" -type f \\( -name 'xl.meta.bkp' -o -name 'xl.meta.overwrite-aborted' \\) -delete 2>/dev/null || true; "
-                       "  bdir=$(cat \"$bkp_s/data_dir\" 2>/dev/null || true); "
-                       "  if [ -z \"$bdir\" ]; then bdir='00000000-0000-0000-0000-000000000001'; fi; "
-                       "  rm -rf \"$obj/$bdir\"; "
-                       "  if [ -d \"$bkp_s/$bdir\" ]; then "
-                       "    cp -a \"$bkp_s/$bdir\" \"$obj/$bdir\"; "
-                       "  else "
-                       "    mkdir -p \"$obj/$bdir\"; "
-                       "  fi; "
-                       "  cp -p \"$bkp_s/xl.meta\" \"$obj/$bdir/xl.meta.bkp\"; "
-                       "  %s "
-                       "  %s "
-                       "fi")
-                  dir bucket key
-                  bucket key drive-idx live-gen
-                  bucket key drive-idx backup-gen
-                  (if write-receipt?
-                    (str "if command -v python3 >/dev/null 2>&1; then "
-                         "python3 -c 'import hashlib,sys; open(sys.argv[3],\"wb\").write(hashlib.sha256(open(sys.argv[1],\"rb\").read()).digest() + hashlib.sha256(open(sys.argv[2],\"rb\").read()).digest())' "
-                         "\"$obj/xl.meta\" \"$obj/$bdir/xl.meta.bkp\" \"$obj/$bdir/xl.meta.overwrite-aborted\"; "
-                         "else "
-                         "(sha256sum \"$obj/xl.meta\" | awk '{print $1}'; sha256sum \"$obj/$bdir/xl.meta.bkp\" | awk '{print $1}') "
-                         "| tr -d '\\n' | perl -ne 'print pack(\"H*\", $_)' > \"$obj/$bdir/xl.meta.overwrite-aborted\"; "
-                         "fi;")
-                    "rm -f \"$obj/$bdir/xl.meta.overwrite-aborted\";")
-                  (if skew-mtime?
-                    "touch -d '10 minutes ago' \"$obj/xl.meta\" 2>/dev/null || true;"
-                    "true;")))))]
-        (try
-          (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-          (catch Throwable _))))))
+   {:keys [live-gen surviving-gen backup-gen write-receipt?]}]
+  (when-not (and (seq aborted-slots) (seq surviving-slots))
+    (throw (ex-info "Overwrite split requires both sides" {:key key})))
+  (overwrite-on-slots!
+   test (concat (map #(assoc % :aborted? true) aborted-slots) surviving-slots) bucket key
+   (fn [{:keys [aborted? live backup]}]
+     (str overwrite-generation
+          "src=\"$base/" (or live (if aborted? live-gen surviving-gen)) "\"
+           generation \"$src\"
+           live=$uuid
+           test -d \"$obj\"\n"
+          (when aborted?
+            (str "prev=\"$base/" (or backup backup-gen) "\"
+                  generation \"$prev\"
+                  [[ $live != \"$uuid\" ]]
+                  backup=\"$obj/$uuid\"\n"))
+          "find \"$obj\" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+           cp -p \"$src/xl.meta\" \"$obj/\"
+           cp -a \"$src/$live\" \"$obj/\"
+           cmp \"$src/xl.meta\" \"$obj/xl.meta\"
+           cmp \"$src/$live/part.1\" \"$obj/$live/part.1\"\n"
+          (when aborted?
+            (str "cp -a \"$prev/$uuid\" \"$obj/\"
+                  cp -p \"$prev/xl.meta\" \"$backup/xl.meta.bkp\"
+                  cmp \"$prev/xl.meta\" \"$backup/xl.meta.bkp\"
+                  cmp \"$prev/$uuid/part.1\" \"$backup/part.1\"\n"
+                 (when write-receipt?
+                   ;; Inherit the service's metadata owner/mode even under root umask 077.
+                   "proof=\"$base/proof\"
+                    cp -p \"$src/xl.meta\" \"$proof\"
+                    hex=$(sha256sum \"$obj/xl.meta\" \"$backup/xl.meta.bkp\" | cut -c1-64 | tr -d '\\n')
+                    [[ ${#hex} == 128 ]]
+                    for ((i=0; i<128; i+=2)); do printf '%b' \"\\\\x${hex:i:2}\"; done > \"$proof\"
+                    test \"$(wc -c < \"$proof\")\" -eq 64
+                    cp -p \"$proof\" \"$backup/xl.meta.overwrite-aborted\"\n")))))))
+
+(defn- clock-skew-slots
+  "Recreate the unwitnessed three-generation split from #9892. Only a
+  minority holds stale V1. V2 could have committed on the first two groups
+  before a backwards-clock overwrite replaced it on the first group."
+  [slots {:keys [drives rq wq]}]
+  (let [n (min (quot drives 3) (- drives wq) (dec rq))
+        live-end (- drives n)]
+    (when-not (and (pos? n) (= (count slots) drives) (< (- live-end n) wq))
+      (throw (ex-info "Cannot stage an unwitnessed overwrite split" {:drives drives :rq rq :wq wq})))
+    [(mapv (fn [i slot]
+             (if (< i n)
+               (assoc slot :live "skew" :backup "v2")
+               (assoc slot :live "v2" :backup "v1")))
+           (range live-end) (take live-end slots))
+     (drop live-end slots)]))
+
+(defn- read-after-split!
+  "Only a server-side quorum/availability response can demonstrate refusal.
+  A lost transport reply or an unexpected service error is inconclusive."
+  [conn bucket k]
+  (try
+    {:found? true :failed-closed? false :returned-sha256 (:sha256 (s3/get-object! conn bucket k))}
+    (catch Exception e
+      (let [{:keys [status code]} (s3/classify-exception e)]
+        (if (and (#{500 503} status)
+                 (#{"ServiceUnavailable" "SlowDown" "SlowDownRead" "InternalError"} code))
+          {:found? false :failed-closed? true :code code :status status}
+          (throw e))))))
 
 (defn- scan-overwrite-residue!
-  "Scan all nodes and data drives for leftover `xl.meta.bkp` or
-  `xl.meta.overwrite-aborted` files under `<bucket>/<key>`."
+  "An unavailable drive or a missing object is not evidence of a clean heal."
   [test slots bucket key]
-  (let [by-node (group-by :node slots)
-        bkps (atom [])
-        rcpts (atom [])
-        checked (atom false)]
-    (doseq [[node nslots] by-node]
-      (let [script
-            (str/join
-             "\n"
-             (for [{:keys [dir]} nslots]
-               (format
-                (str "if [ -d '%s/%s/%s' ]; then "
-                     "  find '%s/%s/%s' -type f -name 'xl.meta.bkp' -printf 'BKP|%%p\\n' 2>/dev/null; "
-                     "  find '%s/%s/%s' -type f -name 'xl.meta.overwrite-aborted' -printf 'RCPT|%%p\\n' 2>/dev/null; "
-                     "fi")
-                dir bucket key dir bucket key dir bucket key)))]
-        (try
-          (let [res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-                raw (str (get res node ""))]
-            (reset! checked true)
-            (doseq [line (str/split-lines raw)
-                    :when (not (str/blank? line))]
-              (cond
-                (str/starts-with? line "BKP|")
-                (swap! bkps conj (str node ":" (subs line 4)))
-                (str/starts-with? line "RCPT|")
-                (swap! rcpts conj (str node ":" (subs line 5))))))
-          (catch Throwable _))))
-    {:residue-checked? @checked
-     :residual-backup-files @bkps
-     :residual-receipt-files @rcpts}))
+  (try
+    (let [results (overwrite-on-slots!
+                   test slots bucket key
+                   (constantly "test -s \"$obj/xl.meta\"
+                                parts=(\"$obj\"/*/part.1)
+                                test -s \"${parts[0]}\"
+                                find \"$obj\" -type f -name 'xl.meta.bkp' -print | sed 's/^/BKP|/'
+                                find \"$obj\" -type f -name 'xl.meta.overwrite-aborted' -print | sed 's/^/RCPT|/'"))
+          paths (fn [prefix]
+                  (vec (for [[node raw] results
+                             line (str/split-lines raw)
+                             :when (str/starts-with? line prefix)]
+                         (str node ":" (subs line (count prefix))))))]
+      {:residue-checked? true
+       :residual-backup-files (paths "BKP|")
+       :residual-receipt-files (paths "RCPT|")})
+    (catch Exception e
+      {:residue-checked? false
+       :residue-errors [{:key key :message (.getMessage e)}]
+       :residual-backup-files [] :residual-receipt-files []})))
 
 (defn wait-overwrite-residue-cleared!
   "Verify that `<bucket>/<key>` has zero `xl.meta.bkp` or
@@ -1193,7 +1211,8 @@
      (loop [attempt 1
             rehealed? false]
        (let [residue (scan-overwrite-residue! test slots bucket key)
-             clean? (and (empty? (:residual-backup-files residue))
+             clean? (and (:residue-checked? residue)
+                         (empty? (:residual-backup-files residue))
                          (empty? (:residual-receipt-files residue)))]
          (if (or clean? (>= (System/currentTimeMillis) deadline))
            residue
@@ -1203,6 +1222,70 @@
              (when (pos? sleep-ms)
                (Thread/sleep sleep-ms))
              (recur (inc attempt) (or rehealed? (= attempt 2))))))))))
+
+(defn- deny-overwrite-drive!
+  [test saved-modes [node dir :as slot]]
+  (let [result (c/on-nodes test [node]
+                 (fn [_ _]
+                   (c/sudo rdb/daemon-user (c/exec :test :-x dir))
+                   (c/su
+                    (let [mode (str/trim (c/exec :stat :-c "%a" dir))]
+                      (when-not (re-matches #"[0-7]{1,4}" mode)
+                        (throw (ex-info "Missing original drive mode" {:slot slot})))
+                      ;; The SSH reply can be lost after chmod took effect.
+                      (swap! saved-modes assoc slot mode)
+                      (c/exec :chmod "0000" dir)))
+                   (c/sudo rdb/daemon-user (c/exec :test :! :-x dir))
+                   :denied))]
+    (when-not (= :denied (get result node))
+      (throw (ex-info "Drive denial not confirmed" {:slot slot})))))
+
+(defn- restore-overwrite-drive!
+  [test [node dir :as slot] mode]
+  (let [result (c/on-nodes test [node]
+                 (fn [_ _]
+                   (c/su (c/exec :chmod mode dir))
+                   (c/sudo rdb/daemon-user (c/exec :test :-x dir))
+                   (c/su (str/trim (c/exec :stat :-c "%a" dir)))))]
+    (when-not (= mode (get result node))
+      (throw (ex-info "Original drive mode not confirmed" {:slot slot :expected mode})))))
+
+(defn- sub-w-put!
+  "Record an HTTP refusal separately from a lost reply. Neither proves that
+  the server did not commit the request."
+  [put!]
+  (try
+    (assoc (select-keys (put!) [:sha256 :etag]) :outcome :acknowledged)
+    (catch Exception e
+      (let [{:keys [status code] :as error} (s3/classify-exception e)
+            rejected? (and (= 503 status)
+                           (#{"ServiceUnavailable" "XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"
+                              "ErasureWriteQuorum" "InsufficientWriteQuorum"} code))]
+        (assoc error :outcome (if rejected? :http-rejected :indeterminate))))))
+
+(defn- attempt-overwrite-split!
+  [test targets put!]
+  (let [saved-modes (atom {})
+        denied (atom [])
+        restored (atom [])
+        restore-errors (atom {})
+        attempt (try
+                  (doseq [slot targets]
+                    (deny-overwrite-drive! test saved-modes slot)
+                    (swap! denied conj slot))
+                  (sub-w-put! put!)
+                  (catch Exception e
+                    {:outcome :not-attempted :message (ex-message e)})
+                  (finally
+                    ;; Always try every touched slot, even if one restoration fails.
+                    (doseq [[slot mode] @saved-modes]
+                      (try
+                        (restore-overwrite-drive! test slot mode)
+                        (swap! restored conj slot)
+                        (catch Exception e
+                          (swap! restore-errors assoc slot (ex-message e)))))))]
+    {:faulted-slots @denied :restored-slots @restored :restore-errors @restore-errors
+     :sub-w-attempt attempt}))
 
 (defrecord UnversionedOverwriteRecoveryClient [conn http node endpoint base-bucket state]
   client/Client
@@ -1247,6 +1330,19 @@
           remote-node (or (last (:nodes test)) node)
           remote-ep (topo/endpoint-url remote-node (:s3-port test 9000))]
       (case (:f op)
+        :overwrite-put
+        ;; Distinct keys keep the last acknowledged overwrite unambiguous
+        ;; even when another worker loses contact with a coordinator.
+        (let [k (str "ovr-put-" probe-id)
+              seed (+ 601 (* 10 probe-id))]
+          (try
+            (s3/put-object! conn unver-bkt k (s3/deterministic-payload-bytes seed non-inline-size))
+            (let [r (s3/put-object! conn unver-bkt k (s3/deterministic-payload-bytes (inc seed) non-inline-size))]
+              (swap! state assoc-in [:expected-objects k] {:sha256 (:sha256 r)})
+              (assoc op :type :ok :value {:key k :endpoint endpoint :sha256 (:sha256 r)}))
+            (catch Exception e
+              (write-err op e))))
+
         :witnessed-overwrite-heal-probe
         ;; Witnessed xl.meta.overwrite-aborted split -> remote incarnation-bound admin heal -> V1 + 0 residue
         (let [k (str "ovr-witnessed-" probe-id)
@@ -1259,7 +1355,7 @@
                   _ (snapshot-gen-on-slots! test slots unver-bkt k "v2")
                   _ (stage-overwrite-split! test aborted-slots surviving-slots unver-bkt k
                                             {:live-gen "v2" :surviving-gen "v1" :backup-gen "v1"
-                                             :write-receipt? true :skew-mtime? false})
+                                             :write-receipt? true})
                   heal-opts {:http http
                              :endpoint remote-ep
                              :bucket unver-bkt
@@ -1268,7 +1364,7 @@
                              :scan-mode 1
                              :access-key (:access-key test)
                              :secret-key (:secret-key test)
-                             :wait-timeout-ms 30000}
+                             :timeout-ms 5000 :wait-timeout-ms 30000}
                   heal-resp (serialized-wait-bucket-heal! heal-lock heal-opts)
                   heal-ok? (and (number? (:status heal-resp)) (<= 200 (:status heal-resp) 299))
                   obs (observe-object conn unver-bkt k)
@@ -1300,28 +1396,28 @@
         ;; Unwitnessed clock-skew V2->V1 split -> MUST fail closed (never roll back to V1!)
         (let [k (str "ovr-clockskew-" probe-id)
               p1 (s3/deterministic-payload-bytes (+ 201 (* 10 probe-id)) non-inline-size)
-              p2 (s3/deterministic-payload-bytes (+ 202 (* 10 probe-id)) non-inline-size)]
+              p2 (s3/deterministic-payload-bytes (+ 202 (* 10 probe-id)) non-inline-size)
+              p-skew (s3/deterministic-payload-bytes (+ 203 (* 10 probe-id)) non-inline-size)
+              [with-backup stale] (clock-skew-slots slots geom)]
           (try
             (let [r1 (s3/put-object! conn unver-bkt k p1)
                   _ (snapshot-gen-on-slots! test slots unver-bkt k "v1")
+                  ;; Use three real embedded metadata timestamps. Changing the
+                  ;; filesystem mtime alone does not alter the version order.
+                  _ (s3/put-object! conn unver-bkt k p-skew)
+                  _ (snapshot-gen-on-slots! test slots unver-bkt k "skew")
                   r2 (s3/put-object! conn unver-bkt k p2)
                   _ (snapshot-gen-on-slots! test slots unver-bkt k "v2")
-                  _ (stage-overwrite-split! test aborted-slots surviving-slots unver-bkt k
-                                            {:live-gen "v2" :surviving-gen "v1" :backup-gen "v1"
-                                             :write-receipt? false :skew-mtime? true})
-                  _ (try (serialized-wait-bucket-heal! heal-lock
-                                                       {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :recursive? false :scan-mode 1
-                                                        :access-key (:access-key test) :secret-key (:secret-key test)
-                                                        :wait-timeout-ms 15000})
-                         (catch Throwable _ nil))
-                  read-res (try
-                             (let [g (s3/get-object! conn unver-bkt k)]
-                               {:found? true :failed-closed? false :returned-sha256 (:sha256 g)})
-                             (catch Throwable e
-                               {:found? false :failed-closed? true
-                                :error-class (:class (s3/classify-exception e))
-                                :status (:status (s3/classify-exception e))}))]
+                  _ (stage-overwrite-split! test with-backup stale unver-bkt k
+                                            {:surviving-gen "v1" :write-receipt? false})
+                  heal (serialized-wait-bucket-heal! heal-lock
+                                                     {:http http :endpoint remote-ep :bucket unver-bkt
+                                                      :prefix k :recursive? false :scan-mode 1
+                                                      :access-key (:access-key test) :secret-key (:secret-key test)
+                                                      :timeout-ms 5000 :wait-timeout-ms 15000})
+                  _ (when-not (<= 200 (:status heal 0) 299)
+                      (throw (ex-info "Overwrite heal request failed" {:status (:status heal)})))
+                  read-res (read-after-split! conn unver-bkt k)]
               (assoc op :type :ok
                      :value (merge read-res
                                    {:key k
@@ -1350,20 +1446,15 @@
                   _ (snapshot-gen-on-slots! test slots unver-bkt k "v4")
                   _ (stage-overwrite-split! test aborted-slots surviving-slots unver-bkt k
                                             {:live-gen "v4" :surviving-gen "v2" :backup-gen "v3"
-                                             :write-receipt? true :skew-mtime? false})
-                  _ (try (serialized-wait-bucket-heal! heal-lock
-                                                       {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :recursive? false :scan-mode 1
-                                                        :access-key (:access-key test) :secret-key (:secret-key test)
-                                                        :wait-timeout-ms 15000})
-                         (catch Throwable _ nil))
-                  read-res (try
-                             (let [g (s3/get-object! conn unver-bkt k)]
-                               {:found? true :failed-closed? false :returned-sha256 (:sha256 g)})
-                             (catch Throwable e
-                               {:found? false :failed-closed? true
-                                :error-class (:class (s3/classify-exception e))
-                                :status (:status (s3/classify-exception e))}))]
+                                             :write-receipt? true})
+                  heal (serialized-wait-bucket-heal! heal-lock
+                                                     {:http http :endpoint remote-ep :bucket unver-bkt
+                                                      :prefix k :recursive? false :scan-mode 1
+                                                      :access-key (:access-key test) :secret-key (:secret-key test)
+                                                      :timeout-ms 5000 :wait-timeout-ms 15000})
+                  _ (when-not (<= 200 (:status heal 0) 299)
+                      (throw (ex-info "Overwrite heal request failed" {:status (:status heal)})))
+                  read-res (read-after-split! conn unver-bkt k)]
               (assoc op :type :ok
                      :value (merge read-res
                                    {:key k
@@ -1391,7 +1482,7 @@
                   _ (snapshot-gen-on-slots! test slots unver-bkt k "v2")
                   _ (stage-overwrite-split! test aborted-slots surviving-slots unver-bkt k
                                             {:live-gen "v2" :surviving-gen "v1" :backup-gen "v1"
-                                             :write-receipt? true :skew-mtime? false})
+                                             :write-receipt? true})
                   heal-fut (future
                              (try
                                (serialized-wait-bucket-heal! heal-lock
@@ -1458,67 +1549,71 @@
               p-init (s3/deterministic-payload-bytes (+ 501 (* 10 probe-id)) non-inline-size)
               p-subw (s3/deterministic-payload-bytes (+ 502 (* 10 probe-id)) non-inline-size)
               p-final (s3/deterministic-payload-bytes (+ 503 (* 10 probe-id)) non-inline-size)
-              to-offline (max 1 (inc (- drives wq)))
-              split-slots (vec (take (min to-offline (dec drives)) slots))]
-          (try
-            (let [_ (s3/put-object! conn unver-bkt k p-init)
-                  faulted (atom [])
-                  sub-w-ack?
+              required (inc (- drives wq))
+              targets (mapv (juxt :node :dir) (take required slots))
+              evidence (assoc geom :key k :required-offline required :target-slots targets)]
+          (if-not (and (seq (:nodes test)) (= drives (count slots))
+                       (apply distinct? (map topo/node-name (:nodes test)))
+                       (pos? required) (= required (count targets)))
+            (assoc op :type :info :error :invalid-drive-geometry :value evidence)
+            (try
+              (s3/put-object! conn unver-bkt k p-init)
+              (let [split (attempt-overwrite-split! test targets #(s3/put-object! conn unver-bkt k p-subw))
+                    result (merge evidence split)
+                    outcome (get-in result [:sub-w-attempt :outcome])]
+                (cond
+                  ;; A successful sub-W write is conclusive even if cleanup failed.
+                  (= :acknowledged outcome)
+                  (assoc op :type :ok :value (assoc result :sub-w-write-acknowledged? true))
+
+                  (seq (:restore-errors result))
+                  (assoc op :type :info :error :drive-restore-failed :value result)
+
+                  (not= :http-rejected outcome)
+                  (assoc op :type :info :error :unconfirmed-sub-w-rejection :value result)
+
+                  :else
                   (try
-                    (doseq [{:keys [node dir]} split-slots]
-                      (try
-                        (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :chmod "000" dir))))
-                        (swap! faulted conj [node dir])
-                        (catch Throwable _)))
-                    (when (seq @faulted)
-                      (Thread/sleep 300))
-                    (if (seq @faulted)
-                      (try
-                        (s3/put-object! conn unver-bkt k p-subw)
-                        true
-                        (catch Throwable _ false))
-                      false)
-                    (finally
-                      (doseq [[n dir] @faulted]
-                        (try
-                          (c/on-nodes test [n] (fn [_ _] (c/su (c/exec :chmod "755" dir))))
-                          (catch Throwable _)))))
-                  _ (when (seq split-slots) (Thread/sleep 400))
-                  r-final (s3/put-object! conn unver-bkt k p-final)
-                  _ (try (serialized-wait-bucket-heal! heal-lock
-                                                       {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :recursive? false :scan-mode 1
-                                                        :access-key (:access-key test) :secret-key (:secret-key test)
-                                                        :wait-timeout-ms 20000})
-                         (catch Throwable _ nil))
-                  endpoint-shas
-                  (into {}
-                        (for [n (or (seq (:nodes test)) [node])]
-                          (let [ep (topo/endpoint-url n (:s3-port test 9000))
-                                nc (node-client test n)]
-                            (try
-                              [ep (:sha256 (retry-transient-read! #(observe-object nc unver-bkt k)))]
-                              (finally (s3/close-client! nc))))))
-                  distinct-shas (set (vals endpoint-shas))
-                  converged? (and (= 1 (count distinct-shas))
-                                  (= (:sha256 r-final) (first distinct-shas)))]
-              (swap! state assoc-in [:expected-objects k] {:sha256 (:sha256 r-final)})
-              (assoc op :type :ok
-                     :value (merge geom
-                                   {:key k
-                                    :expected-sha256 (:sha256 r-final)
-                                    :sub-w-write-acknowledged? sub-w-ack?
-                                    :endpoint-shas endpoint-shas
-                                    :converged? converged?
-                                    :ec2-2plus2? ec2-2plus2?})))
-            (catch Throwable e
-              (write-err op e))))
+                    (Thread/sleep 400)
+                    (let [r-final (s3/put-object! conn unver-bkt k p-final)
+                          _ (swap! state assoc-in [:expected-objects k] {:sha256 (:sha256 r-final)})
+                          _ (try (serialized-wait-bucket-heal! heal-lock
+                                                               {:http http :endpoint remote-ep :bucket unver-bkt
+                                                                :prefix k :recursive? false :scan-mode 1
+                                                                :access-key (:access-key test) :secret-key (:secret-key test)
+                                                                :wait-timeout-ms 20000})
+                                 (catch Throwable _ nil))
+                          endpoint-shas
+                          (into {}
+                                (for [n (:nodes test)]
+                                  (let [ep (topo/endpoint-url n (:s3-port test 9000))
+                                        nc (node-client test n)]
+                                    (try
+                                      [ep (:sha256 (retry-transient-read! #(observe-object nc unver-bkt k)))]
+                                      (finally (s3/close-client! nc))))))]
+                      (assoc op :type :ok
+                             :value (assoc result :expected-sha256 (:sha256 r-final)
+                                           :sub-w-write-acknowledged? false
+                                           :endpoint-shas endpoint-shas
+                                           :converged? (= #{(:sha256 r-final)} (set (vals endpoint-shas))))))
+                    (catch Throwable e
+                      (write-err (assoc op :value result) e)))))
+              (catch Throwable e
+                (write-err (assoc op :value evidence) e)))))
 
         :overwrite-restart-barrier
         (try
           (if (seq (:nodes test))
-            (let [r (rdb/reconfigure-and-restart-cluster! test {})]
-              (assoc op :type :ok :value (assoc r :restarted? true)))
+            (let [processes #(c/on-nodes test (:nodes test)
+                                         (fn [_ _] (c/su (rdb/node-process!))))
+                  before (processes)
+                  r (rdb/reconfigure-and-restart-cluster! test {})
+                  after (processes)
+                  restarted? (every? (fn [n] (and (get before n) (get after n)
+                                                  (not= (get before n) (get after n))))
+                                     (:nodes test))]
+              (assoc op :type :ok :value (assoc r :restarted? restarted?
+                                                :before-processes before :after-processes after)))
             (assoc op :type :ok :value {:restarted? false :reason :no-nodes}))
           (catch Throwable e
             (read-err op e)))
@@ -1552,7 +1647,7 @@
                       entries)]
             (assoc op :type :ok :value {:endpoint endpoint :versions checked}))
           (catch Throwable e
-            (read-err op e)))
+            (assoc (read-err op e) :endpoint endpoint)))
 
         :overwrite-final-verify
         (try
@@ -1562,7 +1657,8 @@
                 witnessed-ks (let [ks (seq (:witnessed-keys @state))]
                                (if ks (vec (sort ks)) ["ovr-witnessed-0"]))
                 scans (mapv #(scan-overwrite-residue! test slots unver-bkt %) witnessed-ks)
-                residue {:residue-checked? (boolean (some :residue-checked? scans))
+                residue {:residue-checked? (boolean (and (seq scans) (every? :residue-checked? scans)))
+                         :residue-errors (vec (mapcat :residue-errors scans))
                          :residual-backup-files (vec (mapcat :residual-backup-files scans))
                          :residual-receipt-files (vec (mapcat :residual-receipt-files scans))}]
             (assoc op :type :ok
@@ -1570,7 +1666,7 @@
                                  {:endpoint endpoint
                                   :objects objects})))
           (catch Throwable e
-            (read-err op e))))))
+            (assoc (read-err op e) :endpoint endpoint))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -1585,6 +1681,14 @@
   GET/HEAD `:tag-count` survival across cluster restart, and EC:2 `2+2` split
   slowtail (`:4x1`/`:2x2`/`:1x4`)."
   [opts]
+  (when (or (< 1 (or (:pools opts) 1))
+            (< 1 (get-in topo/topologies [(:topology opts) :set-count] 1))
+            (< (get-in topo/topologies [(:topology opts) :drives] 4) 3))
+    (throw (IllegalArgumentException.
+            "Overwrite recovery requires one pool with one erasure set of at least three drives.")))
+  (when (and (:concurrency opts) (< (:concurrency opts) (count (:nodes opts))))
+    (throw (IllegalArgumentException.
+            "Overwrite recovery requires at least one worker per node for final verification.")))
   (let [seq-n (atom 0)
         next-id (fn [] (swap! seq-n inc))
         state (atom {:versioned-tagged []
@@ -1600,12 +1704,13 @@
                 (gen/once {:type :invoke :f :consecutive-failed-overwrite-probe :value {:probe-id (next-id)}})
                 (gen/once {:type :invoke :f :delayed-undo-race-probe :value {:probe-id (next-id)}})]]
     {:client (UnversionedOverwriteRecoveryClient. nil nil nil nil (:bucket opts) state)
-     :generator (gen/phases
-                 probes
-                 (gen/mix [(mk-probe :witnessed-overwrite-heal-probe)
-                           (mk-probe :unwitnessed-clock-skew-probe)
-                           (mk-probe :consecutive-failed-overwrite-probe)
-                           (mk-probe :delayed-undo-race-probe)]))
+     ;; Never let the timed, faulted workload truncate a required probe.
+     :warmup-generator (apply gen/phases probes)
+     :generator (gen/mix [(mk-probe :overwrite-put)
+                          (gen/mix [(mk-probe :witnessed-overwrite-heal-probe)
+                                    (mk-probe :unwitnessed-clock-skew-probe)
+                                    (mk-probe :consecutive-failed-overwrite-probe)
+                                    (mk-probe :delayed-undo-race-probe)])])
      :final-generator (gen/phases
                        ;; Run drive-faulting EC:2 split slowtail probe in its own isolated
                        ;; single-threaded phase after concurrent probes drain so chmod 000

@@ -425,12 +425,12 @@
                        :residue-checked? true :residual-backup-files [] :residual-receipt-files []}}
               {:process 0 :type :ok :f :unwitnessed-clock-skew-probe
                :value {:key "ovr-clockskew-0" :v1-sha256 "sha-v1" :v2-sha256 "sha-v2"
-                       :found? false :failed-closed? true :returned-sha256 nil :rolled-back-to-v1? false}}
+                       :found? false :failed-closed? true :status 503 :returned-sha256 nil :rolled-back-to-v1? false}}
               {:process 0 :type :ok :f :consecutive-failed-overwrite-probe
                :value {:key "ovr-consec-v4v3-0" :rq 2 :wq 3
                        :v2-sha256 "sha-v2" :v3-sha256 "sha-v3" :v4-sha256 "sha-v4"
                        :committed-shas ["sha-v2" "sha-v4"]
-                       :found? false :failed-closed? true :returned-sha256 nil :resurrected-v3? false}}
+                       :found? false :failed-closed? true :status 503 :returned-sha256 nil :resurrected-v3? false}}
               {:process 1 :type :ok :f :delayed-undo-race-probe
                :value {:key "ovr-race-undo-0" :older-sha256 "sha-v1" :newer-sha256 "sha-new"
                        :actual-sha256 "sha-new" :clobbered-to-older? false
@@ -438,10 +438,14 @@
                        :expected-tags {"race" "post-undo" "owner" "jepsen"}
                        :actual-tags {"race" "post-undo" "owner" "jepsen"}}}
               {:process 1 :type :ok :f :ec2-split-slowtail-probe
-               :value {:key "ovr-ec2-slowtail-0" :topology :4x1 :drives 4 :parity 2 :rq 2 :wq 3 :ec2-2plus2? true
-                       :sub-w-write-acknowledged? false :converged? true
+               :value {:key "ovr-ec2-slowtail-0" :topology :2x2 :drives 4 :parity 2 :rq 2 :wq 3 :ec2-2plus2? true
+                       :required-offline 2 :target-slots [["n1" "/data1"] ["n1" "/data2"]]
+                       :faulted-slots [["n1" "/data1"] ["n1" "/data2"]]
+                       :restored-slots [["n1" "/data2"] ["n1" "/data1"]]
+                       :sub-w-attempt {:outcome :http-rejected :status 503}
+                       :sub-w-write-acknowledged? false :converged? true :expected-sha256 "sha-ec2"
                        :endpoint-shas {"http://n1:9000" "sha-ec2" "http://n2:9000" "sha-ec2"}}}
-              {:process 0 :type :ok :f :overwrite-restart-barrier :value {:restarted? true}}
+              {:process 0 :type :ok :f :overwrite-restart-barrier :value {:restarted? true :nodes ["n1" "n2"]}}
               {:process 0 :type :ok :f :versioned-tag-restart-verify
                :value {:endpoint "http://n1:9000"
                        :versions [{:key "ver-tagged-0" :version-id "v1" :found? true
@@ -473,9 +477,126 @@
                        :residual-backup-files [] :residual-receipt-files []
                        :objects {"ovr-witnessed-0" {:found? true :sha256 "sha-v1"}
                                  "ovr-race-undo-0" {:found? true :sha256 "sha-new"}
-                                 "ovr-ec2-slowtail-0" {:found? true :sha256 "sha-ec2"}}}}]]
-    (testing "PASS when all #9892 overwrite recovery, residue, tag-count, and EC:2 slowtail invariants hold"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
+                                 "ovr-ec2-slowtail-0" {:found? true :sha256 "sha-ec2"}}}}]
+        topology {:topology :2x2 :nodes ["n1" "n2"] :s3-port 9000}
+        seed {:process 0 :type :ok :f :versioned-tag-seed
+              :value {:seeded-versions 2
+                      :pre-restart-tag-counts [{:version-id "v1" :get-tag-count 2 :head-tag-count 2}
+                                               {:version-id "v2" :get-tag-count 3 :head-tag-count 3}]}}
+        check (fn [ops] (checker/check chk topology (mk-history (cons seed ops)) {}))
+        [restart tags-n1 tags-n2 objects-n1 objects-n2] (subvec base 5)]
+    (testing "the restart can establish the expected nodes for offline rechecking"
+      (is (true? (:valid? (checker/check chk nil (mk-history (cons seed base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (cons seed (update-in base [5 :value] dissoc :nodes))) {})))))
+    (testing "missing setup, fault evidence or incomplete restarts cannot pass"
+      (doseq [ops [base (cons (assoc seed :type :fail) base)
+                   (cons (assoc-in seed [:value :pre-restart-tag-counts 0 :get-tag-count] 1) base)
+                   (cons (assoc-in seed [:value :seeded-versions] 3) base)]]
+        (is (= :unknown (:valid? (checker/check chk topology (mk-history ops) {})))))
+      (doseq [ops [(update-in base [1 :value] dissoc :status)
+                   (assoc-in base [2 :value :status] 404)
+                   (assoc-in base [5 :value :nodes] ["n1"])
+                   (assoc base 4 restart 5 (nth base 4))
+                   (update-in base [4 :value] dissoc :expected-sha256)
+                   (update-in base [4 :value :faulted-slots] pop)
+                   (update-in base [4 :value :restored-slots] pop)
+                   (assoc-in base [4 :value :sub-w-attempt :outcome] :indeterminate)
+                   (update-in base [4 :value :endpoint-shas] dissoc "http://n2:9000")
+                   (into [(assoc-in (first base) [:value :residue-checked?] false)] base)]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "ordinary overwrites under load must survive on every endpoint"
+      (let [put {:process 0 :type :ok :f :overwrite-put :value {:key "put" :sha256 "new"}}
+            returned (fn [sha]
+                       (map #(if (= :overwrite-final-verify (:f %))
+                               (assoc-in % [:value :objects "put"] {:found? true :sha256 sha}) %) base))]
+        (is (true? (:valid? (check (cons put (returned "new"))))))
+        (is (= :unknown (:valid? (check (cons put base)))))
+        (is (= :acknowledged-overwrite-lost
+               (-> (check (cons put (returned "old"))) :errors first :type)))))
+    (testing "both post-restart phases require independent evidence from each configured endpoint"
+      (let [result (check base)]
+        (is (true? (:valid? result)))
+        (is (= 2 (:verified-endpoints result) (:tag-restart-verifies result)))
+        (is (= #{} (:missing-final-endpoints result) (:missing-tag-endpoints result))))
+      (doseq [[index count-key missing-key] [[7 :tag-restart-verifies :missing-tag-endpoints]
+                                            [9 :verified-endpoints :missing-final-endpoints]]
+              :let [op (nth base index)]
+              [scenario replacement]
+              [[:missing nil]
+               [:no-response (assoc op :process 3 :type :invoke :value nil)]
+               [:failed (assoc op :type :fail :error [:timeout] :value nil)]
+               [:indeterminate (assoc op :type :info :error [:timeout])]
+               [:duplicate (assoc-in op [:value :endpoint] "http://n1:9000")]
+               [:unexpected (assoc-in op [:value :endpoint] "http://n3:9000")]
+               [:wrong-port (assoc-in op [:value :endpoint] "http://n2:9001")]
+               [:unattributed (update op :value dissoc :endpoint)]]]
+        (testing (str (:f op) " " scenario)
+          (let [result (check (keep identity (assoc base index replacement)))]
+            (is (= :unknown (:valid? result)))
+            (is (= 1 (count-key result)))
+            (is (= #{"http://n2:9000"} (missing-key result))))))
+      (testing "a later duplicate cannot erase a failed final operation"
+        (doseq [op [tags-n1 objects-n2] t [:info :fail]]
+          (is (= :unknown (:valid? (check (conj base (assoc op :type t :value nil) op)))))))
+      (let [result (check (conj base tags-n1 objects-n2))]
+        (is (true? (:valid? result)))
+        (is (= 2 (:verified-endpoints result) (:tag-restart-verifies result)))))
+    (testing "endpoint identity uses the configured node names and S3 port"
+      (let [opts (assoc topology :nodes [:n1 'n2] :s3-port 9100)
+            ops (-> base
+                    (assoc-in [4 :value :endpoint-shas] {"http://n1:9100" "sha-ec2" "http://n2:9100" "sha-ec2"})
+                    (assoc-in [5 :value :nodes] (:nodes opts))
+                    (assoc-in [6 :value :endpoint] "http://n1:9100")
+                    (assoc-in [7 :value :endpoint] "http://n2:9100")
+                    (assoc-in [8 :value :endpoint] "http://n1:9100")
+                    (assoc-in [9 :value :endpoint] "http://n2:9100"))]
+        (is (true? (:valid? (checker/check chk opts (mk-history (cons seed ops)) {}))))))
+    (testing "an incomplete observation is not evidence of either survival or loss"
+      (doseq [ops [(update-in base [0 :value] dissoc :v1-sha256)
+                   (update-in base [3 :value] dissoc :newer-sha256)
+                   (assoc-in base [7 :value :versions] [])
+                   (update-in base [7 :value :versions] pop)
+                   (assoc-in base [7 :value :versions 1] (get-in tags-n2 [:value :versions 0]))
+                   (assoc-in base [7 :value :versions 0 :actual-sha256] "")
+                   (update-in base [7 :value :versions 0] dissoc :actual-tags)
+                   (update-in base [9 :value] dissoc :objects)
+                   (assoc-in base [9 :value :objects] {})
+                   (update-in base [9 :value :objects] dissoc "ovr-race-undo-0")
+                   (assoc-in base [9 :value :objects "ovr-race-undo-0" :sha256] "")
+                   (update-in base [9 :value :objects "ovr-witnessed-0"] dissoc :found?)
+                   (assoc-in base [9 :value :residue-checked?] false)]]
+        (let [result (check ops)]
+          (is (= :unknown (:valid? result)))
+          (is (empty? (:errors result))))))
+    (testing "observed data loss still fails when another endpoint did not respond"
+      (doseq [[index error path value]
+              [[8 :post-restart-overwrite-lost [:objects "ovr-race-undo-0"] {:found? false}]
+               [8 :post-restart-overwrite-lost [:objects "ovr-race-undo-0" :sha256] "sha-v1"]
+               [8 :healed-overwrite-lost-after-restart [:objects "ovr-witnessed-0" :sha256] "sha-v2"]
+               [8 :post-restart-ec2-overwrite-lost [:objects "ovr-ec2-slowtail-0"] {:found? false}]
+               [6 :post-restart-get-tag-count-mismatch [:versions 0 :get-tag-count] 0]
+               [6 :post-restart-tagged-object-lost [:versions 1 :found?] false]]]
+        (let [result (check (-> base
+                                (assoc-in (into [index :value] path) value)
+                                (assoc-in [(inc index) :type] :fail)))]
+          (is (false? (:valid? result)))
+          (is (some #(and (= error (:type %)) (= "http://n1:9000" (:endpoint %)))
+                    (:errors result))))))
+    (testing "agreement on pre-overwrite EC:2 bytes after restart still violates the final PUT"
+      (let [stale #(assoc-in % [:value :objects "ovr-ec2-slowtail-0" :sha256] "sha-before-final-put")
+            result (check (into (subvec base 0 8) (map stale [objects-n1 objects-n2])))]
+        (is (false? (:valid? result)))
+        (is (= #{"http://n1:9000" "http://n2:9000"}
+               (set (keep #(when (= :post-restart-ec2-overwrite-lost (:type %)) (:endpoint %))
+                          (:errors result)))))))
+    (testing "a verification started during restart cannot prove post-restart recovery"
+      (let [invoke #(assoc % :type :invoke :value nil)
+            before (conj (subvec base 0 5) (invoke restart))
+            after [tags-n1 tags-n2 objects-n1 objects-n2]]
+        (is (true? (:valid? (check (concat before [restart] (mapcat #(vector (invoke %) %) after))))))
+        (doseq [early [tags-n2 objects-n2]]
+          (is (= :unknown (:valid? (check (concat before [(invoke early) restart early]
+                                                 (remove #{early} after)))))))))
     (testing "unanimous stale or missing data after restart violates the acknowledged overwrite"
       (doseq [actual [{:found? true :sha256 "sha-v1"} {:found? false} nil]]
         (let [history (mapv #(if (= :overwrite-final-verify (:f %))
@@ -671,9 +792,39 @@
                                      (>= (:time op) ec2-start)
                                      (< (:time op) ec2-end)))
                               events)]
+      (testing "multi-pool and multi-set fixtures must not stage the wrong drives"
+        (doseq [extra [{:topology :8x8} {:pools 2} {:topology :1x1}]]
+          (is (thrown? IllegalArgumentException
+                       (stw/unversioned-overwrite-recovery-workload (merge opts extra))))))
+      (testing "a worker is required for each node before scheduling final verification"
+        (is (thrown? IllegalArgumentException
+                     (stw/unversioned-overwrite-recovery-workload (assoc opts :concurrency 2)))))
+      (testing "mandatory probes run serially even when each outlasts the timed workload"
+        (let [warmup [:versioned-tag-seed :witnessed-overwrite-heal-probe
+                      :unwitnessed-clock-skew-probe :consecutive-failed-overwrite-probe
+                      :delayed-undo-race-probe]
+              slow-test (core/rustfs-test opts)
+              slow-ops (gtest/simulate slow-test (gen/context slow-test) (:generator slow-test)
+                                       (fn [_ op] (-> op (assoc :type :ok) (update :time + 2000000000))))
+              expected (for [f warmup t [:invoke :ok]] [f t])
+              load-ops (->> slow-ops
+                            gtest/invocations
+                            (take-while #(not= :ec2-split-slowtail-probe (:f %)))
+                            (drop (count warmup)))]
+          (is (= expected (map (juxt :f :type) (take (count expected) slow-ops))))
+          (is (seq load-ops))
+          (is (every? (conj (set (rest warmup)) :overwrite-put) (map :f load-ops)))))
       (is (= 1 (count (filter #(= :ec2-split-slowtail-probe (:f %)) invokes))))
       (is (number? ec2-idx))
       (is (number? restart-idx))
       (is (< ec2-idx restart-idx))
       (is (empty? overlapping))
+      (testing "every node runs both verification phases only after the restart completes"
+        (let [after-restart (drop-while #(not (and (= :overwrite-restart-barrier (:f %))
+                                                   (= :ok (:type %)))) events)]
+          (doseq [f [:versioned-tag-restart-verify :overwrite-final-verify]]
+            (let [reads (filter #(= f (:f %)) invokes)]
+              (is (= reads (filter #(= f (:f %)) (gtest/invocations after-restart))))
+              ;; Three workers, one per node, and no process replacements in this simulation.
+              (is (= [0 1 2] (sort (map :process reads))))))))
       (is (= (count probe-ids) (count (set probe-ids)))))))
