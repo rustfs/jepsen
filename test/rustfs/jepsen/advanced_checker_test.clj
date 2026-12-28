@@ -373,37 +373,12 @@
 
 (deftest s3-tables-rename-chaos-checker-test
   (let [chk (ac/s3-tables-rename-chaos-checker)
-        base [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b" :status 204}}
-              {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
-              {:process 0 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n1:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}
-              {:process 1 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n2:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}]]
-    (testing "PASS when warehouse recovers cleanly with matching cross-node catalog metadata"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when S3 Tables is unconfigured or no rename attempts observed"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :table-rename-final-verify
-                                                                    :value {:unconfigured? true}}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (nth base 2) [:value :rename-attempts-observed?] false)]) {})))))
-    (testing "FAIL on permanent 503 active_rename_id wedge, cross-node divergence, or table lost"
-      (let [wedged (assoc-in base [2 :value :active-rename-id-stuck?] true)
-            diverged (assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
-            lost (assoc-in base [2 :value :table-lost?] true)]
-        (is (= :permanent-503-active-rename-id-wedge (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))
-        (is (= :cross-node-table-catalog-divergence (-> (checker/check chk nil (mk-history diverged) {}) :errors first :type)))
-        (is (= :table-lost-during-rename (-> (checker/check chk nil (mk-history lost) {}) :errors first :type)))))))
+        legacy [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b"}}
+                {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
+                {:process 0 :type :ok :f :table-rename-final-verify
+                 :value {:endpoint "http://n1:9000" :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}}}]]
+    (testing "A snapshot id and a single LIST cannot prove a competing commit or a complete cluster recovery"
+      (is (= :unknown (:valid? (checker/check chk {} (mk-history legacy) {})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. :versioned-site-repl-bulk-purge

@@ -19,6 +19,7 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [rustfs.jepsen.table-recovery :as tables]
             [rustfs.jepsen.checker :as rcheck]))
 
 (defn- ok-ops [history f]
@@ -696,60 +697,7 @@
 ;; 7. S3 Tables Cross-Namespace Rename Crash-Recovery Checker (#9421, #8993)
 ;; ---------------------------------------------------------------------------
 
-(defn s3-tables-rename-chaos-checker
-  "Verifies concurrent cross-namespace `RenameTable` + snapshot commits under
-  kills/disconnects (`#9421`, `#8993`):
-    1. Warehouse recovers cleanly across restart (zero permanent HTTP 503
-       `active_rename_id` wedge).
-    2. Cross-node Iceberg catalog metadata matches across all verified nodes.
-    3. Renamed table is never lost or duplicated across namespaces, and zero
-       double-commits occur on the same `versionToken`."
-  []
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [renames (completed-ops history :table-rename)
-            commits (ok-ops history :table-snapshot-commit)
-            by-base (group-by #(get-in % [:value :base-token]) commits)
-            double-commits
-            (for [[tok ops] by-base
-                  :when (and (some? tok) (> (count ops) 1))]
-              {:type :s3-tables-double-commit :base-token tok :winners (count ops)})
-            verifies (ok-ops history :table-rename-final-verify)
-            unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
-            live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
-            verify-errors
-            (concat
-             (for [op live-verifies
-                   :let [{:keys [endpoint active-rename-id-stuck? post-heal-rename-503?
-                                 table-lost? table-duplicated?]} (:value op)]
-                   err (cond-> []
-                         (or (true? active-rename-id-stuck?) (true? post-heal-rename-503?))
-                         (conj {:type :permanent-503-active-rename-id-wedge :endpoint endpoint})
-
-                         (true? table-lost?)
-                         (conj {:type :table-lost-during-rename :endpoint endpoint})
-
-                         (true? table-duplicated?)
-                         (conj {:type :table-duplicated-after-rename :endpoint endpoint}))]
-               err)
-             (when (> (count live-verifies) 1)
-               (let [catalogs (mapv #(get-in % [:value :catalog-tables]) live-verifies)]
-                 (when-not (apply = catalogs)
-                   [{:type :cross-node-table-catalog-divergence
-                     :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}]))))
-            rename-observed? (or (seq renames)
-                                 (some #(true? (get-in % [:value :rename-attempts-observed?])) live-verifies))
-            errors (vec (concat double-commits verify-errors))]
-        {:valid? (cond
-                   (seq errors) false
-                   (or unconfigured?
-                       (empty? live-verifies)
-                       (not rename-observed?)) :unknown
-                   :else true)
-         :rename-ops (count renames)
-         :snapshot-commits (count commits)
-         :verified-endpoints (count live-verifies)
-         :errors errors}))))
+(def s3-tables-rename-chaos-checker tables/recovery-checker)
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Versioned Site-Replication Bulk Purge Checker (#9068, #9670)
