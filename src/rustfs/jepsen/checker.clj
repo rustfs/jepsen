@@ -8,6 +8,7 @@
     - Elle (`elle.list-append/check`) for transactional anomaly detection
       (G0, G1a, G1b, G1c, G-single, G2-item)"
   (:require [clojure.set :as set]
+            [clojure.string :as str]
             [elle.list-append :as elle-list]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
@@ -784,7 +785,7 @@
 
         (or (sequential? value) (set? value))
         (-> state
-            (update state-key into value)
+            (update inflight-key into value)
             (update :booting #(apply dissoc % value)))
 
         (some? (node-outage-target-bound value tolerance))
@@ -935,6 +936,34 @@
 
         :else state))))
 
+(defn- advance-degraded-evidence
+  "An injection request may disrupt a client before it completes. Only a
+  confirmed outage counts toward coverage, and only until recovery begins."
+  [state {:keys [f value process type exception error] :as op}]
+  (cond
+    (and (= :nemesis process) (#{:start :restart-all} f))
+    (assoc state :verified-kills #{})
+
+    (and (= :nemesis process) (#{:restore-drive :restore-readonly-drive} f))
+    (assoc state :verified-drives #{})
+
+    (and (= :nemesis process) (= :wait-cluster-ready f) (= :all-nodes-ready value))
+    (assoc state :verified-kills #{})
+
+    (and (= :nemesis process) (= :info type) (map? value) (not exception) (not error))
+    (case f
+      :kill (update state :verified-kills into (for [[n status] value :when (= :killed status)] n))
+      (:fail-drive :readonly-drive)
+      (if (and (:node value) (:dir value))
+        (update state :verified-drives conj (:node value))
+        state)
+      state)
+
+    (and (not= :nemesis process) (= :ok type))
+    (update state :verified-kills disj (op-coordinator op))
+
+    :else state))
+
 (defn- multipart-fault-timeline
   "Build a per-index fault snapshot vector for `history`."
   [test history]
@@ -944,6 +973,8 @@
                                                 (contains? % :clock-offsets))
                                           history))
         init-state {:killed #{}
+                    :verified-kills #{}
+                    :verified-drives #{}
                     :paused #{}
                     :shutting-down #{}
                     :pausing #{}
@@ -960,10 +991,11 @@
            state init-state
            timeline (transient [])]
       (if-let [op (first ops)]
-        (let [state' (advance-multipart-fault-state
-                      state pos op tolerance paired-targets has-clock-offsets?)
+        (let [state' (-> state
+                         (advance-multipart-fault-state pos op tolerance paired-targets has-clock-offsets?)
+                         (advance-degraded-evidence op))
               confirmed-unavailable (set/union (:killed state') (:paused state'))
-              confirmed-degraded (into (:killed state') (map first) (:drives state'))
+              confirmed-degraded (set/union (:verified-kills state') (:verified-drives state'))
               inflight-unavailable (set/union (:shutting-down state') (:pausing state'))
               pause-active? (boolean (or (seq (:paused state'))
                                          (seq (:pausing state'))
@@ -1094,10 +1126,12 @@
     (if (= :multipart-before-complete (first err))
       {:class (nth err 1 nil)
        :status (nth err 2 nil)
-       :code (nth err 3 nil)}
+       :code (nth err 3 nil)
+       :message (nth err 4 nil)}
       {:class (first err)
        :status (nth err 1 nil)
-       :code (nth err 2 nil)})))
+       :code (nth err 2 nil)
+       :message (nth err 3 nil)})))
 
 (defn- inspect-multipart-list-parts
   [test history]
@@ -1105,6 +1139,7 @@
         boot-window-ns (long (* 1000000 (long (or (:boot-readiness-ms test) default-boot-readiness-ms))))
         timeline (multipart-fault-timeline test history)
         time-bounds (timeline-time-bounds timeline)
+        configured (when (sequential? (:nodes test)) (set (:nodes test)))
         tracked (multipart-list-parts-ops history)]
     (reduce (fn [acc {:keys [op start-pos end-pos]}]
               (let [v (:value op)
@@ -1131,7 +1166,7 @@
                 (cond
                   (and (#{:fail :info} (:type op))
                        (#{:empty-list-parts :first-part-list-parts} stage))
-                  (let [{:keys [class status code]} (multipart-error-parts (:error op))
+                  (let [{:keys [class status code message]} (multipart-error-parts (:error op))
                         service-unavailable? (or (= 503 status)
                                                  (contains? #{"ServiceUnavailable" "SlowDown"} code))
                         client-assertion? (= "ExceptionInfo" code)
@@ -1142,7 +1177,7 @@
                                                       code)
                                            (and (nil? status)
                                                 (= :indeterminate class)
-                                                (not client-assertion?)))
+                                                (re-find #"(?i)\b(?:timed out|timeout)\b" (str message))))
                         clock-skew-error? (and (= 403 status) (= "RequestTimeTooSkewed" code))
                         clock-skew-active? (boolean (some :clock-skew-active? stage-window))
                         pause-active? (boolean (some :pause-active? stage-window))
@@ -1200,11 +1235,17 @@
                                      (max (long empty-start) (long (:time snap)))
                                      (or (:time snap) empty-end (:time op))))
                         degraded-empty-ok? (and (= 0 empty-cnt)
+                                                (= 1 first-cnt)
+                                                coordinator
+                                                (or (nil? configured) (contains? configured coordinator))
+                                                (< start-pos end-pos)
                                                 (seq empty-window)
                                                 (every? (fn [snap]
                                                           (let [t (ref-time snap)]
                                                             (and (snapshot-within-tolerance? snap tolerance t boot-window-ns)
-                                                                 (pos? (count (:confirmed-degraded snap)))
+                                                                 (seq (:confirmed-degraded snap))
+                                                                 (or (nil? configured)
+                                                                     (set/subset? (:confirmed-degraded snap) configured))
                                                                  (not (snapshot-coordinator-unavailable? snap coordinator t boot-window-ns)))))
                                                         empty-window))
                         acc' (cond-> acc
@@ -2142,6 +2183,54 @@
     (set? v) (count v)
     :else 0))
 
+(defn- digest-present? [x]
+  (and (string? x) (not (str/blank? x))))
+
+(defn- split-read-observed? [op]
+  (let [{:keys [found? returned-sha256 failed-closed? status]} (:value op)]
+    (or (and (true? found?) (digest-present? returned-sha256))
+        (and (false? found?) (true? failed-closed?) (#{500 503} status)))))
+
+(defn- complete-tag-observation?
+  [seeded-ids {:keys [versions]}]
+  (and (sequential? versions) (seq versions)
+       (every? (fn [{:keys [key version-id found? expected-sha256 actual-sha256
+                            expected-tag-count get-tag-count head-tag-count expected-tags actual-tags]}]
+                 (and key (string? version-id) (not (blank-version-id? version-id)) (true? found?)
+                      (digest-present? expected-sha256) (digest-present? actual-sha256)
+                      (nat-int? expected-tag-count) (nat-int? get-tag-count) (nat-int? head-tag-count)
+                      (map? expected-tags) (= (count expected-tags) expected-tag-count) (map? actual-tags)))
+               versions)
+       (let [ids (set (map :version-id versions))]
+         (and (= (count versions) (count ids))
+              (= seeded-ids ids)))))
+
+(defn- complete-overwrite-observation?
+  [expected-keys {:keys [objects residue-checked? residual-backup-files residual-receipt-files]}]
+  (and (true? residue-checked?)
+       (every? #(or (sequential? %) (set? %) (nat-int? %)) [residual-backup-files residual-receipt-files])
+       (map? objects) (seq objects)
+       (every? (fn [key]
+                 (let [{:keys [found? sha256]} (get objects key)]
+                   (and (true? found?) (digest-present? sha256))))
+               expected-keys)))
+
+(defn- lost-overwrite-errors
+  "An omitted observation leaves coverage incomplete. An explicit negative
+  observation or a contradictory digest is a failure even with missing peers."
+  [probes digest-key verifies error-type]
+  (for [probe probes
+        :let [key (get-in probe [:value :key])
+              expected (get-in probe [:value digest-key])]
+        {:keys [value]} verifies
+        :let [{:keys [endpoint objects]} value
+              actual (get objects key)]
+        :when (and (map? objects) (contains? objects key)
+                   (or (nil? actual) (false? (:found? actual))
+                       (and (digest-present? expected) (digest-present? (:sha256 actual))
+                            (not= expected (:sha256 actual)))))]
+    {:type error-type :endpoint endpoint :key key :expected expected :actual (:sha256 actual)}))
+
 (defn unversioned-overwrite-recovery-checker
   "Verifies PR `#9892` unversioned sub-W overwrite split recovery, versioned
   tagged GET/HEAD `:tag-count` persistence across restart, and EC:2 `2+2` split
@@ -2156,18 +2245,75 @@
     5. Versioned tagged objects return exact `:tag-count` on BOTH `GET` and `HEAD`
        (and exact tags/SHA-256) on every node after cluster restart.
     6. EC:2 `2+2` split slowtail (`:4x1`/`:2x2`/`:1x4`) never acknowledges sub-W
-       writes and converges to one identical SHA-256 across every node."
+       writes and converges to one identical SHA-256 across every node.
+  Both post-restart checks must cover every configured endpoint. Incomplete
+  evidence is :unknown unless an actual violation was observed."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [ok-by-f (fn [f] (filter #(and (= :ok (:type %)) (= f (:f %))) history))
+            puts (ok-by-f :overwrite-put)
             witnessed-ops (ok-by-f :witnessed-overwrite-heal-probe)
             skew-ops (ok-by-f :unwitnessed-clock-skew-probe)
             consec-ops (ok-by-f :consecutive-failed-overwrite-probe)
             race-ops (ok-by-f :delayed-undo-race-probe)
-            tag-verifies (ok-by-f :versioned-tag-restart-verify)
+            failed-verify? (some #(and (#{:fail :info} (:type %))
+                                       (#{:versioned-tag-restart-verify :overwrite-final-verify} (:f %)))
+                                 history)
+            tag-verifies (paired-ok-ops history #{:versioned-tag-restart-verify})
             ec2-ops (ok-by-f :ec2-split-slowtail-probe)
-            final-verifies (ok-by-f :overwrite-final-verify)
+            final-verifies (paired-ok-ops history #{:overwrite-final-verify})
+            restart (first (filter #(true? (get-in % [:value :restarted?]))
+                                   (ok-by-f :overwrite-restart-barrier)))
+            seeds (ok-by-f :versioned-tag-seed)
+            seed (:value (first seeds))
+            versions (:pre-restart-tag-counts seed)
+            seeded-ids (set (keep :version-id versions))
+            seeded? (and (= 1 (count seeds))
+                         (= 2 (:seeded-versions seed) (count versions) (count seeded-ids))
+                         (= [2 3] (mapv :get-tag-count versions) (mapv :head-tag-count versions)))
+            endpoint-of #(get-in % [:value :endpoint])
+            ;; Never derive the expected set from successful readers.
+            restarted-nodes (get-in restart [:value :nodes])
+            nodes (get test :nodes restarted-nodes)
+            endpoints (set (map #(topo/endpoint-url % (:s3-port test 9000)) nodes))
+            restart-observed? (and restart
+                                   (= (count endpoints) (count nodes))
+                                   (= (set (map topo/node-name nodes)) (set (map topo/node-name restarted-nodes)))
+                                   (every? #(< (:index %) (:index restart))
+                                           (concat seeds puts witnessed-ops skew-ops consec-ops race-ops ec2-ops))
+                                   (every? #(< (:index restart) (:start %)) (concat tag-verifies final-verifies)))
+            split-confirmed?
+            (every? (fn [{:keys [value]}]
+                      (let [{:keys [target-slots faulted-slots restored-slots required-offline
+                                    endpoint-shas expected-sha256 sub-w-attempt]} value]
+                        (and (pos-int? required-offline)
+                             (pos-int? (:drives value)) (pos-int? (:wq value))
+                             (= required-offline (inc (- (:drives value) (:wq value)))
+                                (count (set target-slots)))
+                             (= (set target-slots) (set faulted-slots) (set restored-slots))
+                             (empty? (:restore-errors value))
+                             (= :http-rejected (:outcome sub-w-attempt))
+                             (= 503 (:status sub-w-attempt))
+                             (false? (:sub-w-write-acknowledged? value))
+                             (true? (:converged? value))
+                             (digest-present? expected-sha256)
+                             (= endpoints (set (keys endpoint-shas)))
+                             (= #{expected-sha256} (set (vals endpoint-shas))))))
+                    ec2-ops)
+            expected-keys (set (map #(get-in % [:value :key]) (concat puts witnessed-ops race-ops ec2-ops)))
+            reference-digests? (and (every? #(digest-present? (get-in % [:value :sha256])) puts)
+                                    (every? #(digest-present? (get-in % [:value :v1-sha256])) witnessed-ops)
+                                    (every? #(digest-present? (get-in % [:value :newer-sha256])) race-ops))
+            after-restart? #(and restart (< (:index restart) (:start %)) (contains? endpoints (endpoint-of %)))
+            covered-tags (filter #(and (after-restart? %)
+                                       (complete-tag-observation? seeded-ids (:value %)))
+                                 tag-verifies)
+            covered-finals (filter #(and reference-digests? (after-restart? %)
+                                         (complete-overwrite-observation? expected-keys (:value %)))
+                                   final-verifies)
+            tag-endpoints (set (map endpoint-of covered-tags))
+            final-endpoints (set (map endpoint-of covered-finals))
 
             witnessed-errors
             (for [op witnessed-ops
@@ -2265,7 +2411,7 @@
             (concat
              (for [op tag-verifies
                    :let [{:keys [endpoint versions]} (:value op)]
-                   ver (or versions [])
+                   ver (when (sequential? versions) versions)
                    :let [{:keys [key version-id found? expected-sha256 actual-sha256
                                  expected-tag-count get-tag-count head-tag-count
                                  expected-tags actual-tags]} ver]
@@ -2274,18 +2420,19 @@
                          (conj {:type :post-restart-tagged-object-lost
                                 :endpoint endpoint :key key :version-id version-id})
 
-                         (and (not (false? found?)) expected-sha256 (not= expected-sha256 actual-sha256))
+                         (and (not (false? found?)) (digest-present? expected-sha256)
+                              (digest-present? actual-sha256) (not= expected-sha256 actual-sha256))
                          (conj {:type :post-restart-tagged-object-corrupted
                                 :endpoint endpoint :key key :version-id version-id
                                 :expected expected-sha256 :actual actual-sha256})
 
-                         (and (not (false? found?)) (number? expected-tag-count)
+                         (and (not (false? found?)) (number? expected-tag-count) (contains? ver :get-tag-count)
                               (not= expected-tag-count get-tag-count))
                          (conj {:type :post-restart-get-tag-count-mismatch
                                 :endpoint endpoint :key key :version-id version-id
                                 :expected expected-tag-count :actual get-tag-count})
 
-                         (and (not (false? found?)) (number? expected-tag-count)
+                         (and (not (false? found?)) (number? expected-tag-count) (contains? ver :head-tag-count)
                               (not= expected-tag-count head-tag-count))
                          (conj {:type :post-restart-head-tag-count-mismatch
                                 :endpoint endpoint :key key :version-id version-id
@@ -2297,13 +2444,13 @@
                                 :endpoint endpoint :key key :version-id version-id
                                 :expected expected-tags :actual actual-tags}))]
                err)
-             (when (> (count tag-verifies) 1)
-               (let [norm (mapv #(set (map (fn [v] (select-keys v [:key :version-id :actual-sha256 :get-tag-count :head-tag-count]))
+             (when (> (count covered-tags) 1)
+               (let [norm (mapv #(set (map (fn [v] (select-keys v [:key :version-id :actual-sha256 :get-tag-count :head-tag-count :actual-tags]))
                                            (get-in % [:value :versions] [])))
-                                tag-verifies)]
+                                covered-tags)]
                  (when-not (apply = norm)
                    [{:type :post-restart-tag-cross-node-divergence
-                     :endpoints (mapv #(get-in % [:value :endpoint]) tag-verifies)}]))))
+                     :endpoints (mapv endpoint-of covered-tags)}]))))
 
             ec2-errors
             (for [op ec2-ops
@@ -2323,6 +2470,9 @@
 
             final-errors
             (concat
+             ;; Agreement alone cannot rule out every reader resurrecting the aborted write.
+             (lost-overwrite-errors puts :sha256 final-verifies :acknowledged-overwrite-lost)
+             (lost-overwrite-errors witnessed-ops :v1-sha256 final-verifies :healed-overwrite-lost-after-restart)
              (for [op final-verifies
                    :let [{:keys [endpoint residual-backup-files residual-receipt-files]} (:value op)
                          bkp-cnt (residue-count residual-backup-files)
@@ -2336,33 +2486,46 @@
                          (conj {:type :overwrite-abort-receipt-residue-after-heal
                                 :endpoint endpoint :count rcpt-cnt :files residual-receipt-files}))]
                err)
-             (when (> (count final-verifies) 1)
-               (let [obs (mapv #(get-in % [:value :objects]) final-verifies)]
+             ;; All readers can agree on the same stale generation after restart.
+             (lost-overwrite-errors race-ops :newer-sha256 final-verifies :post-restart-overwrite-lost)
+             (when (> (count covered-finals) 1)
+               (let [obs (mapv #(get-in % [:value :objects]) covered-finals)]
                  (when-not (apply = obs)
                    [{:type :overwrite-cross-node-divergence
-                     :endpoints (mapv #(get-in % [:value :endpoint]) final-verifies)}]))))
+                     :endpoints (mapv endpoint-of covered-finals)}])))
+             (lost-overwrite-errors ec2-ops :expected-sha256 final-verifies :post-restart-ec2-overwrite-lost))
 
-            residue-checked? (boolean (some #(not (false? (get-in % [:value :residue-checked?]))) witnessed-ops))
-            tag-versions-checked? (boolean (some #(seq (get-in % [:value :versions])) tag-verifies))
+            residue-checked? (every? #(true? (get-in % [:value :residue-checked?])) witnessed-ops)
             errors (vec (concat witnessed-errors skew-errors consec-errors
                                 race-errors tag-errors ec2-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or (empty? witnessed-ops)
+                       failed-verify?
+                       (not seeded?)
+                       (not split-confirmed?)
+                       (not restart-observed?)
                        (not residue-checked?)
+                       (not (every? split-read-observed? (concat skew-ops consec-ops)))
                        (empty? skew-ops)
                        (empty? consec-ops)
                        (empty? race-ops)
-                       (empty? tag-verifies)
-                       (not tag-versions-checked?)
+                       (empty? endpoints)
+                       (not= endpoints tag-endpoints)
                        (empty? ec2-ops)
-                       (empty? final-verifies)) :unknown
+                       (not= endpoints final-endpoints)) :unknown
                    :else true)
+         :restart-observed? (boolean restart-observed?)
+         :seed-complete? seeded?
+         :split-confirmed? (and (boolean (seq ec2-ops)) split-confirmed?)
+         :acknowledged-overwrites (count puts)
          :witnessed-probes (count witnessed-ops)
          :clock-skew-probes (count skew-ops)
          :consecutive-probes (count consec-ops)
          :delayed-undo-race-probes (count race-ops)
-         :tag-restart-verifies (count tag-verifies)
+         :tag-restart-verifies (count tag-endpoints)
+         :missing-tag-endpoints (set/difference endpoints tag-endpoints)
          :ec2-slowtail-probes (count ec2-ops)
-         :verified-endpoints (count final-verifies)
+         :verified-endpoints (count final-endpoints)
+         :missing-final-endpoints (set/difference endpoints final-endpoints)
          :errors errors}))))

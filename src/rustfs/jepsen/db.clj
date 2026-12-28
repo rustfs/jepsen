@@ -48,15 +48,24 @@
 (defn install-release!
   [test]
   (if-let [local-bin (:local-binary test)]
-    (do
-      (info "Uploading local RustFS binary" local-bin)
-      (c/upload local-bin binary-path)
-      (when-let [expected (:candidate-sha256 test)]
+    (let [expected (:candidate-sha256 test)
+          mounted? (and (or (:expansion-gate? test)
+                            (= :unversioned-overwrite-recovery (:workload test)))
+                        (seq expected)
+                        (= "mounted" (str/trim (c/exec :mountpoint :-q binary-path
+                                                      (c/lit "&& echo mounted || echo upload")))))]
+      (when-not mounted?
+        (info "Uploading local RustFS binary" local-bin)
+        (c/upload local-bin binary-path))
+      (when expected
         (let [actual (first (str/split (c/exec :sha256sum binary-path) #"\s+"))]
           (when-not (= expected actual)
-            (throw (ex-info "Uploaded RustFS candidate does not match its pinned SHA-256."
+            (throw (ex-info "Installed RustFS candidate does not match its pinned SHA-256."
                             {:expected expected :actual actual})))))
-      (c/exec :chmod :+x binary-path))
+      (if mounted?
+        (do (c/exec :test :-x binary-path)
+            (info "Verified mounted RustFS candidate" expected))
+        (c/exec :chmod :+x binary-path)))
     (let [version (:version test)
           arch (detect-arch!)
           asset (or (get-in release-assets [version arch])
@@ -303,6 +312,9 @@
         (c/sudo daemon-user
           (apply cu/start-daemon!
                  {:env env
+                  ;; The shell execs RustFS in place. Match the running executable
+                  ;; so a nemesis :start :all leaves healthy peers untouched.
+                  :exec binary-path
                   :logfile log-file
                   :pidfile pid-file
                   :chdir "/var/lib/rustfs"
@@ -437,7 +449,10 @@
       (when-let [fixture (:workload-db-fixture test)]
         (db/setup! fixture test node))
       (c/su
-       (install-release! test)
+       ;; A remounted timeout must originate on an entirely legacy cluster.
+       (install-release! (if (and (= :replacement-timeout (:workload test)) (:upgrade-from-binary test))
+                           (-> test (assoc :local-binary (:upgrade-from-binary test)) (dissoc :candidate-sha256))
+                           test))
        (prepare-drives! test node)
        (when (:expansion-gate? test)
          (let [topology (:topology test)

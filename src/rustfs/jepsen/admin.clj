@@ -266,6 +266,7 @@
    :replacement-recovery    "/rustfs/admin/v4/heal/replacement-recovery"
    :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
    :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
+   :account-permissions     "/rustfs/admin/v4/account/permissions"
    :delete-recovery         "/rustfs/admin/v3/scanner/status"
    :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
    :top-locks               "/rustfs/admin/v3/top/locks"
@@ -1494,3 +1495,51 @@
   (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables/" (encode-segment table))]
     (admin-request! {:http http :endpoint endpoint :method "GET" :path path
                      :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn bucket-settings-permission-checks
+  "Build the 8-check advisory permissions batch issued by the bundled RustFS
+  Console when opening Bucket Settings (`rustfs/rustfs#10673`)."
+  ([bucket]
+   (bucket-settings-permission-checks bucket "s3:PutBucketCORS"))
+  ([bucket cors-action]
+   [{"id" "0" "action" "s3:PutBucketPolicy" "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "1" "action" "s3:DeleteBucketPolicy" "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "2" "action" "s3:PutBucketEncryption" "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "3" "action" cors-action "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "4" "action" "s3:PutBucketTagging" "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "5" "action" "s3:PutBucketVersioning" "bucket" bucket "authType" "REST-HEADER"}
+    {"id" "6" "action" "admin:SetBucketQuota"}
+    {"id" "7" "action" "s3:PutBucketObjectLockConfiguration" "bucket" bucket "authType" "REST-HEADER"}]))
+
+(defn query-account-permissions!
+  "Invoke `POST /rustfs/admin/v4/account/permissions` with an ordered vector of
+  advisory permission check maps."
+  [{:keys [http endpoint checks access-key secret-key session-token timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [check-json (fn [item]
+                     (str "{"
+                          (str/join
+                           ","
+                           (keep (fn [[k prop]]
+                                   (when-some [v (or (get item prop) (get item k))]
+                                     (format "\"%s\":\"%s\"" prop (json-escape (str v)))))
+                                 [[:id "id"]
+                                  [:action "action"]
+                                  [:bucket "bucket"]
+                                  [:object "object"]
+                                  [:version-id "versionId"]
+                                  [:key-id "keyId"]
+                                  [:prefix "prefix"]
+                                  [:auth-type "authType"]]))
+                          "}"))
+        body (str "{\"checks\":[" (str/join "," (map check-json checks)) "]}")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (:account-permissions paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :session-token session-token
+                     :timeout-ms timeout-ms})))

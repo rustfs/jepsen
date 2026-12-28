@@ -915,3 +915,42 @@
         ;; :minority on 3x2 (quot 3 2 = 1 <= 1) and :minority-third on 4x4 (quot 3 3 = 1 <= 1) stay single-node -> 503 rejected
         (is (false? (:valid? (checker/check chk {:topology :3x2} unpaired-minority {}))))
         (is (false? (:valid? (checker/check chk {:topology :4x4} unpaired-third {}))))))))
+
+(deftest multipart-list-parts-confirmed-degradation
+  (let [chk (rcheck/multipart-checker {:require-degraded-empty-list-parts? true})
+        test {:topology :4x1 :nodes ["n1" "n2" "n3" "n4"]}
+        kill {:process :nemesis :type :info :f :kill :value :one}
+        killed (assoc kill :value {"n4" :killed})
+        start (assoc kill :f :start :value :all)
+        started (assoc start :value {"n1" :started "n2" :started "n3" :started "n4" :started})
+        inv {:process 0 :type :invoke :f :complete-multipart :value {:key "k" :expected-sha256 "x"}}
+        ok (-> inv (assoc :type :ok :coordinator "n1")
+               (update :value merge {:empty-parts-count 0 :first-part-list-count 1}))
+        final {:process 1 :type :ok :f :final-get :value {:key "k" :found? true :sha256 "x"}}
+        check (fn [ops] (checker/check chk test (mk-history (concat ops [final])) {}))]
+    (testing "only post-confirmation and pre-restart activity counts for #10678"
+      (let [outage (check [kill killed inv ok start started])]
+        (is (true? (:valid? outage)))
+        (is (= 1 (:degraded-empty-list-parts-ok outage))))
+      (doseq [ops [[(assoc kill :value ["n4"]) inv ok]
+                   [kill (assoc killed :error :failed) inv ok]
+                   [kill (assoc killed :value {"foreign" :killed}) inv ok]
+                   [kill killed inv (dissoc ok :coordinator)]
+                   [kill killed inv (update ok :value dissoc :first-part-list-count)]
+                   [kill killed start inv ok started]
+                   [kill killed start inv started
+                    (update ok :value merge {:empty-list-parts-start-nanos 3250000
+                                             :empty-list-parts-end-nanos 3750000})]
+                   [(assoc kill :f :fail-drive :value {:node "n4" :dir "/data1"})
+                    (assoc kill :f :restore-drive :value nil) inv ok]]]
+        (let [r (check ops)]
+          (is (= :unknown (:valid? r)) ops)
+          (is (zero? (:degraded-empty-list-parts-ok r)) ops))))
+    (testing "an XML decoder failure on n1 is no timeout when n4 is paused"
+      (let [bad (assoc inv :type :fail :coordinator "n1" :stage :empty-list-parts
+                       :error [:multipart-before-complete :indeterminate nil "SdkClientException"
+                               "Unable to unmarshall response"])
+            result (check [(assoc kill :f :pause :value {"n4" :paused}) inv bad
+                           (assoc kill :f :resume :value {"n4" :resumed}) inv ok])]
+        (is (false? (:valid? result)))
+        (is (= :empty-list-parts-failed (-> result :errors first :type)))))))

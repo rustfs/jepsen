@@ -20,13 +20,14 @@ The `versioned` workload also seeds two plain versions before faults and repeats
 
 Three additional workloads exercise versioned SSE-KMS reads, encrypted ILM transition retries and OIDC key rotation. Select them individually with `--workload` or together with `--suite identity-encryption`. See [encrypted version and tier histories](docs/encrypted-history.md) and [OIDC rotation](docs/oidc-rotation.md).
 
-Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
+Plus 7 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 - `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`:crash-all`)
 - `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
 - `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
 - `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
 - `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
 - `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
+- [`unversioned-overwrite-recovery`](docs/overwrite-recovery.md) checks overwrite rollback, acknowledged writes, version tags and residue on every endpoint after restart. The four-node matrix includes process, partition and drive faults.
 
 For [RustFS #10197](https://github.com/rustfs/rustfs/issues/10197), run `crash-recovery` with `--faults crash-all --rustfs-env RUSTFS_DURABILITY_MODE=strict --rustfs-env RUSTFS_DELETE_LOG_ENABLE=true`. This records two unversioned deletes and a same-key replacement, then sends one DeleteObjects request for the newest explicit version of each of two keys in a separate versioned bucket. After restart, every endpoint must omit the deleted unversioned key and return the replacement's exact payload. On the versioned bucket, each deleted VersionId must remain absent, each older version must be readable by VersionId and as the current version with its original bytes, and ListObjectVersions must report exactly the older versions as current with no delete markers. The result's `:crash-recovery-evidence` covers the acknowledged mutations, process crash, restart and endpoint reads. Verify delete-log activation separately with evidence from the candidate. A power-loss run also needs a block-device fault that discards unsynced writes.
 
@@ -36,6 +37,24 @@ Plus Gate 3 Reliability Certification workloads (`--suite cert`, tracking `rustf
 - `rolling-upgrade-cas`: Mixed-version 1-by-1 rolling upgrade (`--upgrade-from-binary` -> `--local-binary`) under continuous conditional CAS and versioned traffic — proves zero CAS regressions, zero mixed-version HTTP 500 `InternalError` spikes, full cluster target-version convergence, and post-upgrade scanner/usage health without deadlocked `Unknown` state (`#3489`)
 
 Run `--workload bucket-resync-scan-failure --topology dual-3x2 --pools 1 --faults none` for [RustFS #10283](https://github.com/rustfs/rustfs/issues/10283). The workload revokes source bucket enumeration during resync, checks that the incomplete-scan error survives a peer read and an origin restart, and verifies the replica digest after a new resync.
+
+### Scanner observations across a leader restart
+
+For [rustfs/rustfs#10810](https://github.com/rustfs/rustfs/issues/10810), use a disposable single-site Jepsen cluster that keeps quorum with one node down. Inside the provisioned control container, run
+
+```sh
+lein run test --workload scanner-hot-observation --topology 4x4 --pools 1 \
+  --faults kill --concurrency 4 --key-count 2048 --rate 8 --time-limit 600 \
+  --request-timeout-ms 15000 --username jepsen --ssh-private-key /root/.ssh/id_ed25519
+```
+
+The workload owns the kill schedule. It discovers the scanner lock holder, stops that node, verifies a different holder, restarts the original node and waits for cluster readiness. Writers use a random fresh bucket, issue the first `--key-count` PUTs without pacing, then keep appending unique 1 KiB objects at `--rate` through all three windows. Each window gets one third of `--time-limit`. Quiescent verification has an additional `--time-limit` seconds. Use the existing `--local-binary` option to run on a candidate build.
+
+The checker requires acknowledged writes and a stable completed observation before, during and after the outage. The last observation may remain visible during failover. After rejoin it must advance while the writer is still active. A poll brackets AccountInfo with two DataUsageInfo reads on the same node. A changing publication or sidecar is discarded. A partial progress sample smaller than the last completed observation must occur. Early certification, missing phase evidence and failure to hit this reset all fail the run. Increase the window or burst size if the fixture misses the overlap.
+
+The proposed `accountinfo?view=snapshot` bucket field `observed_usage` carries `objects`, `size` and `completed_at` in Unix milliseconds, matching [auto-testing #366](https://github.com/rustfs/auto-testing/pull/366). RustFS 1.1.0 lacks this estimate, so an exercised run should report `:account-mismatch`. Estimates must stay out of measured rows and namespace totals. After writers drain, the checker reconciles every acknowledged key with paginated LIST and requires a later certificate matching both APIs and the listed object and byte counts. The test covers Admin responses and namespace accounting. Browser rendering, quota admission and adding a pool are separate checks.
+
+Run `lein test rustfs.jepsen.scanner-hot-observation-test` without a cluster for the generator, wire decoding and mutation tests. They replay an accepted history, inject individual regressions while keeping the final result healthy, and separately invalidate the final certificate and inventory.
 
 ## Nemesis Fault Matrix
 
@@ -106,6 +125,10 @@ docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 4x4
 ```
 
 For [RustFS #10282](https://github.com/rustfs/rustfs/issues/10282), run `--topology 4x1 --pools 1 --workload replacement-timeout --faults none` on four isolated Linux nodes where the harness can mount tmpfs under `/var/lib/rustfs`. The fixture writes two non-inline keys to EC:2 storage, replaces one drive with a fresh mount, and leaves the generic heal timeout at zero. It requires a definitive, verified completion for that slot, byte-identical replacement shards, and matching S3 reads through all four endpoints. Its degraded read runs with the replacement node stopped.
+
+To exercise the [remounted timeout](https://github.com/rustfs/rustfs/issues/10282#issuecomment-7866893086), add `--upgrade-from-binary <legacy> --local-binary <candidate>`. Start all four nodes on a legacy build before rustfs/rustfs#10290 with replacement status v2 (for example `63cb1a9920`). This run adds 2,048 bulk keys, disables parallel page repair and sets a one-second deadline. It requires an exhausted `Heal task timeout` and a survivor's durable disk-walk cursor past the non-inline `bulk/0` key. If the old build fails to reproduce both conditions, the run fails.
+
+With all four nodes stopped, the fixture moves the target's `bulk/0` out of the bucket, verifies its absence, then changes only the mount ID using a private staging mount. It installs the candidate on all nodes before starting any of them. The checker compares running executable hashes across both fleets and requires a verified successor for the original slot. The target must clear `healing.bin` and restore the original shard hashes for all three probe keys, including `bulk/0`. Each endpoint must return the expected S3 bytes.
 
 For [RustFS #10671](https://github.com/rustfs/rustfs/issues/10671), run `--topology 3x1 --pools 1 --workload replacement-delete-remnant --faults none` on three isolated Linux nodes with the same tmpfs permissions. The test stops node 3, deletes an empty bucket through node 2, rejoins node 3 and checks for a single empty directory on that node before replacing node 1. A missing remnant fails the fixture check, so an unexercised recovery path cannot pass. The test requires verified completion for node 1 within the 120-second polling window, matching live object shards and reads, and absence of the deleted bucket from HEAD and LIST on all three endpoints.
 
@@ -197,4 +220,15 @@ The first node receives all retention updates and the ordinary PUT. The other th
 
 ### Historical delete metadata regression
 
-On a disposable four-node EC 12+4 fixture for [rustfs/rustfs#10308](https://github.com/rustfs/rustfs/issues/10308), provide four S3 node URLs in `JEPSEN_DELETE_METADATA_ENDPOINTS` and the dedicated fixture bucket name, prefixed `jepsen-delete-residue-`, in `JEPSEN_DELETE_METADATA_BUCKET`. The preloaded `split-live-marker` and `inline-legacy-backups` objects represent the two reported states. Set the test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.historical-delete-metadata-test`. Every node must return the expected HEAD status before and after two DELETE attempts per key, and both DELETE attempts must return S3 `503 ServiceUnavailable`. The case does not create the disk fixture. Without the fixture inputs, only the checker unit assertions run.
+For [rustfs/rustfs#10308](https://github.com/rustfs/rustfs/issues/10308), use a disposable four-node EC 12+4 cluster with all drives online, a never-versioned bucket, and no bucket Object Lock. Set `JEPSEN_DELETE_METADATA_ENDPOINTS` to four distinct comma-separated S3 node URLs and `JEPSEN_DELETE_METADATA_BUCKET` to a dedicated bucket named `jepsen-delete-residue-<suffix>`. Set test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+
+Preload and verify these keys offline before each run. Use a single unprotected null generation except for the protected backups in the last row.
+
+| Key | Disk fixture | Initial HEAD | Each DELETE |
+| --- | --- | --- | --- |
+| `split-live-marker` | 11 matching external objects, one newer canonical null marker for the current bucket incarnation with its residual shard, four missing | 503 | 204 |
+| `inline-no-backups` | 10 matching inline objects, six missing | 404 | 204 |
+| `inline-matching-backups` | Same inline split with matching per-drive rollback backups on two live and all six missing drives | 404 | 204 |
+| `inline-legacy-backups` | Same backup layout with legal hold enabled in backup metadata | 404 | 503 ServiceUnavailable |
+
+Run `lein test rustfs.jepsen.historical-delete-metadata-test`. For each key, the test checks all peers before the first DELETE, rotates writes through the four peers twice and checks HEAD 404 and GET 404 NoSuchKey on every peer after each attempt. The test checks client-visible outcomes only. It cannot distinguish an absent inline fixture from a sub-quorum object by HEAD or verify physical cleanup. Without the endpoints, only checker assertions run.
