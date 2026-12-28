@@ -1012,6 +1012,7 @@
    :idle-drive-health (partial health/workload false)
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+   :replacement-heal-delete awork/replacement-heal-delete-workload
    :suspended-versioning suspended/workload
    :replacement-timeout replacement-timeout/workload
    :replacement-delete-remnant replacement-timeout/workload
