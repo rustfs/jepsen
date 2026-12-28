@@ -16,6 +16,7 @@
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.api-compat :as api]
             [rustfs.jepsen.availability :as availability]
+            [rustfs.jepsen.bootstrap-recovery :as bootstrap]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -25,6 +26,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
             [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
@@ -1000,6 +1002,8 @@
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
    :availability availability/workload
+   :ec1-small-put (partial fg/workload true)
+   :concurrent-list-ready (partial fg/workload false)
    :expansion-gate expansion/workload
    :list-pressure lp/workload
    :scanner-hot-observation hot/workload
@@ -1012,9 +1016,12 @@
    :idle-drive-health (partial health/workload false)
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+   :replacement-heal-delete awork/replacement-heal-delete-workload
    :suspended-versioning suspended/workload
    :replacement-timeout replacement-timeout/workload
    :replacement-delete-remnant replacement-timeout/workload
+   :interrupted-first-format bootstrap/workload
+   :blank-member-rebuild bootstrap/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload

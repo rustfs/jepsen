@@ -1624,3 +1624,74 @@
          :risk-acceptance-attempts (count risk-attempts)
          :recheck-ops (count rechecks)
          :errors errors}))))
+
+(defn analyze-storage-info-healing
+  "Count unhealthy drives in direct and enveloped StorageInfo responses.
+  OfflineDisks can be a per-node map or a single aggregate."
+  [doc]
+  (let [disks (or (get-in doc ["info" "disks"]) (get doc "disks"))
+        backend (or (get doc "backend") (get-in doc ["info" "backend"]))
+        offline (or (get backend "offlineDisks") (get backend "OfflineDisks")
+                    (get backend "offline_disks"))
+        counts (if (map? offline) (vals offline) [offline])
+        state #(str/lower-case (str (get % "state")))
+        healing? #(or (true? (get % "healing")) (= "healing" (state %)))
+        failed? #(or (true? (get % "unrecoverable"))
+                     (str/includes? (str/lower-case (str (get % "runtimeState") (state %)
+                                                         (get % "error") (get % "heal_info")))
+                                    "unrecoverable"))]
+    (when (and (sequential? disks) (seq disks))
+      {:disks-count (count disks)
+       :healing-count (count (filter healing? disks))
+       :unrecoverable-count (count (filter failed? disks))
+       :all-online? (every? #(contains? #{"ok" "online"} (state %)) disks)
+       :offline-disks (when (and (seq counts) (every? #(and (number? %) (not (neg? %))) counts))
+                        (long (reduce + counts)))})))
+
+(defn replacement-heal-delete-checker []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [nodes (set (:nodes test))
+            finished (filterv #(not= :invoke (:type %)) history)
+            [swap-op del-op proof-op & finals] finished
+            target (last (:nodes test))
+            {:keys [hashes replaced? node]} (:value swap-op)
+            removed (set (get-in del-op [:value :removed]))
+            live (apply dissoc hashes removed)
+            {:keys [slot proof]} (:value proof-op)
+            missing (cond-> []
+                      (not (and (= :4x1 (:topology test)) (= 4 (count nodes))
+                                (= [:rhd-trigger-replacement :rhd-delete :rhd-proof]
+                                   (mapv :f [swap-op del-op proof-op]))
+                                (true? replaced?) (= target node)))
+                      (conj :replacement)
+                      (not (and (seq removed) (seq live) (every? #(seq (get hashes %)) (keys hashes))
+                                (every? (set (keys hashes)) removed)
+                                (seq (get-in del-op [:value :overlap]))
+                                (every? removed (get-in del-op [:value :overlap]))))
+                      (conj :concurrent-deletes)
+                      (not (and target (= slot (str (str/lower-case (topo/endpoint-url target (:s3-port test 9000)))
+                                                     (topo/data-dir 1)))
+                                (= [slot] (get proof "targetSlots"))
+                                (true? (get-in proof-op [:value :cluster-definitive?]))
+                                (= "completed" (get proof "state"))
+                                (seq (get proof "taskId")) (pos? (or (get proof "verifiedAt") 0))))
+                      (conj :completed-replacement)
+                      (not (and (= (count nodes) (count finals))
+                                (every? #(= :rhd-final-verify (:f %)) finals)
+                                (= nodes (set (map #(get-in % [:value :node]) finals)))))
+                      (conj :all-endpoints))
+            errors (concat
+                    (for [op finished :when (not= :ok (:type op))]
+                      {:type :failed-operation :f (:f op) :node (:node op)})
+                    (for [op finals
+                          :let [{:keys [node survivors absent storage]} (:value op)]
+                          error (cond-> []
+                                  (not= storage {:disks-count 4 :all-online? true :offline-disks 0
+                                                 :healing-count 0 :unrecoverable-count 0})
+                                  (conj :unhealthy-drive)
+                                  (not= live survivors) (conj :survivor-mismatch)
+                                  (not= removed absent) (conj :deleted-key-mismatch))]
+                      {:type error :node node}))]
+        {:valid? (cond (seq errors) false (seq missing) :unknown :else true)
+         :missing-evidence missing :errors (vec errors)}))))
