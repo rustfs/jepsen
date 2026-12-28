@@ -637,54 +637,98 @@
       (is (number? copy-seed-idx))
       (is (< put-seed-idx copy-seed-idx)))))
 
-(deftest quota-reservation-deletes-and-quiet-burst
+(defn- run-quota-fixture [scenario]
   (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9000 :quota-wait-ms 0}
         {:keys [client checker]} (ew/quota-workload opts)
         c (assoc client :node "n1")
-        inventory (atom {"q-seed" 64})
-        put! (fn [_ _ k v]
-               (when (re-find #"q-burst" k) (Thread/sleep 20))
-               (swap! inventory assoc k (count v)))
+        inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {}})
+        put! (fn [_ bucket k v]
+               (when (= bucket "q-burst") (Thread/sleep 20))
+               (when (and (= k "q-release") (= :release-refused scenario))
+                 (throw (ex-info "refused" {:status 400 :message "Bucket quota exceeded"})))
+               (when (and (= k "q-burst-0") (= :burst-timeout scenario))
+                 (throw (ex-info "lock" {:status 503 :message "namespace_lock_timeout"})))
+               (swap! inventory assoc-in [bucket k] (count v)))
         invoke (fn [node f]
                  (client/invoke! (assoc c :node node) opts {:process 0 :type :invoke :f f}))
         run (fn [ops] (checker/check checker opts (mk-history ops) {}))]
-    (swap! (:state c) assoc :quota-limit-bytes 4096)
+    (swap! (:state c) assoc :quota-limit-bytes 4096 :burst-limit-bytes 4096)
     (with-redefs [s3/put-object! put!
-                  s3/list-objects! (fn [& _] (mapv (fn [[k size]] {:key k :size size}) @inventory))
-                  s3/delete-object! (fn [_ _ k] (swap! inventory dissoc k))
-                  admin/admin-request! (fn [req]
-                                         (is (= "/rustfs/admin/v3/quota/q" (:path req)))
-                                         {:status 200 :body "{\"bucket\":\"q\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}"})
+                  s3/classify-exception ex-data
+                  s3/list-objects! (fn [_ bucket] (mapv (fn [[k size]] {:key k :size size}) (get @inventory bucket)))
+                  s3/delete-object! (fn [_ bucket k] (swap! inventory update bucket dissoc k))
+                  admin/admin-request!
+                  (fn [{:keys [path]}]
+                    (let [bucket (last (clojure.string/split path #"/"))]
+                      {:status 200 :body (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket)}))
                   admin/get-bucket-quota-stats!
-                  (constantly {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":3584}"})]
+                  (fn [{:keys [bucket]}]
+                    {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%d}"
+                                               bucket (reduce + 0 (vals (get @inventory bucket))))})]
       (let [ops [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)
-                 (invoke "n1" :quota-check) (invoke "n2" :quota-check)]]
-        (is (true? (:valid? (run ops))) (pr-str (run ops)))
-        (is (= 3584 (reduce + (vals @inventory))))
-        (is (true? (get-in ops [0 :value :empty-after-delete?])))
-        (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
-                   (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
-                   (assoc-in ops [2 :value :protocol] 2)
-                   (assoc-in ops [3 :value :protocol] nil)
-                   (assoc-in ops [3 :value :stats-status] 503)
-                   (assoc-in ops [2 :value :config-status] 503)
-                   (assoc-in ops [3 :value :stats-bucket] "another")
-                   (assoc-in ops [2 :value :config-limit-bytes] 1024)
-                   (assoc-in ops [3 :value :reported-used-bytes] nil)
-                   (conj ops (assoc (last ops) :type :fail))
-                   (assoc-in ops [0 :value :empty-after-delete?] false)
-                   (update-in ops [1 :value :outcomes]
-                              #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
-          (is (= :unknown (:valid? (run h))) (pr-str (run h))))
-        (doseq [[path value expected]
-                [[[0 :value :second-put :outcome] :quota-exceeded :quota-delete-did-not-free-bytes]
-                 [[1 :value :outcomes 1 :outcome] :lock-timeout :quota-lock-serializes-puts]
-                 [[1 :value :outcomes 2 :outcome] :quota-exceeded :quota-burst-refused-below-limit]
-                 [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
-                 [[3 :value :objects] {} :quota-final-inventory-mismatch]]]
-          (let [result (run (assoc-in ops path value))]
-            (is (false? (:valid? result)))
-            (is (some #(= expected (:type %)) (:errors result)))))))))
+                 (invoke "n1" :quota-check) (invoke "n2" :quota-check)
+                 (invoke "n1" :quota-burst-check) (invoke "n2" :quota-burst-check)]]
+        {:ops ops :inventory @inventory :run run :result (run ops)}))))
+
+(deftest quota-reservation-deletes-and-quiet-burst
+  (let [{:keys [ops inventory run result]} (run-quota-fixture :normal)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= {"q-refill" 3072} (get inventory "q")))
+    (is (= 512 (reduce + (vals (get inventory "q-burst")))))
+    (is (true? (get-in ops [0 :value :empty-after-delete?])))
+    (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
+               (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
+               (assoc-in ops [2 :value :protocol] 2)
+               (assoc-in ops [3 :value :protocol] nil)
+               (assoc-in ops [3 :value :stats-status] 503)
+               (assoc-in ops [2 :value :config-status] 503)
+               (assoc-in ops [3 :value :stats-bucket] "another")
+               (assoc-in ops [2 :value :config-limit-bytes] 1024)
+               (assoc-in ops [3 :value :reported-used-bytes] nil)
+               (assoc-in ops [5 :value :protocol] 2)
+               (assoc-in ops [4 :value :bucket] "q")
+               (assoc-in ops [1 :value :bucket] "q")
+               (assoc-in ops [1 :value :initially-empty?] false)
+               (conj ops (assoc (last ops) :type :fail))
+               (assoc-in ops [0 :value :empty-after-delete?] false)
+               (update-in ops [1 :value :outcomes]
+                          #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
+      (is (= :unknown (:valid? (run h))) (pr-str (run h))))
+    (doseq [[path value expected]
+            [[[0 :value :second-put :outcome] :quota-exceeded :quota-delete-did-not-free-bytes]
+             [[1 :value :outcomes 1 :outcome] :lock-timeout :quota-lock-serializes-puts]
+             [[1 :value :outcomes 2 :outcome] :quota-exceeded :quota-burst-refused-below-limit]
+             [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
+             [[3 :value :objects] {} :quota-final-inventory-mismatch]
+             [[4 :value :objects] {} :quota-final-inventory-mismatch]]]
+      (let [result (run (assoc-in ops path value))]
+        (is (false? (:valid? result)))
+        (is (some #(= expected (:type %)) (:errors result)))))))
+
+(deftest quota-independent-issue-verdicts
+  (let [verdicts (fn [r] [(get-in r [:delete-credit :valid?]) (get-in r [:concurrent-puts :valid?])])
+        {:keys [ops inventory run result]} (run-quota-fixture :release-refused)]
+    (is (false? (:valid? result)))
+    (is (= [false true] (verdicts result)))
+    (is (= 8 (count (get inventory "q-burst"))))
+    (is (= [false :unknown] (verdicts (run (pop ops)))))
+    (is (= [:unknown true] (verdicts (run (subvec ops 1)))))
+    (is (= [false false] (verdicts (run (assoc-in ops [1 :value :outcomes 0 :outcome] :lock-timeout)))))
+    (is (= [true false] (verdicts (:result (run-quota-fixture :burst-timeout)))))))
+
+(deftest quota-lock-timeout-requires-specific-evidence
+  (let [error (fn [cause]
+                (let [response (-> (software.amazon.awssdk.http.SdkHttpResponse/builder)
+                                   (.statusCode 503) (.putHeader "x-rustfs-error-cause" cause) .build)
+                      details (-> (software.amazon.awssdk.awscore.exception.AwsErrorDetails/builder)
+                                  (.errorCode "ServiceUnavailable") (.sdkHttpResponse response) .build)]
+                  (-> (software.amazon.awssdk.services.s3.model.S3Exception/builder)
+                      (.statusCode 503) (.awsErrorDetails details) (.message "Service unavailable") .build)))
+        probe (fn [cause]
+                (with-redefs [s3/put-object! (fn [& _] (throw (error cause)))]
+                  (#'ew/quota-put :c "q" "k" 64)))]
+    (is (= :lock-timeout (:outcome (probe "namespace_lock_timeout"))))
+    (is (= :unavailable (:outcome (probe "scanner_pending"))))))
 
 (deftest quota-v1-wire-evidence-per-endpoint
   (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0}
@@ -710,7 +754,8 @@
       (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "outage" {:status 503 :message "quota service exceeded timeout"})))
                     s3/classify-exception ex-data]
         (is (= :unavailable (:outcome (#'ew/quota-put :c "q" "k" 4)))))
-      (is (== 1 (get (admin/parse-json-body (first @requests)) "reservation_protocol")))
+      (is (= #{"/rustfs/admin/v3/quota/q" "/rustfs/admin/v3/quota/q-burst"} (set (map :path @requests))))
+      (is (every? #(== 1 (get (admin/parse-json-body %) "reservation_protocol")) @requests))
       (let [measured (invoke "n1") unknown (invoke "n2")]
         (is (admin/quota-evidence? "q" 1 4096 measured))
         (is (= 0 (:reported-used-bytes measured)))

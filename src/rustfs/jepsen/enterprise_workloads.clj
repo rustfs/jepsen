@@ -11,7 +11,8 @@
   (:import [java.time Instant]
            [java.time.format DateTimeFormatter]
            [java.time.temporal ChronoUnit]
-           [java.util.concurrent ConcurrentHashMap]))
+           [java.util.concurrent ConcurrentHashMap]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defn- key-lock
   "Return a per-key stripe lock so operations on distinct keys run concurrently
@@ -123,13 +124,20 @@
       (case domain
         :quota
         (let [limit-bytes (long (:quota-limit-bytes test 4096))]
-          (try
-            (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
-                                                 :quota-bytes limit-bytes :quota-type "hard" :reservation-protocol 1
-                                                 :access-key (:access-key test) :secret-key (:secret-key test)})]
-              (when (<= 200 (:status resp) 299)
-                (swap! state assoc :quota-limit-bytes limit-bytes)))
-            (catch Throwable _))
+          ;; The churn ledger can be wedged after a delete (#9425). Test
+          ;; concurrent admissions (#9690) on its own, initially empty ledger.
+          (doseq [[target field] [[bucket :quota-limit-bytes]
+                                  [(echeck/quota-burst-bucket bucket) :burst-limit-bytes]]]
+            (try
+              (when (not= target bucket)
+                (s3/ensure-bucket! c target :versioned? false))
+              (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket target
+                                                   :quota-bytes limit-bytes :quota-type "hard"
+                                                   :reservation-protocol 1
+                                                   :access-key (:access-key test) :secret-key (:secret-key test)})]
+                (when (<= 200 (:status resp) 299)
+                  (swap! state assoc field limit-bytes)))
+              (catch Exception _)))
           ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) with
           ;; retries so CopyObject operations are never starved by startup jitter
           ;; or 404s.
@@ -263,17 +271,26 @@
 (defn- quota-put [conn bucket key size]
   (let [payload (byte-array size)
         start (System/nanoTime)
-        outcome (try
-                  (s3/put-object! conn bucket key payload)
-                  :ok
-                  (catch Exception e
-                    (let [{:keys [status code message]} (s3/classify-exception e)
-                          reason (str code " " message)]
-                      (cond
-                        (re-find #"(?i)namespace[_ -]?lock[_ -]?timeout" reason) :lock-timeout
-                        (and (#{400 403 413} status) (re-find #"(?i)quota.*exceed" reason)) :quota-exceeded
-                        :else :unavailable))))]
-    {:key key :size size :start start :end (System/nanoTime) :outcome outcome}))
+        result (try
+                 (s3/put-object! conn bucket key payload)
+                 {:outcome :ok}
+                 (catch Exception e
+                   (let [{:keys [status code message]} (s3/classify-exception e)
+                         response (when (instance? S3Exception e)
+                                    (some-> ^S3Exception e .awsErrorDetails .sdkHttpResponse))
+                         cause (when response
+                                 (or (.orElse (.firstMatchingHeader response "x-rustfs-error-cause") nil)
+                                     (.orElse (.firstMatchingHeader response "x-rustfs-503-subcause") nil)))
+                         reason (str code " " message)]
+                     {:status status :code code :message message :error-cause cause
+                      :outcome (cond
+                                 (and (= 503 status)
+                                      (re-find #"(?i)namespace[_ -]?lock[_ -]?timeout" (str cause " " reason)))
+                                 :lock-timeout
+                                 (and (#{400 403 413} status) (re-find #"(?i)quota.*exceed" reason))
+                                 :quota-exceeded
+                                 :else :unavailable)})))]
+    (assoc result :key key :size size :start start :end (System/nanoTime))))
 
 (defn- quota-inventory [conn bucket]
   (let [rows (s3/list-objects! conn bucket)
@@ -297,7 +314,7 @@
                             (= {"q-release" size} (quota-inventory conn bucket))
                             (do (s3/delete-object! conn bucket "q-release")
                                 (= {} (quota-inventory conn bucket))))]
-          {:limit-bytes limit :deleted-bytes (reduce + (vals before))
+          {:bucket bucket :limit-bytes limit :deleted-bytes (reduce + (vals before))
            :first-put first-put :empty-after-delete? (boolean deleted?)
            :second-put (when deleted? (quota-put conn bucket "q-refill" size))})))))
 
@@ -541,21 +558,25 @@
         :quota-release
         (try
           (if-let [proof (release-quota! conn bucket (:quota-limit-bytes @state))]
-            (do (swap! state assoc :quota-release proof)
-                (assoc op :type :ok :value proof))
+            (assoc op :type :ok :value proof)
             (assoc op :type :fail :error :quota-fixture-not-ready))
           (catch Throwable e (read-err op e)))
 
         :quota-concurrency
         (try
-          (if (= :ok (get-in @state [:quota-release :second-put :outcome]))
-            (assoc op :type :ok :value {:outcomes (quota-burst! conn bucket)})
-            (assoc op :type :fail :error :quota-refill-not-acknowledged))
+          (let [target (echeck/quota-burst-bucket bucket)
+                limit (:burst-limit-bytes @state)]
+            (if (and (number? limit) (< (* 8 64) limit)
+                     (= {} (quota-inventory conn target)))
+              (assoc op :type :ok :value {:bucket target :limit-bytes limit :initially-empty? true
+                                         :outcomes (quota-burst! conn target)})
+              (assoc op :type :fail :error :burst-fixture-not-ready :value {:bucket target})))
           (catch Throwable e (read-err op e)))
 
-        :quota-check
+        (:quota-check :quota-burst-check)
         (try
-          (assoc op :type :ok :value (quota-final conn http test endpoint bucket))
+          (let [target (if (= :quota-burst-check (:f op)) (echeck/quota-burst-bucket bucket) bucket)]
+            (assoc op :type :ok :value (quota-final conn http test endpoint target)))
           (catch Throwable e (read-err op e)))
 
         :oidc-auth
@@ -1162,7 +1183,8 @@
            :final-generator (gen/phases
                              (gen/once {:type :invoke :f :quota-release})
                              (gen/once {:type :invoke :f :quota-concurrency})
-                             (gen/each-node (gen/once {:type :invoke :f :quota-check})))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-check}))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-burst-check})))
            :warmup-generator (gen/phases
                               (gen/once {:type :invoke :f :put
                                          :value {:key "q-seed" :body (apply str (repeat 64 "S"))}})
