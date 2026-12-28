@@ -1395,3 +1395,52 @@
           (is (empty? (positions #{:scanner-delete})))
           (is (seq keys))
           (is (= (count keys) (count (set keys)))))))))
+
+(deftest append-only-restart-evidence
+  (let [event (fn [f value] {:type :info :process :nemesis :f f :value value})
+        put (fn [k] {:type :ok :process 1 :f :scanner-put :value {:key k}})
+        warm [(put "k1") (usage-sample :observed) (put "k2")]
+        final (assoc-in (usage-final) [:value :listed-keys] ["k1" "k2"])
+        measured (usage-sample :certified)
+        ready (event :wait-cluster-ready :all-nodes-ready)
+        run (fn [faults events]
+              (check-usage {:scanner-append-only? true :nodes ["n1" "n2"] :faults faults}
+                           (concat warm events [measured final])))
+        kill (event :kill {"n1" :killed})
+        start (event :start {"n1" :started "n2" :started})
+        crash (event :crash-all {"n1" :killed "n2" :killed})
+        restart (assoc start :f :restart-all)]
+    (testing "only dedicated append-only campaigns require a specific fault"
+      (doseq [faults [#{} #{:kill :pause :partition :packet}]]
+        (is (true? (:valid? (run faults [])))))
+      (is (true? (:valid? (check-usage {:faults #{:kill}} [measured (usage-final)])))))
+    (testing "Jepsen records both nemesis requests and results as :info"
+      (is (true? (:valid? (run #{:kill} [(event :kill :one) kill (event :start :all)
+                                         start (event :wait-cluster-ready nil) ready]))))
+      (is (true? (:valid? (run #{:crash-all} [(event :crash-all nil) crash
+                                              (event :restart-all nil) restart ready])))))
+    (testing "no-op, wrong node, missing restart or a premature readiness check is inconclusive"
+      (doseq [events [[]
+                      [(event :kill :one) start ready]
+                      [(assoc kill :type :fail) start ready]
+                      [(assoc kill :process 0) start ready]
+                      [(event :kill {"n9" :killed}) start ready]
+                      [(event :kill {"n1" :inactive-pool-node}) start ready]
+                      [kill (event :start {"n2" :started}) ready]
+                      [kill (assoc start :exception :timeout) ready]
+                      [start kill ready]
+                      [kill start (event :wait-cluster-ready nil)]
+                      [kill ready start]
+                      [kill start ready kill start]
+                      [kill start ready (event :kill {"n2" :killed}) ready]]]
+        (is (= :unknown (:valid? (run #{:kill} events))) (pr-str events)))
+      (doseq [events [[kill start ready]
+                      [(event :crash-all {"n1" :killed}) restart ready]
+                      [crash (event :restart-all {"n1" :started}) ready]
+                      [crash restart (assoc ready :exception :timeout)]]]
+        (is (= :unknown (:valid? (run #{:crash-all} events))) (pr-str events))))
+    (testing "only measured polls invoked after the readiness barrier count for recovery"
+      (let [result (check-usage {:scanner-append-only? true :nodes ["n1" "n2"] :faults #{:kill}}
+                                (concat warm [kill start measured ready final]))]
+        (is (= :unknown (:valid? result)))
+        (is (some #{:post-reset-triad-usage-poll} (:missing-evidence result)))))))

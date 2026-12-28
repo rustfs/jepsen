@@ -534,6 +534,53 @@
               (update :samples conj {:start start :end pos :observed? target-observed?
                                      :measured? measured-triad?}))))))))
 
+(defn- restart-evidence
+  "A dedicated restart campaign must actually stop a configured node, start
+  every victim again, then finish the readiness barrier. Jepsen emits :info
+  for both the request (e.g. :one) and the per-node result."
+  [{:keys [scanner-append-only? faults nodes]} indexed]
+  (let [[stop start] (case (set faults)
+                       #{:kill} [:kill :start]
+                       #{:crash-all} [:crash-all :restart-all]
+                       nil)
+        nodes (set nodes)]
+    (when (and scanner-append-only? stop)
+      (let [valid-report? (fn [v status]
+                            (and (seq v) (every? nodes (keys v))
+                                 (or (= :kill stop) (= nodes (set (keys v))))
+                                 (every? #{status} (vals v))))
+            {:keys [killed? pending ready-at invalid?]}
+            (reduce
+             (fn [state [i {:keys [process type f value exception error]}]]
+               (if-not (= :nemesis process)
+                 state
+                 (let [transition? (or (= f stop) (= f start))
+                       state (if transition? (dissoc state :ready-at) state)]
+                   (cond
+                     (or exception error (not (#{:info :ok} type))) state
+
+                     (and transition? (map? value))
+                     (cond
+                       (and (= f stop) (valid-report? value :killed))
+                       (-> state (assoc :killed? true) (update :pending into (keys value)))
+
+                       (and (= f start) (valid-report? value :started))
+                       (update state :pending #(apply disj % (keys value)))
+
+                       :else (assoc state :invalid? true))
+
+                     (and (= :wait-cluster-ready f) (= :all-nodes-ready value))
+                     (assoc state :ready-at i)
+
+                     :else state))))
+             {:pending #{}} indexed)]
+        {:ready-at ready-at
+         :missing (cond-> []
+                    (not killed?) (conj :confirmed-node-kill)
+                    invalid? (conj :complete-restart-node-reports)
+                    (seq pending) (conj :restart-of-killed-nodes)
+                    (not ready-at) (conj :cluster-ready-after-restart))}))))
+
 (defn- usage-poll-analysis
   "Test each surface independently, even if another route failed. Reset
   evidence must come from entire polls on the correct side of the reset.
@@ -544,15 +591,16 @@
         polls (filter (fn [[_ op]] (= :scanner-usage-poll (:f op))) indexed)
         {:keys [errors samples]} (reduce (partial record-poll test)
                                          {:seen {} :pending {} :errors [] :samples []} polls)
-        last-reset (last resets)
-        after (if last-reset (filter #(> (:start %) last-reset) samples) samples)
+        recovery (restart-evidence test indexed)
+        boundary (or (:ready-at recovery) (last resets))
+        after (if boundary (filter #(> (:start %) boundary) samples) samples)
         acks (keep (fn [[i op]] (when (and (= :scanner-put (:f op)) (= :ok (:type op))) i)) indexed)
         last-ack (last acks)
         live (when last-ack
                (filter #(and (< (first acks) (:start %)) (< (:end %) last-ack)) samples))
         observed (count (filter :observed? live))
         missing (when-not legacy-mode?
-                  (cond-> []
+                  (cond-> (vec (:missing recovery))
                     (empty? samples) (conj :triad-usage-polls)
                     (and (seq resets) (not-any? #(< (:end %) (first resets)) samples))
                     (conj :pre-reset-triad-usage-poll)
