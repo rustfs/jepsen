@@ -866,60 +866,128 @@
            :error-code-counts (frequencies (keep :code outcomes))
            :error-cause-counts (frequencies (keep :error-cause outcomes)))))
 
-(defn- refill-stage [initial retries key size wait-ms]
+(defn- refill-stage [initial retries key size endpoint wait-ms deadline-at]
   (let [attempts (cond-> [] initial (conj initial) (seq retries) (into retries))
         latest (peek attempts)
-        timed? (and (seq attempts)
-                    (every? #(and (= key (:key %)) (= size (:size %))
+        timed? (and initial
+                    (every? #(and (= endpoint (:endpoint %)) (= key (:key %)) (= size (:size %))
                                   (integer? (:start %)) (integer? (:end %))
                                   (< (:start %) (:end %))) attempts)
                     (every? (fn [[a b]] (<= (:end a) (:start b))) (partition 2 1 attempts)))
-        span (when timed? (quot (- (:start latest) (:start initial)) 1000000))
-        chain? (and timed? (every? :empty-before? attempts) (every? quota-refusal? (butlast attempts)))
+        deadline (when timed? (+ (:start initial) (* 1000000 wait-ms)))
+        chain? (and timed? (every? #(true? (:empty-before? %)) attempts)
+                    (every? quota-refusal? (butlast attempts)))
+        admitted? (and chain? (= :ok (:outcome latest)))
         refused? (boolean (quota-refusal? initial))
-        exhausted? (and chain? (seq retries) (>= span wait-ms) (quota-refusal? latest))]
-    {:immediate (cond refused? :denied (= :ok (:outcome initial)) :admitted :else :unknown)
-     :terminal (cond (and chain? (= :ok (:outcome latest))) :admitted exhausted? :denied :else :unknown)
+        exhausted? (and chain? (seq retries) (quota-refusal? latest)
+                        (integer? deadline-at) (<= deadline deadline-at)
+                        (<= (:end latest) deadline-at))]
+    {:endpoint (:endpoint initial)
+     :immediate (cond refused? :denied (= :ok (:outcome initial)) :admitted :else :unknown)
+     :terminal (cond
+                 admitted? (if (<= (:end latest) deadline) :admitted :late-admission)
+                 exhausted? :denied
+                 :else :unknown)
      :attempt-count (count attempts)
      :denial-count (count (filter quota-refusal? attempts))
-     :elapsed-ms span
-     :first-denial (when refused? (select-keys initial [:key :size :status :code :request-id :message]))}))
+     :elapsed-ms (when timed? (/ (- (:end latest) (:start initial)) 1e6))
+     :first-denial (when refused? (select-keys initial [:key :endpoint :size :status :code :request-id :message]))}))
+
+(defn- confirmed-delete? [test value size]
+  (let [{:keys [endpoint delete second-put post-delete-lists]} value
+        last-put (or (last (:first-put-retries value)) (:first-put value))
+        routes (map #(vector % (topo/endpoint-url % (:s3-port test 9000))) (:nodes test))]
+    (and (seq routes) (some #(= endpoint (second %)) routes)
+         (= (frequencies routes) (frequencies (map (juxt :node :endpoint) post-delete-lists)))
+         (true? (:empty-after-delete? value)) (= :ok (:outcome delete))
+         (= "q-release" (:key delete)) (= size (:size delete))
+         (= "q-refill" (:key second-put)) (= size (:size second-put))
+         (true? (:empty-before? second-put))
+         (= endpoint (:endpoint delete) (:endpoint second-put))
+         (every? integer? [(:end last-put) (:start delete) (:end delete) (:start second-put)])
+         (<= (:end last-put) (:start delete) (:end delete))
+         (every? #(and (= (:bucket test) (:bucket %)) (= {} (:objects %))
+                       (integer? (:start %)) (integer? (:end %))
+                       (<= (:end delete) (:start %) (:end %) (:start second-put))) post-delete-lists))))
+
+(defn- quota-kill-evidence [test history]
+  ;; Use only completed kills and writes entirely inside a confirmed outage.
+  ;; A start request closes the write interval but cannot stand in for a receipt.
+  (when (contains? (set (:faults test)) :kill)
+    (let [nodes (set (:nodes test))
+          {:keys [killed pending ready? writes]}
+          (reduce
+           (fn [s {:keys [process f type value error exception]}]
+             (cond
+               (= :quota-release f) (reduced s)
+               (= :nemesis process)
+               (let [receipt? (and (#{:info :ok} type) (not error) (not exception))
+                     report? (and receipt? (map? value) (seq value) (every? nodes (keys value)))]
+                 (cond
+                   (and (= :kill f) report? (every? #{:killed} (vals value)))
+                   (-> s (update :killed into (keys value)) (update :pending into (keys value))
+                       (assoc :active? true :ready? false))
+                   (= :start f)
+                   (cond-> (assoc s :active? false :ready? false :in-flight {})
+                     (and report? (every? #{:started} (vals value)))
+                     (update :pending #(apply disj % (keys value))))
+                   (and receipt? (= :wait-cluster-ready f) (= :all-nodes-ready value)
+                        (seq (:killed s)) (empty? (:pending s))) (assoc s :ready? true)
+                   :else s))
+               (and (:active? s) (#{:put :copy :delete-plain} f))
+               (if (= :invoke type)
+                 (assoc-in s [:in-flight process] f)
+                 (cond-> (update s :in-flight dissoc process)
+                   (and (= :ok type) (= f (get-in s [:in-flight process]))) (update :writes inc)))
+               :else s))
+           {:killed [] :pending #{} :writes 0} history)]
+      {:valid? (if (and (seq killed) (pos? writes) (empty? pending) ready?) true :unknown)
+       :killed killed :unrestarted pending :writes-while-down writes :ready? (boolean ready?)})))
 
 (defn- quota-evidence [test history]
   (let [release (last (ok-ops history :quota-release))
-        {:keys [limit-bytes deleted-bytes first-put second-put empty-after-delete?]} (:value release)
+        {:keys [limit-bytes deleted-bytes first-put second-put endpoint] :as v} (:value release)
         limit (:quota-limit-bytes test 4096)
         bucket (:bucket test)
         wait-ms (:quota-reclaim-wait-ms test 40000)
         size (quot (* 3 limit) 4)
         configured? (and (= limit limit-bytes) (pos? limit) (pos? (or deleted-bytes 0))
-                         (true? (get-in release [:value :empty-after-cleanup?]))
-                         (= bucket (get-in release [:value :bucket])))
-        initial (refill-stage first-put (get-in release [:value :first-put-retries]) "q-release" size wait-ms)
-        refill (refill-stage second-put (get-in release [:value :second-put-retries]) "q-refill" size wait-ms)
-        deleted? (and configured? (= :admitted (:terminal initial)) (true? empty-after-delete?))
+                         (true? (:empty-after-cleanup? v)) (= bucket (:bucket v)))
+        initial (refill-stage first-put (:first-put-retries v) "q-release" size endpoint
+                              wait-ms (:cleanup-deadline-at v))
+        refill (refill-stage second-put (:second-put-retries v) "q-refill" size endpoint
+                             wait-ms (:refill-deadline-at v))
+        deleted? (and configured? (= :admitted (:terminal initial)) (confirmed-delete? test v size))
+        delayed? (and deleted? (= 400 (:status second-put)) (= :denied (:immediate refill)))
         exercised? (and deleted? (= :admitted (:terminal refill)))
         denied (cond
                  (and configured? (= :denied (:terminal initial))) initial
                  (and deleted? (= :denied (:terminal refill))) refill)
+        failures (when denied
+                   [{:type :quota-delete-did-not-free-bytes :bucket bucket
+                     :deleted-bytes (if deleted? size deleted-bytes) :limit-bytes limit
+                     :elapsed-ms (:elapsed-ms denied) :rejected-put (:first-denial denied)}])
         credit (quota-result test history release :quota-check bucket
-                             (when exercised? {"q-refill" size})
-                             (when denied
-                               [{:type :quota-delete-did-not-free-bytes :bucket bucket
-                                 :deleted-bytes (if deleted? size deleted-bytes) :limit-bytes limit
-                                 :elapsed-ms (:elapsed-ms denied) :rejected-put (:first-denial denied)}])
-                             :incomplete-delete-and-refill)
-        credit (assoc credit :observation-window-ms wait-ms
-                      :after-cleanup initial :after-delete refill)
+                             (when exercised? {"q-refill" size}) failures :incomplete-delete-and-refill)
+        ;; #9425 reports a delay even when a later recount eventually succeeds.
+        ;; This independently confirmed denial cannot be erased by recovery.
+        credit (cond-> (assoc credit :observation-window-ms wait-ms :after-cleanup initial
+                             :after-delete refill :delete-confirmed? (boolean deleted?)
+                             :empty-list-endpoints (mapv :endpoint (filter #(= {} (:objects %)) (:post-delete-lists v))))
+                 delayed? (assoc :valid? false)
+                 delayed? (update :errors conj {:type :quota-delete-credit-delayed :bucket bucket
+                                                :endpoint endpoint :rejected-put (:first-denial refill)
+                                                :terminal (:terminal refill) :elapsed-ms (:elapsed-ms refill)}))
+        fault (quota-kill-evidence test history)
         control (quota-burst-result test history true true)
         admission (quota-burst-result test history false (true? (:valid? control)))
         results [credit control admission]]
-    {:delete-credit credit :unlimited-control control :concurrent-puts admission
+    {:delete-credit credit :unlimited-control control :concurrent-puts admission :kill-evidence fault
      :errors (vec (mapcat :errors results))
      :concurrent? (:concurrent? admission) :released? (boolean exercised?)
      :verified-endpoints (apply min (map :verified-endpoints results))
      :missing-endpoints (apply set/union (map :missing-endpoints results))
-     :complete? (every? #(true? (:valid? %)) results)}))
+     :complete? (and (or (nil? fault) (true? (:valid? fault))) (every? #(true? (:valid? %)) results))}))
 
 (defn quota-checker
   []
@@ -956,6 +1024,7 @@
                    (or (empty? checks) (unconfigured-ops? checks) (not (:complete? evidence))) :unknown
                    :else true)
          :delete-credit (:delete-credit evidence)
+         :kill-evidence (:kill-evidence evidence)
          :unlimited-control (:unlimited-control evidence)
          :concurrent-puts (:concurrent-puts evidence)
          :released? (:released? evidence)

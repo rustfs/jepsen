@@ -304,38 +304,70 @@
                (every? #(and (integer? %) (not (neg? %))) (vals objects)))
       objects)))
 
-(defn- quota-refill! [conn bucket key size wait-ms]
-  ;; A definite denial can schedule a recount in reservation.rs. Keep the
-  ;; original decision and observe the same request across the 30 s throttle.
-  ;; Never replay an indeterminate PUT or overwrite an unexpected object.
-  (loop [attempts []]
-    (if-not (= {} (quota-inventory conn bucket))
-      attempts
-      (let [put (assoc (quota-put conn bucket key size) :empty-before? true)
-            attempts (conj attempts put)
-            elapsed (- (:start put) (:start (first attempts)))]
-        (if (and (= :quota-exceeded (:outcome put)) (< elapsed (* wait-ms 1000000)))
-          (do (Thread/sleep (min wait-ms 1000)) (recur attempts))
-          attempts)))))
+(defn- quota-refill! [conn test endpoint bucket key size]
+  ;; A denial can trigger a recount. Never replay an ambiguous PUT or
+  ;; overwrite an object. An in-flight call may finish past the deadline.
+  (let [window-ns (* 1000000 (:quota-reclaim-wait-ms test 40000))
+        interval-ms (:quota-retry-interval-ms test 1000)]
+    (loop [attempts [] deadline nil]
+      (let [expired? #(and deadline (>= (System/nanoTime) deadline))]
+        (cond
+          (expired?) {:attempts attempts :deadline-at (System/nanoTime)}
+          (not= {} (try (quota-inventory conn bucket) (catch Exception _ nil)))
+          {:attempts attempts :unconfirmed-list? true}
+          (expired?) {:attempts attempts :deadline-at (System/nanoTime)}
+          :else
+          (let [put (assoc (quota-put conn bucket key size) :endpoint endpoint :empty-before? true)
+                attempts (conj attempts put)
+                deadline (or deadline (+ (:start put) window-ns))]
+            (if (= :quota-exceeded (:outcome put))
+              (do
+                (Thread/sleep (max 0 (min interval-ms (quot (- deadline (System/nanoTime)) 1000000))))
+                (recur attempts deadline))
+              {:attempts attempts})))))))
 
-(defn- release-quota! [conn bucket limit wait-ms]
+(defn- post-delete-lists [test bucket]
+  (->> (:nodes test)
+       (mapv (fn [node]
+               (future
+                 (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
+                       start (System/nanoTime)
+                       objects (try
+                                 (let [client (node-client test node)]
+                                   (try (quota-inventory client bucket)
+                                        (finally (s3/close-client! client))))
+                                 (catch Exception _ nil))]
+                   {:node node :endpoint endpoint :bucket bucket :objects objects
+                    :start start :end (System/nanoTime)}))))
+       (mapv deref)))
+
+(defn- release-quota! [conn test endpoint bucket limit]
   ;; Each PUT fits individually. The pair cannot fit without a delete credit.
   (let [before (quota-inventory conn bucket)]
     (when (and (number? limit) (pos? limit) (seq before)
                (every? #(re-matches #"q-(?:seed|[0-9]+|copy-[0-9]+)" %) (keys before)))
       (doseq [key (keys before)] (s3/delete-object! conn bucket key))
       (let [size (quot (* 3 limit) 4)
-            first-attempts (quota-refill! conn bucket "q-release" size wait-ms)
+            initial (quota-refill! conn test endpoint bucket "q-release" size)
+            first-attempts (:attempts initial)
             first-put (peek first-attempts)
-            second-attempts (when (and (= :ok (:outcome first-put))
-                                       (= {"q-release" size} (quota-inventory conn bucket)))
-                              (s3/delete-object! conn bucket "q-release")
-                              (quota-refill! conn bucket "q-refill" size wait-ms))]
-        {:bucket bucket :limit-bytes limit :deleted-bytes (reduce + (vals before))
+            delete (when (and (= :ok (:outcome first-put))
+                              (= {"q-release" size} (quota-inventory conn bucket)))
+                     (let [start (System/nanoTime)]
+                       (s3/delete-object! conn bucket "q-release")
+                       {:key "q-release" :size size :endpoint endpoint
+                        :start start :end (System/nanoTime) :outcome :ok}))
+            lists (when delete (post-delete-lists test bucket))
+            empty? (and (seq lists) (every? #(= {} (:objects %)) lists))
+            refill (when empty? (quota-refill! conn test endpoint bucket "q-refill" size))
+            second-attempts (:attempts refill)]
+        {:bucket bucket :endpoint endpoint :limit-bytes limit :deleted-bytes (reduce + (vals before))
          :empty-after-cleanup? (boolean (seq first-attempts))
          :first-put (first first-attempts) :first-put-retries (vec (rest first-attempts))
-         :empty-after-delete? (when second-attempts (boolean (seq second-attempts)))
-         :second-put (first second-attempts) :second-put-retries (vec (rest second-attempts))}))))
+         :cleanup-deadline-at (:deadline-at initial)
+         :delete delete :post-delete-lists lists :empty-after-delete? (when delete (boolean empty?))
+         :second-put (first second-attempts) :second-put-retries (vec (rest second-attempts))
+         :refill-deadline-at (:deadline-at refill)}))))
 
 (defn- quota-burst! [test bucket]
   ;; Prepare clients before the rendezvous. Both buckets receive identical
@@ -606,8 +638,7 @@
 
         :quota-release
         (try
-          (if-let [proof (release-quota! conn bucket (:quota-limit-bytes @state)
-                                        (:quota-reclaim-wait-ms test 40000))]
+          (if-let [proof (release-quota! conn test endpoint bucket (:quota-limit-bytes @state))]
             (assoc op :type :ok :value proof)
             (assoc op :type :fail :error :quota-fixture-not-ready))
           (catch Throwable e (read-err op e)))

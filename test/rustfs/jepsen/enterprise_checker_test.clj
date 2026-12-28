@@ -647,7 +647,7 @@
 
 (defn- run-quota-fixture [scenario]
   (let [nodes (if (= :four scenario) ["n1" "n2" "n3" "n4"] ["n1" "n2"])
-        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0 :quota-reclaim-wait-ms 2}
+        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0 :quota-reclaim-wait-ms 100 :quota-retry-interval-ms 10}
         {:keys [client checker]} (ew/quota-workload opts)
         c (assoc client :node "n1")
         inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {} "q-control" {}})
@@ -743,7 +743,9 @@
   (doseq [[scenario stage] [[:release-recovered :after-cleanup] [:refill-recovered :after-delete]]]
     (let [{:keys [result]} (run-quota-fixture scenario)
           phase (get-in result [:delete-credit stage])]
-      (is (true? (:valid? result)) (pr-str result))
+      (is (= (= :after-cleanup stage) (:valid? result)) (pr-str result))
+      (when (= :after-delete stage)
+        (is (= :quota-delete-credit-delayed (get-in result [:errors 0 :type]))))
       (is (= :denied (:immediate phase)))
       (is (= 1 (:denial-count phase)))
       (is (= 2 (:attempt-count phase)))
@@ -758,10 +760,58 @@
                (assoc-in ops [0 :value :second-put-retries 0 :empty-before?] false)
                (assoc-in ops [0 :value :second-put-retries 0 :key] "wrong")
                (assoc-in ops [0 :value :second-put-retries 0 :status] 503)]]
-      (is (= :unknown (get-in (run h) [:delete-credit :valid?])))))
+      (is (false? (:valid? (run h))))
+      (is (= :unknown (get-in (run h) [:delete-credit :after-delete :terminal])))))
   (let [{:keys [result ops]} (run-quota-fixture :release-unavailable)]
     (is (= :unknown (get-in result [:delete-credit :valid?])))
     (is (empty? (get-in ops [0 :value :first-put-retries])))))
+
+(deftest quota-fenced-refill-and-deadline
+  (let [{:keys [ops run result]} (run-quota-fixture :four)
+        refill (get-in ops [0 :value :second-put])
+        delayed (assoc refill :outcome :quota-exceeded :status 400 :code "InvalidRequest"
+                       :message "Bucket quota exceeded")
+        later (-> refill (update :start + 10000000) (update :end + 10000000))
+        history (-> ops (assoc-in [0 :value :second-put] delayed)
+                    (assoc-in [0 :value :second-put-retries] [later]))
+        verdict (run history)]
+    (is (= 4 (count (get-in result [:delete-credit :empty-list-endpoints]))))
+    (is (false? (:valid? verdict)))
+    (is (= :quota-delete-credit-delayed (get-in verdict [:errors 0 :type])))
+    (is (= "http://n1:9000" (get-in verdict [:errors 0 :endpoint])))
+    (is (= :admitted (get-in verdict [:delete-credit :after-delete :terminal])))
+    (is (true? (:released? verdict)))
+    (doseq [bad [(update-in history [0 :value :post-delete-lists] pop)
+                 (assoc-in history [0 :value :post-delete-lists 3] (get-in history [0 :value :post-delete-lists 2]))
+                 (assoc-in history [0 :value :post-delete-lists 0 :objects] {"q-release" 3072})
+                 (assoc-in history [0 :value :post-delete-lists 1 :end] (inc (:start delayed)))
+                 (assoc-in history [0 :value :post-delete-lists 2 :endpoint] "http://unknown:9000")
+                 (assoc-in history [0 :value :second-put :endpoint] "http://n2:9000")
+                 (assoc-in history [0 :value :delete :outcome] :unavailable)]]
+      (is (= :unknown (:valid? (run bad)))))
+    (let [late (run (assoc-in ops [0 :value :second-put :end] (+ (:start refill) 100000001)))]
+      (is (= :unknown (:valid? late)))
+      (is (= :late-admission (get-in late [:delete-credit :after-delete :terminal]))))
+    (is (false? (:valid? (run (update-in history [0 :value :second-put-retries 0 :end] + 100000000)))))))
+
+(deftest quota-kill-requires-a-real-outage-and-in-window-mutation
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9000 :faults #{:kill} :quota-reclaim-wait-ms 100}
+        {:keys [ops]} (run-quota-fixture :normal)
+        event (fn [f v] {:type :info :process :nemesis :f f :value v})
+        invoke {:process 1 :type :invoke :f :put}
+        ok (assoc invoke :type :ok)
+        kill (event :kill {"n1" :killed})
+        start (event :start {"n1" :started "n2" :started})
+        ready (event :wait-cluster-ready :all-nodes-ready)
+        run (fn [prefix] (checker/check (ec/quota-checker) opts (mk-history (concat prefix ops)) {}))
+        r (run [(event :kill :one) kill invoke ok (event :start :all) start ready])]
+    (is (true? (:valid? r)) (pr-str r))
+    (is (= 1 (get-in r [:kill-evidence :writes-while-down])))
+    (doseq [events [[] [(event :kill :one) invoke ok start ready] [kill invoke ok ready]
+                    [kill invoke ok start] [kill invoke ok (event :start {"n2" :started}) ready]
+                    [invoke kill ok start ready] [kill invoke (event :start :all) ok start ready]
+                    [kill invoke (assoc ok :type :fail) start ready] [kill start invoke ok ready]]]
+      (is (= :unknown (:valid? (run events)))))))
 
 (deftest quota-independent-issue-verdicts
   (let [verdicts (fn [r] [(get-in r [:delete-credit :valid?]) (get-in r [:concurrent-puts :valid?])])
