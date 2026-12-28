@@ -904,17 +904,18 @@
          identity-and-encryption-workloads ephyra-workloads express-workloads))
 
 (def explicitly-configured-workloads
-  {:expired-retention-chaos rdm/expired-retention-chaos-workload
-   :availability availability/workload
-   :expansion-gate expansion/workload
-   :scanner-hot-observation hot/workload
-   :sse-s3-without-kms-default (partial enc/workload false)
-   :degraded-put-register degraded-put-register-workload
-   :delete-marker-recovery delete-markers/workload
-   :unmounted-drive-restart unmounted-drive/workload
-   :bucket-resync-scan-failure bucket-resync-scan-failure/workload
-   :replacement-timeout replacement-timeout/workload
-   :replacement-delete-remnant replacement-timeout/workload
-   :partition-delete-storm expansion/partition-delete-storm-workload
-   :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-   :http1-expect-continue expansion/http1-expect-continue-workload})
+  (merge express-workloads
+         {:expired-retention-chaos rdm/expired-retention-chaos-workload
+          :availability availability/workload
+          :expansion-gate expansion/workload
+          :scanner-hot-observation hot/workload
+          :sse-s3-without-kms-default (partial enc/workload false)
+          :degraded-put-register degraded-put-register-workload
+          :delete-marker-recovery delete-markers/workload
+          :unmounted-drive-restart unmounted-drive/workload
+          :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+          :replacement-timeout replacement-timeout/workload
+          :replacement-delete-remnant replacement-timeout/workload
+          :partition-delete-storm expansion/partition-delete-storm-workload
+          :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
+          :http1-expect-continue expansion/http1-expect-continue-workload}))
