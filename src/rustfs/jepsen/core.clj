@@ -321,6 +321,16 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--list-object-count N" "Seed count for list-pressure. Use 622669 for rustfs/rustfs#9395 scale."
+    :default 2000
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--list-object-bytes N" "Bytes per object for list-pressure. Use 66657 to approximate the reported average."
+    :default 1
+    :parse-fn #(Integer/parseInt %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--key-count N" "Number of distinct object keys for multi-key workloads."
     :default 4
     :parse-fn #(Long/parseLong %)
