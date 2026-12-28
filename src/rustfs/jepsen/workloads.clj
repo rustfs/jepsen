@@ -7,6 +7,7 @@
     - :multipart -> All-or-nothing multipart upload atomicity, abort & out-of-order parts
     - :list      -> Read-after-write & cross-node ListObjectsV2 convergence"
   (:require [clojure.string :as str]
+            [clojure.tools.logging :refer [warn]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
@@ -955,6 +956,13 @@
 (def storage-workloads stwork/storage-workloads)
 
 (def enterprise-workloads ework/enterprise-workloads)
+
+(def enterprise-stubs
+  (into {} (map (fn [[k build]]
+                  [k (fn [opts]
+                       (warn "Explicit enterprise stub, feature evidence unavailable" k)
+                       (assoc (build opts) :unimplemented-stub? true))])
+                ework/unimplemented-enterprise-stubs)))
 
 (def identity-and-encryption-workloads
   {:encrypted-version-history (partial enc/workload false)

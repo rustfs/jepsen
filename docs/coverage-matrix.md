@@ -34,7 +34,9 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | `bucket-lifecycle` | `bucket-lifecycle-checker` | `BucketNotEmpty` rejection, zero deleted-bucket resurrection (`#9647`), clean bucket recreate without stale object ghosting, cross-node `ListBuckets` convergence |
 | `hdd-slow-disk` | `hdd-slow-disk-checker` | Single-drive HDD gray-failure (`:slow-disk`) zero-loss durability, read/write forward progress & latency percentiles, and Scanner `disk_io_budget` / concurrency recovery |
 
-## Enterprise Workloads (`--suite enterprise`)
+## Enterprise Workloads
+
+The `enterprise` and `all` suites omit seven probes that lack feature evidence. Use `--workload NAME` to run an explicit probe.
 
 | # | Workload | Checker | Key Distributed & Chaos Invariants |
 |---:|---|---|---|
@@ -44,17 +46,17 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | 4 | `lifecycle-transition` | `lifecycle-transition-checker` | Cold-tier transition never clobbers newer client overwrite or loses data on tier outage |
 | 5 | `lifecycle-expiration` | `lifecycle-expiration-checker` | Accurate age expiration without premature deletion or WORM-locked expiry |
 | 6 | `lifecycle-tag` | `lifecycle-tag-checker` | `Prefix + Tag` AND-rules & TOCTOU safety when objects are re-tagged mid-scan |
-| 7 | `pool-expansion` | `pool-expansion-checker` | Zero-downtime pre/post-expansion reads and exact cross-pool `ListObjectsV2` union |
-| 8 | `pool-decommission` | `pool-decommission-checker` | Write-admission fence (`Decommissioning` rejects new PUTs) and 100% source drain |
-| 9 | `pool-rebalance` | `pool-rebalance-checker` | Cross-pool utilization spread reduction with zero missing/duplicate keys |
+| 7 | `pool-expansion` | `pool-expansion-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 8 | `pool-decommission` | `pool-decommission-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 9 | `pool-rebalance` | `pool-rebalance-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 10 | `decommission-safety` | `decommission-safety-checker` | Concurrent overwrite & delete barriers, WORM retention preservation, crash durability |
 | 11 | `rebalance-safety` | `rebalance-safety-checker` | Source-shard bitrot healing, destination-durable-before-source-delete, zero duplicate listings |
 | 12 | `oidc` | `oidc-checker` | Fail-closed rejection of forged/expired/wrong-aud/revoked/retired-kid tokens; JWKS rotation & outage caching |
 | 13 | `notification` | `notification-checker` | At-least-once event delivery per prefix/suffix filter; S3 data path never blocked by target outage |
-| 14 | `audit` | `audit-checker` | Zero missing audit entries, intact tamper-evident hash chain, zero credential/secret leaks |
-| 15 | `tiering` | `tiering-checker` | In-use remote tier deletion rejected (`TierInUse`); credential rotation preserves stub readability |
-| 16 | `tiered-restore` | `tiered-restore-checker` | Bit-exact `RestoreObject`, anti-rollback (`#3074`), and TTL cache expiry preserving cold stub |
-| 17 | `s3-tables` | `s3-tables-checker` | Strictly single winner per Iceberg `versionToken` CAS, unbroken snapshot lineage, non-empty namespace protection |
+| 14 | `audit` | `audit-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 15 | `tiering` | `tiering-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 16 | `tiered-restore` | `tiered-restore-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 17 | `s3-tables` | `s3-tables-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
