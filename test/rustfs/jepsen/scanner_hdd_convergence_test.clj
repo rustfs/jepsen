@@ -279,9 +279,9 @@
                                       ",\"usage_freshness\":{\"bucket_failure_debt\":0"
                                       ",\"bkp_timeout_loops\":0"
                                       ",\"last_usage_save_result\":\"saved\"}"
-                                      ",\"usage_publication\":{\"scanner_epoch\":1}}}")})
+                                      ",\"usage_publication\":{\"scanner_epoch\":1,\"cycle\":" cyc "}}}")})
                         {:status 200
-                         :body "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"usage_certification\":{\"epoch\":1,\"cycle\":50},\"objects_count\":4}}}"}))]
+                         :body "{\"snapshot_view\":true,\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"usage_certification\":{\"epoch\":1,\"cycle\":50},\"objects_count\":4}}}"}))]
         (let [cl (client/open! (:client w) test-cfg "n1")]
           (client/setup! cl test-cfg)
           (let [put-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :put :phase :scanner-fault
@@ -311,3 +311,12 @@
                             (fn [& _] (throw (ex-info "missing" {})))]]
               (with-redefs [s3/get-object! get-fn]
                 (is (= :fail (:type (client/invoke! cl test-cfg {:f :get :value {:key "hdd/healthy-0"}}))))))))))))
+
+
+(deftest idle-scanner-keeps-published-position
+  (let [publication {"scanner_epoch" 1M "cycle" 7M}
+        idle {"current_cycle" 0M "current_cycle_active" false "usage_publication" publication}
+        walking (assoc idle "current_cycle" 8M "current_cycle_active" true)]
+    (is (= {:epoch 1 :cycle 7} (#'sw/hdd-position idle) (#'sw/hdd-position walking)))
+    (is (nil? (#'sw/hdd-position (dissoc idle "usage_publication"))))
+    (is (nil? (#'sw/hdd-position (update idle "usage_publication" dissoc "cycle"))))))

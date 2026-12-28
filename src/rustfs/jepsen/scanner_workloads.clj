@@ -167,9 +167,11 @@
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (:usage-wait-sec test 30) 0))))]
     (loop []
-      (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
+      (let [path (str (:data-usage admin/paths) (when (:snapshot-view? test) "?view=snapshot"))
+            resp (probe-admin http test endpoint path)
             doc (admin/response-json resp)
-            measured (verified-bucket-usage doc bucket fence)]
+            measured (when (or (not (:snapshot-view? test)) (true? (get doc "snapshot_view")))
+                       (verified-bucket-usage doc bucket fence))]
         (if (or measured (not live?) (>= (System/currentTimeMillis) deadline))
           {:resp resp :doc doc :measured measured}
           (do
@@ -307,18 +309,24 @@
       (finally
         (s3/close-client! tc)))))
 
+(defn- hdd-position [metrics]
+  ;; current_cycle resets to zero between scans and can be ahead of the
+  ;; durable publication while a walk is active. Never mix the two clocks.
+  (let [pub (get metrics "usage_publication")
+        epoch (safe-num (get pub "scanner_epoch"))
+        cycle (safe-num (get pub "cycle"))]
+    (when (and (nat-int? epoch) (nat-int? cycle))
+      {:epoch epoch :cycle cycle})))
+
 (defn- hdd-leader [http test]
   (let [candidates (keep (fn [node]
                            (let [ep (topo/endpoint-url node (:s3-port test))
                                  doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))
                                  m (get doc "metrics")
-                                 epoch (get-in m ["usage_publication" "scanner_epoch"])
-                                 cycle (get m "current_cycle")]
-                             (when (and (true? (get doc "enabled"))
-                                        (true? (get m "leader_lock_held_by_this_process"))
-                                        (number? epoch) (number? cycle))
-                               {:node node :epoch (long epoch) :cycle (long cycle)
-                                :freshness (get m "usage_freshness")})))
+                                 point (hdd-position m)]
+                             (when (and point (true? (get doc "enabled"))
+                                        (true? (get m "leader_lock_held_by_this_process")))
+                               (assoc point :node node :freshness (get m "usage_freshness")))))
                          (topo/site-a-nodes test))]
     (when (= 1 (count candidates)) (first candidates))))
 
@@ -334,8 +342,10 @@
 (defn- hdd-replica [http test bucket written fence node]
   (try
     (let [ep (topo/endpoint-url node (:s3-port test))
-          {:keys [doc measured]} (wait-for-certified-usage http (merge {:usage-wait-sec (:time-limit test 30)} test)
-                                                           ep bucket fence)
+          {:keys [doc measured resp]}
+          (wait-for-certified-usage http (assoc test :snapshot-view? true
+                                                :usage-wait-sec (:usage-wait-sec test (:time-limit test 30)))
+                                    ep bucket fence)
           cert (get-in doc ["buckets_usage" bucket "usage_certification"])
           timeouts (hdd-backup-timeouts test node)
           conn (node-client test node)]
@@ -348,6 +358,11 @@
                              written)]
           (merge (update measured :observed-objects safe-num)
                  {:certificate (mapv #(safe-num (get cert %)) ["epoch" "cycle"])
+                  :status (:status resp)
+                  :snapshot (select-keys doc ["snapshot_view" "usage_snapshot_complete"
+                                              "usage_snapshot_converged" "usage_snapshot_partial"])
+                  :bucket (select-keys (get-in doc ["buckets_usage" bucket])
+                                       ["usage_value_state" "objects_count"])
                   :bkp-timeouts timeouts
                   :list-matches? (and (= (count written) (count listed))
                                       (= (set (keys written)) (set listed)))
@@ -1122,12 +1137,14 @@
 
         :scanner-hdd-sample
         (if-let [leader (hdd-leader http test)]
-          (assoc op :type :ok :value (dissoc leader :freshness))
+          (do (swap! state assoc :hdd-fence (dissoc leader :freshness))
+              (assoc op :type :ok :value (dissoc leader :freshness)))
           (assoc op :type :fail :error :no-unique-scanner-leader))
 
         :scanner-hdd-verify
-        (let [{:keys [written orphan-residue]} @state
-              fence (hdd-leader http test)
+        (let [{:keys [written orphan-residue hdd-fence]} @state
+              ;; Captured after foreground quiescence, before recovery.
+              fence hdd-fence
               replicas (when fence
                          (into {} (for [n (topo/site-a-nodes test)]
                                     [n (hdd-replica http test bucket written fence n)])))
