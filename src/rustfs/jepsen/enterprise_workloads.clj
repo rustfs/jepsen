@@ -138,6 +138,10 @@
                 (when (<= 200 (:status resp) 299)
                   (swap! state assoc field limit-bytes)))
               (catch Exception _)))
+          ;; Keep the control bucket quota-free throughout, including setup.
+          (try
+            (s3/ensure-bucket! c (echeck/quota-control-bucket bucket) :versioned? false)
+            (catch Exception _))
           ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) with
           ;; retries so CopyObject operations are never starved by startup jitter
           ;; or 404s.
@@ -283,9 +287,9 @@
                                      (.orElse (.firstMatchingHeader response "x-rustfs-503-subcause") nil)))
                          reason (str code " " message)]
                      {:status status :code code :message message :error-cause cause
+                      :request-id (when (instance? S3Exception e) (.requestId ^S3Exception e))
                       :outcome (cond
-                                 (and (= 503 status)
-                                      (re-find #"(?i)namespace[_ -]?lock[_ -]?timeout" (str cause " " reason)))
+                                 (and (= 503 status) (= "namespace_lock_timeout" cause))
                                  :lock-timeout
                                  (and (#{400 403 413} status) (re-find #"(?i)quota.*exceed" reason))
                                  :quota-exceeded
@@ -319,20 +323,50 @@
            :first-put first-put :empty-after-delete? deleted?
            :second-put (when deleted? (quota-put conn bucket "q-refill" size))})))))
 
-(defn- quota-burst! [conn bucket]
-  ;; Rendezvous outside the per-key locks. Preserve actual SDK call intervals
-  ;; so an accidentally sequential run cannot establish concurrent coverage.
-  (let [ready (java.util.concurrent.CountDownLatch. 8)
-        start (promise)
-        workers (mapv (fn [i]
-                        (future
-                          (.countDown ready)
-                          (when @start (quota-put conn bucket (str "q-burst-" i) 64))))
-                      (range 8))
-        ready? (try (.await ready 10 java.util.concurrent.TimeUnit/SECONDS)
-                    (catch InterruptedException _ false))]
-    (deliver start ready?)
-    (when ready? (mapv deref workers))))
+(defn- quota-burst! [test bucket]
+  ;; Prepare clients before the rendezvous. Both buckets receive identical
+  ;; distinct keys, sizes and round-robin coordinators. No measured PUT retries.
+  (let [plan (echeck/quota-burst-plan test)
+        clients (atom {})
+        ready (java.util.concurrent.CountDownLatch. (count plan))
+        start (promise)]
+    (try
+      (doseq [node (:nodes test)]
+        (swap! clients assoc (topo/endpoint-url node (:s3-port test 9000)) (node-client test node)))
+      (let [workers (mapv (fn [{:keys [endpoint key size]}]
+                            (future
+                              (.countDown ready)
+                              (when @start
+                                (assoc (quota-put (get @clients endpoint) bucket key size)
+                                       :endpoint endpoint))))
+                          plan)]
+        (deliver start (.await ready 10 java.util.concurrent.TimeUnit/SECONDS))
+        (vec (keep deref workers)))
+      (finally
+        (deliver start false)
+        (doseq [c (vals @clients)] (s3/close-client! c))))))
+
+(defn- warm-quota-ledger! [conn bucket]
+  ;; A cold v1 ledger schedules a recount on its first admission and can
+  ;; return SlowDown even with a measured empty snapshot. Retain the seed
+  ;; so the concurrent test never depends on the delete-credit path.
+  (loop [attempts []]
+    (let [put (quota-put conn bucket "q-ready" 64)
+          attempts (conj attempts put)]
+      (if (and (< (count attempts) 10) (= 503 (:status put))
+               (= "SlowDown" (:code put)) (= "storage_slowdown" (:error-cause put)))
+        (do (Thread/sleep 500) (recur attempts))
+        attempts))))
+
+(defn- quota-control-final [conn http test endpoint bucket]
+  (let [resp (signed-admin-get http test endpoint (admin/quota-bucket-path bucket))
+        doc (admin/response-json resp)
+        objects (quota-inventory conn bucket)]
+    ;; A missing field is not the explicit JSON null of an unlimited bucket.
+    (cond-> {:endpoint endpoint :config-status (:status resp) :bucket (get doc "bucket")
+             :protocol (get doc "reservation_protocol") :objects objects
+             :actual-live-bytes (when objects (reduce + 0 (vals objects)))}
+      (contains? doc "quota") (assoc :config-limit-bytes (get doc "quota")))))
 
 (defn- quota-final [conn http test endpoint bucket]
   (let [objects (quota-inventory conn bucket)
@@ -563,25 +597,32 @@
             (assoc op :type :fail :error :quota-fixture-not-ready))
           (catch Throwable e (read-err op e)))
 
-        :quota-concurrency
+        (:quota-concurrency :quota-control)
         (try
-          ;; Process readiness does not imply that quota accounting is ready.
-          ;; Observe the same coordinator before firing all eight PUTs once.
-          (let [target (echeck/quota-burst-bucket bucket)
+          (let [control? (= :quota-control (:f op))
+                target ((if control? echeck/quota-control-bucket echeck/quota-burst-bucket) bucket)
                 limit (:burst-limit-bytes @state)
-                baseline (when (and (number? limit) (< (* 8 64) limit))
-                           (quota-final conn http test endpoint target))
-                ready? (echeck/quota-burst-ready? test target baseline)]
+                baseline (cond
+                           control? (quota-control-final conn http test endpoint target)
+                           (and (number? limit) (< (* 9 64) limit)) (quota-final conn http test endpoint target))
+                attempts (when (echeck/quota-burst-ready? test target baseline control?)
+                           (warm-quota-ledger! conn target))
+                seeded (when (= :ok (:outcome (peek attempts))) (quota-inventory conn target))]
             (assoc op :type :ok
-                   :value {:bucket target :limit-bytes limit :baseline baseline
+                   :value {:bucket target :limit-bytes (when-not control? limit) :baseline baseline
                            :initially-empty? (= {} (:objects baseline))
-                           :outcomes (when ready? (quota-burst! conn target))}))
+                           :warmup-attempts attempts :seeded-objects seeded
+                           :outcomes (when (= {"q-ready" 64} seeded) (quota-burst! test target))}))
           (catch Throwable e (read-err op e)))
 
-        (:quota-check :quota-burst-check)
+        (:quota-check :quota-burst-check :quota-control-check)
         (try
-          (let [target (if (= :quota-burst-check (:f op)) (echeck/quota-burst-bucket bucket) bucket)]
-            (assoc op :type :ok :value (quota-final conn http test endpoint target)))
+          (let [target (case (:f op)
+                         :quota-burst-check (echeck/quota-burst-bucket bucket)
+                         :quota-control-check (echeck/quota-control-bucket bucket)
+                         bucket)
+                verify (if (= :quota-control-check (:f op)) quota-control-final quota-final)]
+            (assoc op :type :ok :value (verify conn http test endpoint target)))
           (catch Throwable e (read-err op e)))
 
         :oidc-auth
@@ -1187,9 +1228,11 @@
                     :RUSTFS_SCANNER_START_DELAY_SECS "1"}
            :final-generator (gen/phases
                              (gen/once {:type :invoke :f :quota-release})
+                             (gen/once {:type :invoke :f :quota-control})
                              (gen/once {:type :invoke :f :quota-concurrency})
                              (gen/each-node (gen/once {:type :invoke :f :quota-check}))
-                             (gen/each-node (gen/once {:type :invoke :f :quota-burst-check})))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-burst-check}))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-control-check})))
            :warmup-generator (gen/phases
                               (gen/once {:type :invoke :f :put
                                          :value {:key "q-seed" :body (apply str (repeat 64 "S"))}})

@@ -724,11 +724,29 @@
       (str bucket "-burst")
       (str "q-burst-" (java.util.UUID/nameUUIDFromBytes (.getBytes ^String bucket "UTF-8"))))))
 
-(defn quota-burst-ready? [test target baseline]
-  (and (admin/quota-evidence? target 1 (:quota-limit-bytes test 4096) baseline)
+(defn quota-control-bucket [bucket]
+  (when (string? bucket)
+    (if (<= (count bucket) 55)
+      (str bucket "-control")
+      (str "q-control-" (java.util.UUID/nameUUIDFromBytes (.getBytes ^String bucket "UTF-8"))))))
+
+(defn quota-burst-plan [test]
+  (mapv (fn [i node]
+          {:key (str "q-burst-" i) :size 64
+           :endpoint (topo/endpoint-url node (:s3-port test 9000))})
+        (range 8) (cycle (:nodes test))))
+
+(defn- quota-control? [bucket v]
+  (and (string? bucket) (= bucket (:bucket v)) (= 200 (:config-status v))
+       (contains? v :config-limit-bytes) (nil? (:config-limit-bytes v)) (nil? (:protocol v))))
+
+(defn quota-burst-ready? [test target baseline control?]
+  (and (if control?
+         (quota-control? target baseline)
+         (and (admin/quota-evidence? target 1 (:quota-limit-bytes test 4096) baseline)
+              (= 0 (:reported-used-bytes baseline))))
        (some #(= (:endpoint baseline) (topo/endpoint-url % (:s3-port test 9000))) (:nodes test))
-       (= {} (:objects baseline))
-       (= 0 (:actual-live-bytes baseline) (:reported-used-bytes baseline))))
+       (= {} (:objects baseline)) (= 0 (:actual-live-bytes baseline))))
 
 (defn- quota-result
   "Each issue needs its own action, inventory, ledger and coordinator receipts."
@@ -738,21 +756,30 @@
         completed (filter #(and (= check-f (:f %)) (#{:ok :fail :info} (:type %))) history)
         checks (filter #(= :ok (:type %)) completed)
         finals (map :value checks)
-        verified (filter #(and (admin/quota-evidence? bucket 1 limit %)
+        control? (= check-f :quota-control-check)
+        verified (filter #(and (if control?
+                                 (quota-control? bucket %)
+                                 (admin/quota-evidence? bucket 1 limit %))
                                (integer? (:actual-live-bytes %)) (<= 0 (:actual-live-bytes %))
                                (map? (:objects %))
                                (every? (fn [n] (and (integer? n) (<= 0 n))) (vals (:objects %)))
                                (== (:actual-live-bytes %) (reduce + (vals (:objects %))))) finals)
-        errors (vec (concat failures
-                            (for [{:keys [endpoint objects]} finals
-                                  :when (and expected-objects (map? objects) (not= objects expected-objects))]
+        ;; Attribute an admission decision to v1 only after confirming the
+        ;; active protocol and hard limit at all participating coordinators.
+        attributed? (and (seq expected) (= (count expected) (count completed))
+                         (= (frequencies expected) (frequencies (map :endpoint verified)))
+                         action (every? #(< (:index action) (:index %)) checks))
+        errors (vec (concat (when attributed? failures)
+                            (for [{:keys [endpoint objects] :as v} finals
+                                  :when (and expected-objects (= bucket (:bucket v))
+                                             (map? objects) (not= objects expected-objects))]
                               {:type :quota-final-inventory-mismatch :bucket bucket :endpoint endpoint})
                             (for [{:keys [endpoint reported-used-bytes actual-live-bytes]} verified
-                                  :when (not (== reported-used-bytes actual-live-bytes))]
+                                  :when (and (not control?) (not (== reported-used-bytes actual-live-bytes)))]
                               {:type :quota-usage-did-not-converge :bucket bucket :endpoint endpoint
                                :reported reported-used-bytes :actual actual-live-bytes})
                             (for [{:keys [endpoint actual-live-bytes reported-used-bytes]} verified
-                                  :when (> (max actual-live-bytes reported-used-bytes) limit)]
+                                  :when (and (not control?) (> (max actual-live-bytes reported-used-bytes) limit))]
                               {:type :quota-limit-exceeded :bucket bucket :endpoint endpoint :limit limit})))
         missing (cond-> []
                   (nil? action) (conj :missing-action)
@@ -769,13 +796,79 @@
      :missing-endpoints (set (remove (set (map :endpoint verified)) expected))
      :errors errors}))
 
+(defn- quota-refusal? [{:keys [outcome code status message]}]
+  (and (= :quota-exceeded outcome) (#{400 403 413} status)
+       (re-find #"(?i)quota.*exceed" (str code " " message))))
+
+(defn- overlaps-peer? [writes a]
+  (some #(and (not= (:endpoint a) (:endpoint %))
+              (< (:start %) (:end a)) (< (:start a) (:end %))) writes))
+
+(defn- quota-burst-result [test history control? control-ok?]
+  (let [f (if control? :quota-control :quota-concurrency)
+        check-f (if control? :quota-control-check :quota-burst-check)
+        bucket ((if control? quota-control-bucket quota-burst-bucket) (:bucket test))
+        action (last (ok-ops history f))
+        {:keys [baseline warmup-attempts seeded-objects outcomes] :as v} (:value action)
+        seed (last warmup-attempts)
+        ready? (and (= bucket (:bucket v)) (true? (:initially-empty? v))
+                    (quota-burst-ready? test bucket baseline control?))
+        warm? (and (every? #(and (= 503 (:status %)) (= "SlowDown" (:code %))
+                                  (= "storage_slowdown" (:error-cause %))) (butlast warmup-attempts))
+                   (= {:key "q-ready" :size 64 :outcome :ok} (select-keys seed [:key :size :outcome]))
+                   (= {"q-ready" 64} seeded-objects))
+        plan (quota-burst-plan test)
+        routed? (and (= 8 (count plan))
+                     (= plan (mapv #(select-keys % [:key :size :endpoint]) outcomes))
+                     (= (set (map :endpoint plan))
+                        (set (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test)))))
+        budget? (or control? (and (= (:quota-limit-bytes test 4096) (:limit-bytes v))
+                                  (< (* 9 64) (:limit-bytes v))))
+        timed? (and routed? (every? #(and (integer? (:start %)) (integer? (:end %))
+                                          (< (:start %) (:end %))) outcomes))
+        concurrent? (and timed? (every? #(overlaps-peer? outcomes %) outcomes))
+        comparable? (and ready? warm? budget? concurrent?)
+        accepted? (and comparable? (every? #(= :ok (:outcome %)) outcomes))
+        expected (when accepted? (into seeded-objects (map (juxt :key :size)) outcomes))
+        ;; A timeout on an isolated request or in the unlimited arm cannot
+        ;; identify quota-specific contention. Keep other 503s inconclusive.
+        timeouts (when (and (not control?) comparable? control-ok?)
+                   (filterv #(and (= :lock-timeout (:outcome %)) (= 503 (:status %))
+                                  (= "namespace_lock_timeout" (:error-cause %))) outcomes))
+        failures (cond-> []
+                   (seq timeouts)
+                   (conj {:type :quota-only-namespace-lock-timeout :bucket bucket
+                          :requests (mapv #(select-keys % [:key :endpoint :request-id :status :error-cause]) timeouts)})
+                   (and (not control?) comparable? (some quota-refusal? outcomes))
+                   (conj {:type :quota-burst-refused-below-limit :bucket bucket}))
+        reason (cond
+                 (some #(= :unavailable (:outcome %)) outcomes) :indeterminate-burst-writes
+                 (not ready?) :unverified-burst-baseline
+                 (not warm?) :unconfirmed-ledger-warmup
+                 (not budget?) :incomplete-burst-budget
+                 (not routed?) :missing-burst-coordinators
+                 (not concurrent?) :no-observed-cross-node-overlap
+                 (not control-ok?) :unverified-unlimited-control
+                 :else :missing-acknowledgements)
+        result (quota-result test history action check-f bucket expected failures reason)
+        result (if (and (not control?) (not control-ok?) (true? (:valid? result)))
+                 (assoc result :valid? :unknown :missing-evidence [:unverified-unlimited-control])
+                 result)]
+    (assoc result
+           :baseline-ready? (boolean ready?) :seed-verified? (boolean warm?)
+           :warmup-outcomes (frequencies (keep :outcome warmup-attempts))
+           :coordinator-counts (frequencies (keep :endpoint outcomes))
+           :concurrent? (boolean concurrent?)
+           :outcome-counts (frequencies (keep :outcome outcomes))
+           :status-counts (frequencies (keep :status outcomes))
+           :error-code-counts (frequencies (keep :code outcomes))
+           :error-cause-counts (frequencies (keep :error-cause outcomes)))))
+
 (defn- quota-evidence [test history]
   (let [release (last (ok-ops history :quota-release))
-        burst (last (ok-ops history :quota-concurrency))
         {:keys [limit-bytes deleted-bytes first-put second-put empty-after-delete?]} (:value release)
         limit (:quota-limit-bytes test 4096)
         bucket (:bucket test)
-        burst-bucket (quota-burst-bucket bucket)
         configured? (and (= limit limit-bytes) (pos? limit) (pos? (or deleted-bytes 0))
                          ;; Older clients only returned a first PUT after an empty
                          ;; LIST. New histories explicitly distinguish both deletes.
@@ -786,7 +879,7 @@
                         (every? #(and (number? %) (<= % limit) (> (* 2 %) limit))
                                 [(:size first-put) (:size second-put)]))
         rejected (when configured?
-                   (some #(when (and (= :quota-exceeded (:outcome %))
+                   (some #(when (and (quota-refusal? %)
                                      (integer? (:size %)) (<= 1 (:size %) limit)) %)
                          [first-put (when empty-after-delete? second-put)]))
         credit (quota-result test history release :quota-check bucket
@@ -796,48 +889,15 @@
                                  :deleted-bytes deleted-bytes :limit-bytes limit
                                  :rejected-put (select-keys rejected [:key :size :code :status :message])}])
                              :incomplete-delete-and-refill)
-        baseline (get-in burst [:value :baseline])
-        ready? (quota-burst-ready? test burst-bucket baseline)
-        outcomes (get-in burst [:value :outcomes])
-        live-keys (into {} (map (juxt :key :size)) outcomes)
-        budget? (and (= burst-bucket (get-in burst [:value :bucket]))
-                     (= limit (get-in burst [:value :limit-bytes]))
-                     (true? (get-in burst [:value :initially-empty?]))
-                     (= 8 (count outcomes) (count live-keys))
-                     (every? string? (keys live-keys))
-                     (every? #(and (integer? %) (pos? %)) (vals live-keys))
-                     (< (reduce + (vals live-keys)) limit))
-        concurrent? (and budget? (every? #(and (number? (:start %)) (number? (:end %))
-                                                (< (:start %) (:end %))) outcomes)
-                         (some (fn [a] (some #(and (not= (:key a) (:key %))
-                                                  (< (:start %) (:end a)) (< (:start a) (:end %)))
-                                            outcomes)) outcomes))
-        burst-ok? (and ready? concurrent? (every? #(= :ok (:outcome %)) outcomes))
-        admission (quota-result test history burst :quota-burst-check burst-bucket
-                                (when burst-ok? live-keys)
-                                (cond-> []
-                                  (and concurrent? (some #(= :lock-timeout (:outcome %)) outcomes))
-                                  (conj {:type :quota-lock-serializes-puts :bucket burst-bucket})
-                                  (and budget? (some #(= :quota-exceeded (:outcome %)) outcomes))
-                                  (conj {:type :quota-burst-refused-below-limit :bucket burst-bucket}))
-                                (cond
-                                  (some #(= :unavailable (:outcome %)) outcomes) :indeterminate-burst-writes
-                                  (not ready?) :unverified-burst-baseline
-                                  (not budget?) :incomplete-burst-budget
-                                  (not concurrent?) :no-observed-write-overlap
-                                  :else :missing-acknowledgements))]
-    {:delete-credit credit
-     :concurrent-puts (assoc admission
-                             :baseline-ready? (boolean ready?)
-                             :outcome-counts (frequencies (keep :outcome outcomes))
-                             :status-counts (frequencies (keep :status outcomes))
-                             :error-code-counts (frequencies (keep :code outcomes))
-                             :error-cause-counts (frequencies (keep :error-cause outcomes)))
-     :errors (into (:errors credit) (:errors admission))
-     :concurrent? (boolean concurrent?) :released? (boolean exercised?)
-     :verified-endpoints (min (:verified-endpoints credit) (:verified-endpoints admission))
-     :missing-endpoints (set/union (:missing-endpoints credit) (:missing-endpoints admission))
-     :complete? (and (true? (:valid? credit)) (true? (:valid? admission)))}))
+        control (quota-burst-result test history true true)
+        admission (quota-burst-result test history false (true? (:valid? control)))
+        results [credit control admission]]
+    {:delete-credit credit :unlimited-control control :concurrent-puts admission
+     :errors (vec (mapcat :errors results))
+     :concurrent? (:concurrent? admission) :released? (boolean exercised?)
+     :verified-endpoints (apply min (map :verified-endpoints results))
+     :missing-endpoints (apply set/union (map :missing-endpoints results))
+     :complete? (every? #(true? (:valid? %)) results)}))
 
 (defn quota-checker
   []
@@ -874,6 +934,7 @@
                    (or (empty? checks) (unconfigured-ops? checks) (not (:complete? evidence))) :unknown
                    :else true)
          :delete-credit (:delete-credit evidence)
+         :unlimited-control (:unlimited-control evidence)
          :concurrent-puts (:concurrent-puts evidence)
          :released? (:released? evidence)
          :concurrent? (:concurrent? evidence)

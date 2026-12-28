@@ -637,47 +637,71 @@
       (is (number? copy-seed-idx))
       (is (< put-seed-idx copy-seed-idx)))))
 
+(defn- quota-http-503 [code cause]
+  (let [response (-> (software.amazon.awssdk.http.SdkHttpResponse/builder)
+                     (.statusCode 503) (.putHeader "x-rustfs-error-cause" cause) .build)
+        details (-> (software.amazon.awssdk.awscore.exception.AwsErrorDetails/builder)
+                    (.errorCode code) (.sdkHttpResponse response) .build)]
+    (-> (software.amazon.awssdk.services.s3.model.S3Exception/builder)
+        (.statusCode 503) (.awsErrorDetails details) (.message "Service unavailable") .build)))
+
 (defn- run-quota-fixture [scenario]
-  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9000 :quota-wait-ms 0}
+  (let [nodes (if (= :four scenario) ["n1" "n2" "n3" "n4"] ["n1" "n2"])
+        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0}
         {:keys [client checker]} (ew/quota-workload opts)
         c (assoc client :node "n1")
-        inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {}})
-        put! (fn [_ bucket k v]
-               (when (= bucket "q-burst") (Thread/sleep 20))
+        inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {} "q-control" {}})
+        sent (atom [])
+        cold? (atom (= :cold scenario))
+        put! (fn [conn bucket k v]
+               (when (re-matches #"q-burst-\d+" k)
+                 (swap! sent conj [bucket conn k (count v)])
+                 (Thread/sleep 30))
                (when (and (= k "q-release") (= :release-refused scenario))
                  (throw (ex-info "refused" {:status 400 :message "Bucket quota exceeded"})))
-               (when (and (= bucket "q-burst") (= :slowdown scenario))
-                 (throw (ex-info "slow" {:status 503 :code "SlowDown" :message "Please reduce your request rate"})))
-               (when (and (= k "q-burst-0") (= :burst-timeout scenario))
-                 (throw (ex-info "lock" {:status 503 :message "namespace_lock_timeout"})))
+               (when (and (= bucket "q-burst") (= k "q-ready") (compare-and-set! cold? true false))
+                 (throw (quota-http-503 "SlowDown" "storage_slowdown")))
+               (when (and (= bucket "q-burst") (not= k "q-ready") (= :slowdown scenario))
+                 (throw (quota-http-503 "SlowDown" "storage_slowdown")))
+               (when (and (= k "q-burst-0")
+                          (or (and (= bucket "q-burst") (= :burst-timeout scenario))
+                              (= :both-timeout scenario)))
+                 (throw (quota-http-503 "ServiceUnavailable" "namespace_lock_timeout")))
                (swap! inventory assoc-in [bucket k] (count v)))
         invoke (fn [node f]
                  (client/invoke! (assoc c :node node) opts {:process 0 :type :invoke :f f}))
-        run (fn [ops] (checker/check checker opts (mk-history ops) {}))]
+        run (fn [ops] (checker/check checker opts (mk-history ops) {}))
+        classify s3/classify-exception]
     (swap! (:state c) assoc :quota-limit-bytes 4096 :burst-limit-bytes 4096)
     (with-redefs [s3/put-object! put!
-                  s3/classify-exception ex-data
+                  s3/make-client :endpoint s3/close-client! (constantly nil)
+                  s3/classify-exception #(or (ex-data %) (classify %))
                   s3/list-objects! (fn [_ bucket] (mapv (fn [[k size]] {:key k :size size}) (get @inventory bucket)))
                   s3/delete-object! (fn [_ bucket k] (swap! inventory update bucket dissoc k))
                   admin/admin-request!
                   (fn [{:keys [path]}]
                     (let [bucket (last (clojure.string/split path #"/"))]
-                      {:status 200 :body (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket)}))
+                      {:status 200
+                       :body (if (= bucket "q-control")
+                               "{\"bucket\":\"q-control\",\"quota\":null,\"quota_type\":\"HARD\"}"
+                               (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket))}))
                   admin/get-bucket-quota-stats!
                   (fn [{:keys [bucket]}]
                     {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%s}"
                                                bucket (if (and (= scenario :unmeasured) (= bucket "q-burst"))
                                                         "null" (reduce + 0 (vals (get @inventory bucket)))))})]
-      (let [ops [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)
-                 (invoke "n1" :quota-check) (invoke "n2" :quota-check)
-                 (invoke "n1" :quota-burst-check) (invoke "n2" :quota-burst-check)]]
-        {:ops ops :inventory @inventory :run run :result (run ops)}))))
+      (let [ops (vec (concat [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)]
+                             (mapv #(invoke % :quota-check) nodes)
+                             (mapv #(invoke % :quota-burst-check) nodes)
+                             [(invoke "n1" :quota-control)]
+                             (mapv #(invoke % :quota-control-check) nodes)))]
+        {:ops ops :sent @sent :inventory @inventory :run run :result (run ops)}))))
 
 (deftest quota-reservation-deletes-and-quiet-burst
   (let [{:keys [ops inventory run result]} (run-quota-fixture :normal)]
     (is (true? (:valid? result)) (pr-str result))
     (is (= {"q-refill" 3072} (get inventory "q")))
-    (is (= 512 (reduce + (vals (get inventory "q-burst")))))
+    (is (= 576 (reduce + (vals (get inventory "q-burst")))))
     (is (true? (get-in ops [0 :value :empty-after-delete?])))
     (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
                (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
@@ -698,9 +722,11 @@
                           #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
       (is (= :unknown (:valid? (run h))) (pr-str (run h))))
     (doseq [[path value expected]
-            [[[0 :value :second-put :outcome] :quota-exceeded :quota-delete-did-not-free-bytes]
-             [[1 :value :outcomes 1 :outcome] :lock-timeout :quota-lock-serializes-puts]
-             [[1 :value :outcomes 2 :outcome] :quota-exceeded :quota-burst-refused-below-limit]
+            [[[0 :value :second-put] {:key "q-refill" :size 3072 :outcome :quota-exceeded
+                                     :message "Bucket quota exceeded" :status 400} :quota-delete-did-not-free-bytes]
+             [[1 :value :outcomes 2] (assoc (get-in ops [1 :value :outcomes 2])
+                                             :outcome :quota-exceeded :status 400 :code "QuotaExceeded")
+              :quota-burst-refused-below-limit]
              [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
              [[3 :value :objects] {} :quota-final-inventory-mismatch]
              [[4 :value :objects] {} :quota-final-inventory-mismatch]]]
@@ -713,10 +739,12 @@
         {:keys [ops inventory run result]} (run-quota-fixture :release-refused)]
     (is (false? (:valid? result)))
     (is (= [false true] (verdicts result)))
-    (is (= 8 (count (get inventory "q-burst"))))
+    (is (= 9 (count (get inventory "q-burst"))))
     (is (= [false :unknown] (verdicts (run (pop ops)))))
     (is (= [:unknown true] (verdicts (run (subvec ops 1)))))
-    (is (= [false false] (verdicts (run (assoc-in ops [1 :value :outcomes 0 :outcome] :lock-timeout)))))
+    (is (= [false false] (verdicts (run (update-in ops [1 :value :outcomes 0]
+                                                  assoc :outcome :lock-timeout :status 503
+                                                  :error-cause "namespace_lock_timeout")))))
     (is (= [true false] (verdicts (:result (run-quota-fixture :burst-timeout)))))))
 
 (deftest quota-burst-readiness-and-diagnostics
@@ -749,22 +777,48 @@
     (is (nil? (get-in ops [0 :value :empty-after-delete?])))
     (is (= :unknown (get-in (run (assoc-in ops [0 :value :empty-after-cleanup?] false))
                              [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :first-put :status] 503))
+                             [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [2 :value :protocol] 2))
+                             [:delete-credit :valid?])))
     (is (= :unknown (get-in (run (assoc-in ops [0 :value :first-put :size] 4097))
                              [:delete-credit :valid?])))))
 
 (deftest quota-lock-timeout-requires-specific-evidence
-  (let [error (fn [cause]
-                (let [response (-> (software.amazon.awssdk.http.SdkHttpResponse/builder)
-                                   (.statusCode 503) (.putHeader "x-rustfs-error-cause" cause) .build)
-                      details (-> (software.amazon.awssdk.awscore.exception.AwsErrorDetails/builder)
-                                  (.errorCode "ServiceUnavailable") (.sdkHttpResponse response) .build)]
-                  (-> (software.amazon.awssdk.services.s3.model.S3Exception/builder)
-                      (.statusCode 503) (.awsErrorDetails details) (.message "Service unavailable") .build)))
-        probe (fn [cause]
-                (with-redefs [s3/put-object! (fn [& _] (throw (error cause)))]
+  (let [probe (fn [cause]
+                (with-redefs [s3/put-object! (fn [& _] (throw (quota-http-503 "ServiceUnavailable" cause)))]
                   (#'ew/quota-put :c "q" "k" 64)))]
     (is (= :lock-timeout (:outcome (probe "namespace_lock_timeout"))))
     (is (= :unavailable (:outcome (probe "scanner_pending"))))))
+
+(deftest quota-burst-control-comparison
+  (let [{:keys [result ops run]} (run-quota-fixture :burst-timeout)]
+    (is (true? (get-in result [:unlimited-control :valid?])))
+    (is (= :quota-only-namespace-lock-timeout (get-in result [:concurrent-puts :errors 0 :type])))
+    (doseq [h [(pop ops)
+               (update-in ops [6 :value :baseline] dissoc :config-limit-bytes)
+               (assoc-in ops [7 :value :config-limit-bytes] 4096)
+               (assoc-in ops [4 :value :protocol] 2)
+               (assoc-in ops [1 :value :seeded-objects] {})
+               (update-in ops [1 :value :outcomes 0] assoc :start 0 :end 1)
+               (assoc-in ops [6 :value :outcomes 0 :endpoint] "http://n2:9000")
+               (assoc-in ops [1 :value :outcomes 0 :error-cause] "storage_slowdown")]]
+      (is (= :unknown (get-in (run h) [:concurrent-puts :valid?])))))
+  (let [r (:result (run-quota-fixture :both-timeout))]
+    (is (= :unknown (:valid? r)))
+    (is (= :unknown (get-in r [:unlimited-control :valid?])))
+    (is (= :unknown (get-in r [:concurrent-puts :valid?]))))
+  (let [{:keys [result sent]} (run-quota-fixture :four)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= 16 (count sent)))
+    (is (= (frequencies (for [bucket ["q-control" "q-burst"] i (range 8)]
+                          [bucket (str "http://n" (inc (mod i 4)) ":9000") (str "q-burst-" i) 64]))
+           (frequencies sent)))
+    (is (= 4 (:verified-endpoints result))))
+  (let [{:keys [ops result sent]} (run-quota-fixture :cold)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= 16 (count sent)))
+    (is (= ["storage_slowdown" nil] (mapv :error-cause (get-in ops [1 :value :warmup-attempts]))))))
 
 (deftest quota-v1-wire-evidence-per-endpoint
   (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0}
