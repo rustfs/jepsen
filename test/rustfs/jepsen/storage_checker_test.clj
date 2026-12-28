@@ -43,9 +43,20 @@
                            :listed-keys ["crash-k-1"]
                            :duplicate-in-list? false
                            :objects {"crash-k-1" {:found? true :sha256 "sha1"}}}}
-        verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")]
+        verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")
+        crash {:process :nemesis :type :info :f :crash-all :value {"n1" :killed "n2" :killed}}
+        start {:process :nemesis :type :info :f :restart-all :value {"n1" :started "n2" :started}}
+        run (fn [ops] (checker/check chk {:nodes ["n1" "n2"]} (mk-history ops) {}))]
     (testing "accepts full cross-node survival after power-loss crashes"
-      (is (true? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
+      (is (true? (:valid? (run (concat put-ok [crash start verify-n1 verify-n2])))))
+      (doseq [tail [[verify-n1 verify-n2] [crash start verify-n1] [crash start verify-n1 verify-n1]
+                    [crash verify-n1 start verify-n2]
+                    [(assoc crash :f :kill) start verify-n1 verify-n2]
+                    [(update crash :value dissoc "n2") start verify-n1 verify-n2]
+                    [crash (assoc start :error :failed) verify-n1 verify-n2]
+                    [crash start verify-n1 (update-in verify-n2 [:value :objects] dissoc "crash-k-1")]]]
+        (is (= :unknown (:valid? (run (concat put-ok tail)))) (pr-str tail)))
+      (is (= :unknown (:valid? (run (concat [crash start] put-ok [verify-n1 verify-n2]))))))
     (testing "returns :unknown on empty or unverified histories"
       (is (= :unknown (:valid? (checker/check chk nil (mk-history put-ok) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (mk-history [verify-n1]) {})))))
@@ -374,9 +385,25 @@
         final-ok {:process 0 :type :ok :f :hdd-final-verify
                   :value {:endpoint "http://n1:9000"
                           :objects {"hdd-k-0" {:found? true :sha256 "s1"}}
-                          :scanner-concurrency-limit 4}}]
+                          :scanner-concurrency-limit 4}}
+        start {:process :nemesis :type :info :f :slow-disk
+               :value {:node "n1" :dir "/var/lib/rustfs/data1" :mode "cgroup-v2" :maj-min "7:0"}}
+        end {:process :nemesis :type :info :f :restore-slow-disk
+             :value [["n1" "/var/lib/rustfs/data1"]]}
+        during (concat put [(assoc read-ok :type :invoke) read-ok])
+        run #(checker/check chk {:nodes ["n1"] :topology :1x4} (mk-history %) {})]
     (testing "accepts zero-loss HDD slow-disk run with recovered scanner concurrency"
-      (let [res (checker/check chk nil (mk-history (concat put [read-ok final-ok])) {})]
+      (doseq [ops [(concat during [final-ok]) (concat [start end] during [final-ok])
+                   (concat [start] during [final-ok end]) (concat [start] during [final-ok])
+                   (concat [(assoc-in start [:value :maj-min] nil)] during [end final-ok])
+                   (concat [start] during [(assoc end :value []) final-ok])
+                   (concat [start] during [end (assoc-in final-ok [:value :objects] {})])]]
+        (is (= :unknown (:valid? (run ops))) (pr-str ops)))
+      (is (true? (:valid? (run (concat [start] during [end start end final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [end start final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [start end final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [end start final-ok end])))))
+      (let [res (run (concat [start] during [end final-ok]))]
         (is (true? (:valid? res)))
         (is (= 42.5 (get-in res [:put-latency-ms :p50])))))
     (testing "returns :unknown if reads or puts or final verifies are absent"
@@ -411,7 +438,7 @@
              {:process 2 :type :invoke :f :hdd-get :value {:key "hdd-k-0"}}
              {:process 2 :type :ok     :f :hdd-get :value {:key "hdd-k-0" :found? true :actual-sha256 "s1" :valid-shas #{"s1" "s2"} :latency-ms 15.0}}
              (assoc-in final-ok [:value :objects "hdd-k-0"] {:found? true :sha256 "s2"})]]
-        (is (true? (:valid? (checker/check chk nil (mk-history concurrent-ok) {}))))
+        (is (true? (:valid? (run (concat [start] (butlast concurrent-ok) [end (last concurrent-ok)])))))
         (is (= :hdd-mid-run-corrupt-read
                (-> (checker/check chk nil (mk-history corrupt-concurrent) {}) :errors first :type)))
         (is (= :hdd-mid-run-corrupt-read
@@ -828,3 +855,19 @@
               ;; Three workers, one per node, and no process replacements in this simulation.
               (is (= [0 1 2] (sort (map :process reads))))))))
       (is (= (count probe-ids) (count (set probe-ids)))))))
+
+(deftest crash-recovery-keeps-inline-and-striped-witnesses
+  (let [test {:nodes ["n1" "n2"] :topology :2x2 :workload :crash-recovery}
+        checker (rcheck/crash-recovery-checker)
+        writes (mapv (fn [k] {:process 0 :type :ok :f :durable-put :value {:key k :sha256 "abc"}})
+                     ["crash-witness-inline" "crash-witness-striped"])
+        crash {:process :nemesis :type :info :f :crash-all :value {"n1" :killed "n2" :killed}}
+        restart {:process :nemesis :type :info :f :restart-all :value {"n1" :started "n2" :started}}
+        ks (mapv #(get-in % [:value :key]) writes)
+        finals (mapv (fn [n] {:process 0 :type :ok :f :crash-final-verify
+                             :value {:endpoint (str "http://" n ":9000")
+                                     :listed-keys ks :objects (zipmap ks (repeat {:found? true :sha256 "abc"}))}})
+                     (:nodes test))
+        run #(checker/check checker test (mk-history (concat % [crash restart] finals)) {})]
+    (is (true? (:valid? (run writes))))
+    (is (= :unknown (:valid? (run (pop writes)))))))
