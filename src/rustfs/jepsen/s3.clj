@@ -554,17 +554,17 @@
 
 (defn list-objects-v2!
   "List objects in `bucket` via ListObjectsV2 with optional `:prefix`,
-  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?`.
+  `:delimiter`, `:start-after`, `:continuation-token`, `:max-keys`, and `:paginate?`.
   When `:max-keys` is supplied without `:paginate? true`, `:paginate?` defaults to
   `false` so single-page bounded calls preserve `:truncated?` and
   `:next-continuation-token`; otherwise `:paginate?` defaults to `true`.
   Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ...
   :next-continuation-token ... :pages ...}`."
-  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]}]
+  [^S3Client client bucket & {:keys [prefix delimiter start-after continuation-token max-keys paginate?]}]
   (let [auto-paginate? (if (some? paginate?)
                          (boolean paginate?)
                          (nil? max-keys))]
-    (loop [token nil
+    (loop [token continuation-token
            seen-tokens #{}
            objects []
            prefixes []

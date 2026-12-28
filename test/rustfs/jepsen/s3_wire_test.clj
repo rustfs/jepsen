@@ -800,3 +800,15 @@
               (admin/close-http-client! http))))
         (finally
           (.stop srv 0))))))
+
+(deftest list-resumes-one-bounded-page-with-an-opaque-token
+  (with-s3-server
+    (fn [exchange {:keys [query]} _]
+      (if (and (str/includes? query "continuation-token=opaque+/=")
+               (str/includes? query "max-keys=10"))
+        (xml-response! exchange 200 (list-page "second" false nil))
+        (xml-response! exchange 400 "<Error><Code>InvalidArgument</Code></Error>")))
+    (fn [client requests]
+      (let [page (s3/list-objects-v2! client "bucket" {:continuation-token "opaque+/=" :max-keys 10})]
+        (is (= ["second"] (:keys page)))
+        (is (= 1 (count @requests)))))))
