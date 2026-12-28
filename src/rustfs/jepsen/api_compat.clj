@@ -13,7 +13,11 @@
 
 (def ^:private blue {"color" "blue"})
 (def ^:private green {"color" "green"})
-(def ^:private variants [:plain :location :ownership])
+(def ^:private served-regions "us-east-1,us-west-2")
+(def ^:private variants [:plain :location :ownership :invalid-east])
+
+(defn- variant-client [{:keys [conn west]} variant]
+  (if (= :location variant) west conn))
 
 (defn- sha [^String text]
   (s3/sha256-hex (.getBytes text "UTF-8")))
@@ -34,8 +38,11 @@
   (let [b (-> (CreateBucketRequest/builder) (.bucket ^String bucket))]
     (case variant
       :plain nil
-      :location (.createBucketConfiguration b (-> (CreateBucketConfiguration/builder)
-                                                   (.locationConstraint "us-east-1") (.build)))
+      (:location :invalid-east)
+      (.createBucketConfiguration b (-> (CreateBucketConfiguration/builder)
+                                        (.locationConstraint ^String (if (= variant :location)
+                                                                       "us-west-2" "us-east-1"))
+                                        (.build)))
       :ownership (-> b (.acl "private") (.objectOwnership "BucketOwnerEnforced")))
     (let [resp (.createBucket conn (.build b))]
       {:status (.statusCode (.sdkHttpResponse resp)) :location (.location resp)})))
@@ -50,11 +57,11 @@
     (s3/complete-multipart! conn dst key uid [part])
     {:completed? true}))
 
-(defn- seed! [{:keys [kind conn bucket token etag]}]
+(defn- seed! [{:keys [kind conn bucket token etag] :as client}]
   (case kind
     :create-bucket-compat
     (into {} (for [v variants]
-               [v (attempt #(create! conn (str token "-" (name v)) v))]))
+               [v (attempt #(create! (variant-client client v) (str token "-" (name v)) v))]))
 
     :conditional-get
     (do (s3/ensure-bucket! conn bucket)
@@ -79,11 +86,12 @@
                :conflict (copy! "/rejected" "deadbeef")
                :part (attempt #(part-copy! conn src bucket (str token "/part"))))))))
 
-(defn- sample! [{:keys [kind conn bucket token etag]}]
+(defn- sample! [{:keys [kind conn bucket token etag] :as client}]
   (case kind
     :create-bucket-compat
     (into {} (for [v variants]
-               [v (attempt #(hash-map :exists? (s3/head-bucket! conn (str token "-" (name v)))))]))
+               [v (attempt #(hash-map :exists? (s3/head-bucket! (variant-client client v)
+                                                                (str token "-" (name v)))))]))
 
     :conditional-get
     (when-let [tag @etag]
@@ -104,10 +112,11 @@
 (defrecord ApiClient [kind bucket token etag node conn]
   client/Client
   (open! [this test n]
-    (assoc this :node n
-           :conn (s3/make-client (assoc (select-keys test [:access-key :secret-key])
-                                        :endpoint (topo/endpoint-url n (:s3-port test 9000))
-                                        :timeout-ms (:request-timeout-ms test 5000)))))
+    (let [opts (assoc (select-keys test [:access-key :secret-key])
+                      :endpoint (topo/endpoint-url n (:s3-port test 9000))
+                      :timeout-ms (:request-timeout-ms test 5000))]
+      (cond-> (assoc this :node n :conn (s3/make-client opts))
+        (= kind :create-bucket-compat) (assoc :west (s3/make-client (assoc opts :region "us-west-2"))))))
   (setup! [_ _])
   (invoke! [this _ op]
     (try
@@ -116,12 +125,14 @@
       (catch Exception e
         (assoc op :type :info :node node :fixture token :error (s3/classify-exception e)))))
   (teardown! [_ _])
-  (close! [_ _] (s3/close-client! conn)))
+  (close! [this _] (s3/close-client! conn) (s3/close-client! (:west this))))
 
 (defn- contracts [kind etag]
   (case kind
     :create-bucket-compat
-    [(zipmap variants (repeat {:created? true})) (zipmap variants (repeat {:exists? true}))]
+    [(assoc (zipmap variants (repeat {:created? true}))
+            :invalid-east {:status 400 :code "InvalidLocationConstraint"})
+     (assoc (zipmap variants (repeat {:exists? true})) :invalid-east {:exists? false})]
 
     :conditional-get
     (let [digest (sha "inline-meta")
@@ -194,12 +205,16 @@
          :prepared? (boolean prepared?) :missing-baseline-nodes initial :missing-final-nodes final
          :errors (vec (take 10 errors))}))))
 
-(defn workload [kind {:keys [nodes bucket]}]
-  (let [op (fn [phase] {:type :invoke :f kind :phase phase})
+(defn workload [kind {:keys [nodes bucket rustfs-env]}]
+  (let [override (or (:RUSTFS_REGION rustfs-env) (get rustfs-env "RUSTFS_REGION"))
+        _ (when (and (= kind :create-bucket-compat) override (not= served-regions override))
+            (throw (IllegalArgumentException. "CreateBucket compatibility requires us-east-1,us-west-2.")))
+        op (fn [phase] {:type :invoke :f kind :phase phase})
         each-node (fn [phase]
                     (gen/on-threads #(and (integer? %) (< % (count nodes)))
                                     (gen/each-thread (gen/once (op phase)))))]
-    {:client (->ApiClient kind bucket (str "api-" (random-uuid)) (atom nil) nil nil)
+    {:db-env (when (= kind :create-bucket-compat) {:RUSTFS_REGION served-regions})
+     :client (->ApiClient kind bucket (str "api-" (random-uuid)) (atom nil) nil nil)
      :warmup-generator (gen/phases (gen/once (op :seed)) (each-node :baseline))
      :generator (repeat (op :during))
      :final-generator (each-node :final)

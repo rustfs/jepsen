@@ -12,7 +12,7 @@
             [rustfs.jepsen.s3-wire-test :as wire])
   (:import [com.sun.net.httpserver HttpExchange]))
 
-(defn- respond [^HttpExchange ex {:keys [method headers query]} _]
+(defn- respond [^HttpExchange ex {:keys [method headers query body]} _]
   (let [path (.getPath (.getRequestURI ex))
         header #(first (get headers %))
         send! (fn [status xml] (#'wire/xml-response! ex status xml))
@@ -21,7 +21,9 @@
                     (str/ends-with? path "/quoted") (str/ends-with? path "/bare"))
               "\"2f4c3c1992f3016909827d43b8267ae4\"" "\"a3590bfe3dfe013f26f8db84263722ed\"")]
     (cond
-      (= method "HEAD") (.sendResponseHeaders ex 200 -1)
+      (= method "HEAD") (.sendResponseHeaders ex (if (str/includes? path "-invalid-east") 404 200) -1)
+      (str/includes? body "<LocationConstraint>us-east-1</LocationConstraint>")
+      (send! 400 "<Error><Code>InvalidLocationConstraint</Code></Error>")
       (or (= "deadbeef" (header "if-match")) (= "deadbeef" (header "x-amz-copy-source-if-match")))
       (send! 412 "<Error><Code>PreconditionFailed</Code></Error>")
       (header "if-none-match") (.sendResponseHeaders ex 304 -1)
@@ -118,7 +120,9 @@
 
         :create-bucket-compat
         (testing "fresh SDK creates require separate successes and durable visibility"
-          (is (= 3 (count (filter #(= "PUT" (:method %)) requests))))
+          (is (= 4 (count (filter #(= "PUT" (:method %)) requests))))
+          (is (= "us-east-1,us-west-2" (get-in test [:workload-db-env :RUSTFS_REGION])))
+          (is (some #(str/includes? (:body %) "<LocationConstraint>us-west-2</LocationConstraint>") requests))
           (is (some #(str/includes? (:body %) "<LocationConstraint>us-east-1</LocationConstraint>") requests))
           (is (= #{"private"} (headers "x-amz-acl")))
           (is (= #{"BucketOwnerEnforced"} (headers "x-amz-object-ownership")))
@@ -126,4 +130,8 @@
           (doseq [status [201 409 501]]
             (is (false? (mutate :seed #(assoc-in % [:value :plain :status] status)))))
           (is (= :unknown (mutate :seed #(update % :value dissoc :location))))
+          (is (false? (mutate :seed #(assoc-in % [:value :location] {:status 400 :code "InvalidLocationConstraint"}))))
+          (is (false? (mutate :seed #(assoc-in % [:value :invalid-east :status] 501))))
+          (is (false? (mutate :seed #(assoc-in % [:value :invalid-east :code] "InvalidArgument"))))
+          (is (false? (mutate :final #(assoc-in % [:value :invalid-east :exists?] true))))
           (is (false? (mutate :final #(assoc-in % [:value :ownership :exists?] false)))))))))
