@@ -1577,3 +1577,13 @@
         (is (= 3 @calls))))
     (with-redefs [admin/admin-request! (constantly {:status 200 :body "{\"metrics\":{\"current_cycle\":3}}"})]
       (is (nil? (#'sw/wait-for-usage-leader nil (assoc opts :scanner-usage-wait-sec 0)))))))
+
+(deftest missing-usage-fence-is-not-a-restore-failure
+  (let [unfenced {:type :ok :process 0 :f :scanner-usage-verify
+                  :value {:admin-unavailable? true :readonly-tmp-restore-ok? false
+                          :bucket-failure-debt 0 :expected-objects 180 :expected-bytes 4057}}
+        run (fn [op] (check-usage {} [(usage-sample :observed) op]))]
+    (is (= :unknown (:valid? (run unfenced))))
+    (is (empty? (:errors (run unfenced))))
+    (is (false? (:valid? (run (assoc-in unfenced [:value :usage-save-result] "failed")))))
+    (is (false? (:valid? (run (assoc-in (usage-final) [:value :readonly-tmp-restore-ok?] false)))))))

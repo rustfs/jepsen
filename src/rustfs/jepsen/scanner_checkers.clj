@@ -873,7 +873,12 @@
           (and v (pos? (or (:bucket-failure-debt v) 0)))
           (conj {:type :uncleared-bucket-failure-debt :debt (:bucket-failure-debt v)})
 
-          (and v (false? (:readonly-tmp-restore-ok? v)))
+          ;; Older clients derived false from an empty durability timestamp
+          ;; even when no scanner leader had been observed. Preserve explicit
+          ;; save failures, but do not infer a failed restore from that gap.
+          (or (= "failed" (str/lower-case (str (:usage-save-result raw-v))))
+              (and (false? (:readonly-tmp-restore-ok? v))
+                   (or (:usage-state v) (not (:admin-unavailable? raw-v)))))
           (conj {:type :readonly-tmp-usage-restore-failed})
 
           (and v (false? (:legacy-floor-self-healed? v)))
