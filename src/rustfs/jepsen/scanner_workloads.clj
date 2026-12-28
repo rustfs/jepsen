@@ -866,7 +866,10 @@
           (if leader (assoc op :type :ok :value leader) (assoc op :type :fail :error :scanner-leader-unobserved)))
 
         :scanner-usage-verify
-        (let [{:keys [usage-fence written deleted ilm-seeded-key quota-probes quota-503s]} @state
+        (let [;; The scheduling thread may be attached to a different node.
+              target (or (get-in op [:value :node]) node)
+              endpoint (topo/endpoint-url target (:s3-port test))
+              {:keys [usage-fence written deleted ilm-seeded-key quota-probes quota-503s]} @state
               {:keys [resp doc measured]} (wait-for-certified-usage http test endpoint bucket usage-fence)
               candidate-eps (distinct
                              (concat
@@ -892,7 +895,13 @@
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
               ;; LIST is an independent namespace observation.
-              listed (try (s3/list-objects! conn bucket) (catch Exception _ nil))
+              listed (try
+                       (if (= target node)
+                         (s3/list-objects! conn bucket)
+                         (let [c (node-client test target)]
+                           (try (s3/list-objects! c bucket)
+                                (finally (s3/close-client! c)))))
+                       (catch Exception _ nil))
               visible (when (some? listed) (into #{} (map :key) listed))
               expected-live (when (some? visible) (count visible))
               expected-bytes (when (some? listed)
@@ -942,8 +951,8 @@
                           (if (and post-q-resp (= 503 (:status post-q-resp))) 1 0))
               quota-503-count (when (pos? eff-probes) eff-503s)]
           (assoc op :type :ok :value
-                 (cond-> (merge {:admin-status (:status resp)
-                                 :admin-unavailable? (nil? measured)
+                 (cond-> (merge {:node target :admin-status (:status resp)
+                                 :admin-unavailable? (or (not (http-2xx? (:status resp))) (nil? measured))
                                  :incarnation-fence-mode fence-mode}
                                 (dissoc measured :certified-at)
                                 quiet-triad)
@@ -1412,7 +1421,10 @@
            :final-generator (gen/phases (gen/once {:type :invoke :f :scanner-usage-fence})
                                         (gen/sleep (/ (:request-timeout-ms opts 5000) 1000.0))
                                         after
-                                        (:final-generator workload)))))
+                                        (if-let [nodes (seq (topo/site-a-nodes opts))]
+                                          (mapv (fn [n] {:type :invoke :f :scanner-usage-verify
+                                                         :value {:node n}}) nodes)
+                                          (:final-generator workload))))))
 
 (defn scanner-mrf-discharge-workload
   [opts]

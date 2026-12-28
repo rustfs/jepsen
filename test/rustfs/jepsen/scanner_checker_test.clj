@@ -1247,7 +1247,8 @@
           mismatch-verify (assoc-in uninc-verify [:value :account-bucket "bucket_incarnation"] "inc-other")
           no-du-inc-verify (update uninc-verify :value dissoc :bucket-incarnation)
           run-workload-chk (fn [t vop]
-                             (:workload (checker/check (:checker t) t (mk-history [poll-op vop]) {})))]
+                             (let [ops (into [poll-op] (map #(assoc-in vop [:value :node] %) (:nodes t)))]
+                               (:workload (checker/check (:checker t) t (mk-history ops) {}))))]
       (is (false? (:allow-unincarnated-account-info? default-test)))
       (is (true? (:allow-unincarnated-account-info? compat-test)))
       (is (some? suite-usage-test))
@@ -1386,6 +1387,9 @@
             keys (map #(get-in % [:value :key]) (filter #(= :scanner-put (:f %)) invocations))]
         (is (empty? errors) (pr-str errors))
         (is (= append-only? (:scanner-append-only? test)))
+        (is (= (sort (:nodes test))
+               (sort (for [op invocations :when (= :scanner-usage-verify (:f op))]
+                       (get-in op [:value :node])))))
         (is (= 5 (:scanner-usage-wait-sec test)))
         (is (< (first polls) fence (last polls) (first (positions #{:scanner-usage-verify}))))
         (when-not (= "none" faults)
@@ -1405,7 +1409,8 @@
         ready (event :wait-cluster-ready :all-nodes-ready)
         run (fn [faults events]
               (check-usage {:scanner-append-only? true :nodes ["n1" "n2"] :faults faults}
-                           (concat warm events [measured final])))
+                           (concat warm events [measured (assoc-in final [:value :node] "n1")
+                                                         (assoc-in final [:value :node] "n2")])))
         kill (event :kill {"n1" :killed})
         start (event :start {"n1" :started "n2" :started})
         crash (event :crash-all {"n1" :killed "n2" :killed})
@@ -1441,6 +1446,26 @@
         (is (= :unknown (:valid? (run #{:crash-all} events))) (pr-str events))))
     (testing "only measured polls invoked after the readiness barrier count for recovery"
       (let [result (check-usage {:scanner-append-only? true :nodes ["n1" "n2"] :faults #{:kill}}
-                                (concat warm [kill start measured ready final]))]
+                                (concat warm [kill start measured ready
+                                              (assoc-in final [:value :node] "n1")
+                                              (assoc-in final [:value :node] "n2")]))]
         (is (= :unknown (:valid? result)))
         (is (some #{:post-reset-triad-usage-poll} (:missing-evidence result)))))))
+
+(deftest usage-final-requires-every-recovered-coordinator
+  (let [final #(assoc-in (usage-final) [:value :node] %)
+        n1 (final "n1")
+        n2 (final "n2")
+        restart {:process :nemesis :type :info :f :restart-all}
+        poll (usage-sample :certified)
+        run (fn [& finals] (check-usage {:nodes [:n1 :n2]}
+                                        (into [poll n2 restart poll] finals)))]
+    (is (true? (:valid? (run n1 n2))))
+    (doseq [res [(run n1) (run n1 n1) (run n1 (final "other"))
+                 (run n1 (assoc n2 :type :fail)) (run n1 (assoc n2 :type :info))
+                 (run n1 (assoc-in n2 [:value :admin-unavailable?] true))
+                 (run n1 (update n2 :value dissoc :server-info))]]
+      (is (= :unknown (:valid? res)) (pr-str res))
+      (is (= #{"n2"} (:missing-nodes res))))
+    (is (false? (:valid? (run (assoc-in n1 [:value :observed-objects] 9)))))
+    (is (false? (:valid? (run (assoc-in n1 [:value :observed-objects] 9) n2))))))
