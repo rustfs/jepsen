@@ -1,0 +1,114 @@
+"""Build the one-file Iceberg v2 fixture in the repository root.
+
+Run with Python 3.12, pyiceberg==0.10.0, pyarrow==20.0.0 and fastavro==1.12.0.
+Jepsen only substitutes the equal-width ASCII table path in uncompressed Avro.
+"""
+import base64
+from datetime import date
+import gzip
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import fastavro
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pyarrow.fs import LocalFileSystem
+from pyiceberg.io.pyarrow import PyArrowFile
+from pyiceberg.manifest import (
+    DataFile, DataFileContent, FileFormat, ManifestEntry, ManifestEntryStatus,
+    write_manifest, write_manifest_list,
+)
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.typedef import Record
+from pyiceberg.types import DateType, LongType, NestedField
+
+BUCKET = "catalog-00000000-0000-0000-0000-000000000000"
+ROOT = f"s3://{BUCKET}/tables/11111111-1111-1111-1111-111111111111"
+MANIFEST = "metadata/append.avro"
+DATA = "data/dt=2024-01-01/part-1.parquet"
+TARGET = Path("src/rustfs/jepsen/iceberg_fixture.edn")
+DAY = date(2024, 1, 1)
+
+
+def normalize(path: Path, marker: int) -> bytes:
+    # Use a fixed OCF block sync marker so generation is reproducible.
+    raw = path.read_bytes()
+    assert raw[:4] == b"Obj\x01" and raw.count(raw[-16:]) == 2
+    return raw.replace(raw[-16:], bytes([marker]) * 16)
+
+
+def fixture(tmp: Path) -> dict[str, bytes]:
+    fields = [
+        pa.field("id", pa.int64(), nullable=False, metadata={"PARQUET:field_id": "1"}),
+        pa.field("dt", pa.date32(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+    ]
+    row = {"id": 23, "dt": DAY}
+    table = pa.Table.from_pylist([row], schema=pa.schema(fields))
+    out = pa.BufferOutputStream()
+    pq.write_table(table, out, compression="NONE")
+    data = out.getvalue().to_pybytes()
+    assert pq.ParquetFile(pa.BufferReader(data)).read().to_pylist() == [row]
+    files = {DATA: data}
+    schema = Schema(NestedField(1, "id", LongType(), required=True),
+                    NestedField(2, "dt", DateType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, name="dt",
+                                        transform=IdentityTransform()))
+    entry = DataFile.from_args(
+        content=DataFileContent.DATA, file_path=f"{ROOT}/{DATA}", file_format=FileFormat.PARQUET,
+        partition=Record((DAY - date(1970, 1, 1)).days), record_count=1,
+        file_size_in_bytes=len(data), sort_order_id=0,
+    )
+
+    def output_file(key: str) -> PyArrowFile:
+        return PyArrowFile(f"{ROOT}/{key}", str(tmp / Path(key).name), LocalFileSystem())
+
+    with write_manifest(2, spec, schema, output_file(MANIFEST), 101, "null") as writer:
+        writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=101,
+                                           sequence_number=None, file_sequence_number=None,
+                                           data_file=entry))
+    manifest = writer.to_manifest_file()
+    manifest.sequence_number = manifest.min_sequence_number = 1
+    files[MANIFEST] = normalize(tmp / Path(MANIFEST).name, 1)
+    for seq, snapshot, parent in [(1, 101, None), (2, 102, 101)]:
+        key = f"metadata/snap-{snapshot}.avro"
+        with write_manifest_list(2, output_file(key), snapshot, parent, seq, "null") as writer:
+            writer.add_manifests([manifest])
+        files[key] = normalize(tmp / Path(key).name, seq + 1)
+    return files
+
+
+def validate(files: dict[str, bytes]) -> None:
+    for target in [BUCKET, BUCKET.replace("0", "f")]:
+        root = ROOT.replace(BUCKET, target).replace("1", "a")
+        def read(key):
+            raw = files[key]
+            assert raw.count(ROOT.encode()) == 1
+            return fastavro.reader(io.BytesIO(raw.replace(ROOT.encode(), root.encode())))
+        manifest = read(MANIFEST)
+        [entry] = list(manifest)
+        assert entry["status"] == 1 and entry["snapshot_id"] == 101
+        assert entry["data_file"]["file_path"] == f"{root}/{DATA}"
+        assert entry["data_file"]["record_count"] == 1
+        assert entry["data_file"]["file_size_in_bytes"] == len(files[DATA])
+        for snapshot in (101, 102):
+            listing = read(f"metadata/snap-{snapshot}.avro")
+            assert listing.metadata["snapshot-id"] == str(snapshot)
+            assert listing.metadata["parent-snapshot-id"] == ("101" if snapshot == 102 else "null")
+            [item] = list(listing)
+            assert item["manifest_path"] == f"{root}/{MANIFEST}"
+            assert item["added_snapshot_id"] == 101 and item["sequence_number"] == 1
+            assert item["manifest_length"] == len(files[MANIFEST])
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(dir=".") as directory:
+        files = fixture(Path(directory))
+        validate(files)
+        lines = [";; Generated by scripts/generate-iceberg-noop.py", "{"]
+        for name, raw in files.items():
+            packed = base64.b64encode(gzip.compress(raw, mtime=0)).decode()
+            lines.append(f' "{name}" "{packed}"')
+        TARGET.write_text("\n".join(lines + ["}", ""]))
