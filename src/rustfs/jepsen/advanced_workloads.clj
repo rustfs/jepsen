@@ -26,6 +26,7 @@
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.rolling-upgrade-cas :as rucas]
             [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.table-recovery :as tables]
             [rustfs.jepsen.topology :as topo])
   (:import [java.io IOException]
            [java.nio.charset StandardCharsets]
@@ -1134,135 +1135,7 @@
 ;; 7. S3 Tables Cross-Namespace Rename Chaos Workload (`:s3-tables-rename-chaos`)
 ;; ---------------------------------------------------------------------------
 
-(defrecord S3TablesRenameClient [http endpoint warehouse state]
-  client/Client
-  (open! [this test node]
-    (assoc this
-           :http (admin/make-http-client (:request-timeout-ms test 10000))
-           :endpoint (topo/endpoint-url node (:s3-port test 9000))))
-
-  (setup! [_ test]
-    (locking state
-      (when-not (:setup-done? @state)
-        (let [ep (topo/endpoint-url (first (:nodes test)) (:s3-port test 9000))
-              c (node-client test (first (:nodes test)))
-              h (admin/make-http-client 10000)
-              ak (:access-key test)
-              sk (:secret-key test)]
-          (try
-            (let [cfg (admin/admin-request! {:http h :endpoint ep :method "GET"
-                                             :path (:s3-tables-config admin/paths)
-                                             :access-key ak :secret-key sk})
-                  cfg-ok? (and (number? (:status cfg)) (<= 200 (:status cfg) 299))
-                  ready? (if cfg-ok?
-                           (do
-                             (s3/ensure-bucket! c warehouse :versioned? false)
-                             (let [en (admin/admin-request! {:http h :endpoint ep :method "PUT"
-                                                             :path (admin/table-bucket-path warehouse)
-                                                             :access-key ak :secret-key sk})
-                                   na (admin/s3-tables-create-namespace! {:http h :endpoint ep :prefix warehouse :namespace "ns_a"
-                                                                          :access-key ak :secret-key sk})
-                                   nb (admin/s3-tables-create-namespace! {:http h :endpoint ep :prefix warehouse :namespace "ns_b"
-                                                                          :access-key ak :secret-key sk})
-                                   tb (admin/s3-tables-create-table! {:http h :endpoint ep :prefix warehouse :namespace "ns_a"
-                                                                      :table "tbl_chaos" :access-key ak :secret-key sk})]
-                               (and (number? (:status en)) (<= 200 (:status en) 299)
-                                    (number? (:status na)) (<= 200 (:status na) 299)
-                                    (number? (:status nb)) (<= 200 (:status nb) 299)
-                                    (number? (:status tb)) (<= 200 (:status tb) 299))))
-                           false)]
-              (swap! state assoc :tables-configured? ready? :current-ns "ns_a" :setup-done? true))
-            (catch Throwable _
-              (swap! state assoc :tables-configured? false :setup-done? true))
-            (finally
-              (s3/close-client! c)
-              (admin/close-http-client! h)))))))
-
-  (invoke! [_ test op]
-    (let [ak (:access-key test)
-          sk (:secret-key test)]
-      (case (:f op)
-        :table-rename
-        (if-not (:tables-configured? @state)
-          (assoc op :type :fail :error :s3-tables-unconfigured)
-          (let [[src dst] (if (= "ns_a" (:current-ns @state)) ["ns_a" "ns_b"] ["ns_b" "ns_a"])]
-            (try
-              (let [resp (admin/s3-tables-rename-table! {:http http :endpoint endpoint :prefix warehouse
-                                                         :src-ns src :src-table "tbl_chaos"
-                                                         :dst-ns dst :dst-table "tbl_chaos"
-                                                         :access-key ak :secret-key sk})
-                    st (:status resp)
-                    body (str (:body resp))]
-                (if (<= 200 st 299)
-                  (do
-                    (swap! state assoc :current-ns dst)
-                    (assoc op :type :ok :value {:src-ns src :dst-ns dst :status st}))
-                  (assoc op :type (if (#{400 404 409 412} st) :fail :info)
-                         :value {:src-ns src :dst-ns dst :status st
-                                 :active-rename-503? (and (= 503 st) (str/includes? body "active_rename_id"))}
-                         :error [:rename-http-status st])))
-              (catch Throwable e (write-err op e)))))
-
-        :table-catalog-probe
-        (if-not (:tables-configured? @state)
-          (assoc op :type :fail :error :s3-tables-unconfigured)
-          (try
-            (let [ra (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_a"
-                                                    :access-key ak :secret-key sk})
-                  rb (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_b"
-                                                    :access-key ak :secret-key sk})]
-              (assoc op :type :ok :value {:endpoint endpoint
-                                          :ns-a-status (:status ra)
-                                          :ns-b-status (:status rb)}))
-            (catch Throwable e (read-err op e))))
-
-        :table-rename-final-verify
-        (if-not (:tables-configured? @state)
-          (assoc op :type :ok :value {:unconfigured? true :reason :s3-tables-unconfigured})
-          (try
-            (let [ra (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_a"
-                                                    :access-key ak :secret-key sk})
-                  rb (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_b"
-                                                    :access-key ak :secret-key sk})
-                  ids-a (set (map #(get % "name") (get (admin/response-json ra) "identifiers")))
-                  ids-b (set (map #(get % "name") (get (admin/response-json rb) "identifiers")))
-                  in-a? (contains? ids-a "tbl_chaos")
-                  in-b? (contains? ids-b "tbl_chaos")
-                  ;; Post-heal probe rename confirms warehouse is NOT stuck on active_rename_id 503
-                  [psrc pdst] (if in-a? ["ns_a" "ns_b"] ["ns_b" "ns_a"])
-                  probe (when (or in-a? in-b?)
-                          (admin/s3-tables-rename-table! {:http http :endpoint endpoint :prefix warehouse
-                                                          :src-ns psrc :src-table "tbl_chaos"
-                                                          :dst-ns pdst :dst-table "tbl_chaos"
-                                                          :access-key ak :secret-key sk}))
-                  stuck-503? (boolean (and probe
-                                           (= 503 (:status probe))
-                                           (str/includes? (str (:body probe)) "active_rename_id")))]
-              (assoc op :type :ok
-                     :value {:endpoint endpoint
-                             :catalog-tables {:ns-a (vec (sort ids-a)) :ns-b (vec (sort ids-b))}
-                             :active-rename-id-stuck? stuck-503?
-                             :post-heal-rename-503? (= 503 (:status probe))
-                             :table-lost? (and (not in-a?) (not in-b?))
-                             :table-duplicated? (and in-a? in-b?)
-                             :rename-attempts-observed? true}))
-            (catch Throwable e (read-err op e)))))))
-
-  (teardown! [_ _test])
-  (close! [_ _test] (admin/close-http-client! http)))
-
-(defn s3-tables-rename-chaos-workload
-  "Concurrent cross-namespace `RenameTable` + catalog visibility probes under
-  kills/disconnects verifying restart recovery without 503 `active_rename_id` wedge."
-  [opts]
-  (let [warehouse (str (:bucket opts "jepsen") "-tables")
-        state (atom {:tables-configured? false :current-ns "ns_a"})
-        rename-gen (fn [_ _] {:type :invoke :f :table-rename})
-        probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})]
-    {:client (S3TablesRenameClient. nil nil warehouse state)
-     :generator (gen/mix [rename-gen rename-gen probe-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify}))
-     :checker (acheck/s3-tables-rename-chaos-checker)}))
+(def s3-tables-rename-chaos-workload tables/workload)
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Versioned Site-Replication Bulk Purge Workload (`:versioned-site-repl-bulk-purge`)
