@@ -31,7 +31,7 @@
                     :value {:healed_items 0 :observed_usage {"bkt-a" {:bytes 1024 :objects 1}}}}
                    {:process 1 :type :ok :f :telemetry-sample :node "n2"
                     :value {:healed_items 10 :observed_usage {"bkt-a" {:bytes 1024 :objects 1}}}}
-                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}
+                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}
                    {:process 0 :type :ok :f :telemetry-sample :node "n1"
                     :value {:healed_items 3 :observed_usage {"bkt-a" {:bytes 4096 :objects 4}
                                                              "bkt-b" {:bytes 512 :objects 1}}}}
@@ -127,7 +127,7 @@
                    {:process 0 :type :ok :f :multipool-put
                     :value {:key "obj-1" :version-id "v2" :sha256 "sha-v2" :pool :pool-1}}
                    ;; Pool-1 fault starts and stays active (no quiescence / no heal!)
-                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}
+                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}
                    {:process 1 :type :invoke :f :multipool-get :value {:key "obj-1"}}
                    {:process 1 :type :fail :f :multipool-get
                     :value {:key "obj-1" :status 503 :code "ServiceUnavailable"}
@@ -151,7 +151,7 @@
                    {:process 0 :type :invoke :f :multipool-put :value {:key "obj-1" :pool :pool-1}}
                    {:process 0 :type :ok :f :multipool-put
                     :value {:key "obj-1" :version-id "v2" :sha256 "sha-v2" :pool :pool-1}}
-                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}
+                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}
                    {:process 1 :type :invoke :f :multipool-get :value {:key "obj-1"}}
                    {:process 1 :type :ok :f :multipool-get
                     :value {:key "obj-1" :status 200 :found? true :version-id "v1" :sha256 "sha-v1"}}])
@@ -174,7 +174,7 @@
                   {:process 0 :type :invoke :f :multipool-delete-marker :value {:key "obj-dm" :pool :pool-1}}
                   {:process 0 :type :ok :f :multipool-delete-marker
                    :value {:key "obj-dm" :version-id "dm-1" :delete-marker? true :pool :pool-1}}
-                  {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}]
+                  {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}]
             ok-404-and-503 (mk-history
                             (concat base
                                     [{:process 1 :type :invoke :f :multipool-get :value {:key "obj-dm"}}
@@ -216,7 +216,7 @@
                                :value {:key "obj-c2" :version-id "v2" :sha256 "sha-v2"}}
                               ;; Unfinished V3 invoke (non-quiescent in-flight write)
                               {:process 1 :type :invoke :f :multipool-put :value {:key "obj-c2" :sha256 "sha-v3"}}
-                              {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}
+                              {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}
                               {:process 2 :type :invoke :f :multipool-get :value {:key "obj-c2"}}
                               {:process 2 :type :ok :f :multipool-get
                                :value {:key "obj-c2" :status 200 :found? true :version-id "v1" :sha256 "sha-v1"}}])]
@@ -242,7 +242,7 @@
                    {:process 1 :type :ok :f :multipool-get
                     :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1" :pools [:pool-0 :pool-1]}}
                    ;; Nemesis :pool start/stop still controls active pool faults accurately
-                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-2}}
+                   {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-2 :success? true}}
                    {:process 1 :type :invoke :f :multipool-get :value {:key "obj-h" :pool :pool-0}}
                    {:process 1 :type :ok :f :multipool-get
                     :value {:key "obj-h" :status 200 :found? true :version-id "v1" :sha256 "sha-v1" :pool :pool-0}}
@@ -313,7 +313,7 @@
   (object-ops :put bucket "k" {:pool pool :version-id version}))
 
 (def ^:private fault-start
-  {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}})
+  {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}})
 
 (def ^:private strict-pool
   {:target-pool :pool-1 :require-multipool-evidence? true})
@@ -491,3 +491,72 @@
     (is (= :unknown (:valid? (check [12]))))
     (is (true? (:valid? (check [12 13]))))
     (is (= :observed-usage-regression (:reason (check [12 7 13]))))))
+
+(deftest strict-fault-requires-an-acknowledgement
+  (let [writes (concat (put-version "a" "v1" :pool-0) (put-version "a" "v2" :pool-1))
+        read-v2 (object-ops :get "a" "k" {:version-id "v2"})
+        command {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}
+        result (assoc-in command [:value :success?] true)
+        verdict (fn [& events]
+                  (:valid? (tc/evaluate-sliding-windows (concat writes events read-v2) strict-pool)))]
+    (is (= :unknown (verdict command)))
+    (is (= :unknown (verdict command (assoc-in command [:value :success?] false))))
+    (is (= :unknown (verdict command (assoc-in result [:value :injected?] false))))
+    (is (= :unknown (verdict command (assoc result :injected? false))))
+    (is (= :unknown (verdict command (assoc-in result [:value :status] 500))))
+    (is (= :unknown (:valid? (tc/evaluate-sliding-windows
+                              (concat writes [command] read-v2 [result]) strict-pool))))
+    (is (true? (verdict command result)))
+    (is (true? (verdict (assoc command :type :ok))))
+    (is (true? (verdict (assoc-in command [:value :injected?] true))))))
+
+(deftest conflicting-request-response-identity-cannot-prove-coverage
+  (let [v1 (put-version "a" "v1" :pool-0)
+        v2 (put-version "a" "v2" :pool-1)
+        get-v2 (object-ops :get "a" "k" {:version-id "v2"})
+        run (fn [write read]
+              (:valid? (tc/evaluate-sliding-windows (concat v1 write [fault-start] read) strict-pool)))]
+    (doseq [[field requested replied] [[:bucket "other" "a"] [:key "other" "k"]]]
+      (let [conflict #(-> % (assoc-in [0 :value field] requested)
+                            (assoc-in [1 :value field] replied))]
+        (is (= :unknown (run v2 (conflict get-v2))))
+        (is (= :unknown (run (conflict v2) get-v2)))))))
+
+(defn- hot-poll [state measured observed]
+  (let [row (when state {"usage_value_state" state "size" (* 10 measured)})
+        estimate (when observed {"objects" observed "size" (* 10 observed) "completed_at" 1000})]
+    {:type :ok :process 0 :f :scanner-usage-poll
+     :value {:node "n1" :bucket "hot" :data-usage-status 200 :account-info-status 200
+             :account-bucket (cond-> {"name" "hot"}
+                               state (merge row {"objects" measured})
+                               estimate (assoc "observed_usage" estimate))
+             :data-usage (cond-> {}
+                           state (assoc :buckets-usage {"hot" (assoc row "objects_count" measured)})
+                           estimate (assoc :observed-buckets {"hot" estimate}))}}))
+
+(deftest completed-estimates-survive-carried-baselines-and-promotion
+  (let [run (fn [& polls]
+              (tc/evaluate-sliding-windows polls {:scanner-append-only? true
+                                                  :require-monotonic-evidence? true
+                                                  :window-ops 1}))
+        first-poll (hot-poll "carried" 5 18)]
+    (is (false? (:valid? (run first-poll (hot-poll "carried" 5 12)))))
+    (is (false? (:valid? (run first-poll (hot-poll "carried" 4 19)))))
+    (is (false? (:valid? (run first-poll (hot-poll "certified" 16 nil)))))
+    (is (true? (:valid? (run first-poll (hot-poll "certified" 21 nil)))))
+    (is (true? (:valid? (run (hot-poll nil nil 17) first-poll (hot-poll "carried" 5 19)))))
+    (is (true? (:valid? (run first-poll (hot-poll "certified" 6 20)))))
+    (is (false? (:valid? (run first-poll (hot-poll "certified" 6 20) (hot-poll "certified" 19 nil)))))))
+
+(deftest successful-scanner-surfaces-survive-failed-poll
+  (let [run (fn [op]
+              (tc/evaluate-sliding-windows [(hot-poll nil nil 18) op (hot-poll nil nil 20)]
+                                           {:scanner-append-only? true :require-monotonic-evidence? true}))
+        partial (-> (hot-poll nil nil 1)
+                    (assoc :type :fail :error [:usage-triad-unavailable {:server-info-status 503}])
+                    (assoc-in [:value :server-info-status] 503))
+        surfaces #(set (map (comp first :subscope) (:errors (run %))))]
+    (is (= #{:account-info :data-usage} (surfaces partial)))
+    (is (= #{:account-info} (surfaces (assoc-in partial [:value :data-usage-status] 503))))
+    (is (= #{:data-usage} (surfaces (assoc-in partial [:value :account-info-status] 0))))
+    (is (true? (:valid? (run (update partial :value dissoc :account-info-status :data-usage-status)))))))

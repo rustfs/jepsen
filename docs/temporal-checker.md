@@ -31,8 +31,16 @@ estimate when DataUsageInfo did.
 
 Use append-only mode only for runs with new keys and no deletes or expiry.
 The checker reads `:scanner-usage-poll` results for the target bucket. It
-tracks completed observations and certified or carried counts separately
-by node, API, bucket and metric. It ignores in-progress scan estimates.
+tracks each node, API, bucket and metric independently. Completed estimates
+take precedence over coexisting measured values for the observation check.
+When a new certificate replaces the estimate, the new counts must preserve
+the prior high-water mark. The separate measurement check compares certified
+and carried values, so a low carried baseline cannot mask a newer estimate.
+In-progress scan counters are excluded.
+
+When any API fails, a valid HTTP 2xx response from another API still counts
+for that API's regression checks. A partial response cannot satisfy the
+scanner workload's three-API coverage requirement.
 A sample is compared with observations completed before that sample began.
 Overlapping requests can return in either order. Check
 `[:monotonic :compared-samples]` for the number of comparable completions.
@@ -47,10 +55,15 @@ For strict coverage, record the following events for the same bucket and key.
 
 1. A successful PUT, then an acknowledged replacement with a different
    version ID or digest, or a delete marker. Record the replacement's
-   `:pool` on the invocation or response.
+   `:pool` on the invocation or response. If both sides supply a bucket
+   or key, they must agree for the operation to count as evidence.
 2. A confirmed fault, for example
-   `{:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}}`.
-   Emit this event only after verifying the fault took effect.
+   `{:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1 :success? true}}`.
+   Jepsen can emit both the command and its result as `:info`. A command
+   carrying only the pool cannot establish the fault. Record the affected
+   pool on the verified result with `:success? true`, `:injected? true` or
+   `:type :ok`. Errors, skipped injections and explicit failures never
+   establish coverage.
 3. An unversioned GET invoked and completed during that fault. A matching
    200, a service-unavailable response, or a 404 after deletion supplies
    evidence. Use `:pool-fault-end` to end the interval.

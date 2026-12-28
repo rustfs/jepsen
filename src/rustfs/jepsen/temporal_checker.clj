@@ -188,10 +188,20 @@
                                   (get v "pool")]))]
         (some normalize-pool-set candidates))))
 
-(defn- confirmed-injection? [op]
-  (and (#{:ok :info} (:type op))
-       (not-any? #(or (:error %) (:failed? %) (:skipped? %) (false? (:success? %)))
-                 [op (:value op)])))
+(defn- confirmed-injection?
+  "Jepsen nemesis commands and results can both be :info. A target on
+  the command is not an acknowledgement. Require an explicit success
+  on the result itself, including its affected pool."
+  [op]
+  (let [fields [op (:value op)]
+        status (op-http-status op)]
+    (and (or (= :ok (:type op))
+             (and (= :info (:type op))
+                  (some #(or (true? (:success? %)) (true? (:injected? %))) fields)))
+         (or (nil? status) (and (number? status) (<= 200 status 299)))
+         (not-any? #(or (:error %) (:failed? %) (:skipped? %)
+                        (false? (:success? %)) (false? (:injected? %)))
+                   fields))))
 
 (defn- pool-fault-active-at-op
   "Record the index at which each confirmed pool fault began. A recovery and
@@ -339,42 +349,54 @@
 
     :else []))
 
-(defn- measured? [row]
-  (contains? #{"certified" "carried" :certified :carried}
-             (lookup-any row ["usage_value_state" :usage_value_state :usage-value-state])))
-
-(defn- scanner-usage
-  "A scanner poll projects one target bucket, not a full inventory. Keep
-  the two non-atomic API snapshots in separate comparison scopes. Each may
-  promote an observation to a certified/carried row (#10810)."
-  [{:keys [bucket account-bucket data-usage bucket-usage]}]
-  (when bucket
-    (let [measured (or bucket-usage (get-in data-usage [:buckets-usage bucket]))
-          account (if (measured? account-bucket)
-                    account-bucket
-                    (lookup-any account-bucket ["observed_usage" :observed_usage :observed-usage]))
-          usage (if (measured? measured)
-                  measured
-                  (get-in data-usage [:observed-buckets bucket]))]
-      (for [[surface row] [[:account-info account] [:data-usage usage]]
+(defn- scanner-surface
+  "A failed triad may still contain a successful response on this route.
+  Older successful histories did not always record HTTP statuses."
+  [op surface status invalid? measured observed]
+  (let [state (lookup-any measured ["usage_value_state" :usage_value_state :usage-value-state])
+        certified? (contains? #{"certified" :certified} state)
+        measured? (or certified? (contains? #{"carried" :carried} state))
+        bucket (get-in op [:value :bucket])]
+    (when (and bucket (not invalid?)
+               (or (and (number? status) (<= 200 status 299))
+                   (and (nil? status) (= :ok (:type op)) (not (:error op)))))
+      ;; A completed observation may be newer than a coexisting measurement.
+      ;; Compare the estimate to its successor (including eventual promotion
+      ;; to a certificate) and track the measured baseline independently.
+      ;; An older carried row cannot stand in for a new observation.
+      (for [[kind row] [[surface (or observed (when certified? measured))]
+                        [[surface :measured] (when measured? measured)]]
             :when (map? row)
             [subscope n] (extract-usage-entries {bucket row})]
-        [[surface subscope] n]))))
+        [[kind subscope] n]))))
+
+(defn- scanner-usage [op]
+  (let [{:keys [bucket account-bucket data-usage bucket-usage
+                account-info-status data-usage-status]} (:value op)
+        invalid (get-in op [:error 1])
+        name (lookup-any account-bucket ["name" :name])]
+    (concat
+     (when (or (nil? name) (= name bucket))
+       (scanner-surface op :account-info account-info-status (:account-info-invalid? invalid)
+                        account-bucket
+                        (lookup-any account-bucket ["observed_usage" :observed_usage :observed-usage])))
+     (scanner-surface op :data-usage data-usage-status (:data-usage-invalid? invalid)
+                      (or bucket-usage (get-in data-usage [:buckets-usage bucket]))
+                      (get-in data-usage [:observed-buckets bucket])))))
 
 (defn- counter-observations
   [{:keys [value type f index time] :as op}
    {:keys [append-only-usage? scanner-append-only? counter-ops]}]
-  (when (and (#{:ok :info} type) (not (:error op)) (map? value)
-             (or (nil? counter-ops) (contains? counter-ops f)))
-    (let [node (op-node-scope op)
-          healed (lookup-any value healed-items-paths)
-          usage (when-not (false? append-only-usage?)
+  (when (and (map? value) (or (nil? counter-ops) (contains? counter-ops f)))
+    (let [success? (and (#{:ok :info} type) (not (:error op)))
+          scanner? (and (= :scanner-usage-poll f) (#{:ok :fail} type)
+                        (not (false? append-only-usage?))
+                        (or scanner-append-only? append-only-usage?))
+          node (op-node-scope op)
+          healed (when success? (lookup-any value healed-items-paths))
+          usage (when (and success? (not (false? append-only-usage?)))
                   (lookup-any value observed-usage-paths))
-          entries (if (and (= :scanner-usage-poll f)
-                           (not (false? append-only-usage?))
-                           (or scanner-append-only? append-only-usage?))
-                    (scanner-usage value)
-                    (extract-usage-entries usage))
+          entries (if scanner? (scanner-usage op) (extract-usage-entries usage))
           sample {:kind :value :node node :index index :time time}]
       (cond-> []
         (finite-number? healed)
@@ -519,6 +541,24 @@
          [{} []] ops)]
     (concat completed (map #(vector % nil) (vals open)))))
 
+(defn- conflicting-object? [inv op]
+  (some (fn [field]
+          (let [request (field inv) reply (field op)]
+            (and (some? request) (some? reply) (not= request reply))))
+        [op-bucket op-key]))
+
+(defn- mutation-pairs
+  "A conflicting reply cannot acknowledge either identity. Keep both as
+  indeterminate possibilities, without trusting the returned version. Simply
+  dropping this write can turn a later read of its value into a false alarm."
+  [[inv op :as pair]]
+  (if (conflicting-object? inv op)
+    (for [endpoint [inv op]]
+      [{:index (:index inv) :f (:f inv)
+        :bucket (or (op-bucket endpoint) (op-bucket inv) (op-bucket op))
+        :key (or (op-key endpoint) (op-key inv) (op-key op))} nil])
+    [pair]))
+
 (defn- build-key-mutations
   "Include pending/indeterminate writes as possible concurrent values, never
   as acknowledged replacements. Histories without buckets retain a single
@@ -526,7 +566,7 @@
   [ops put-ops delete-ops]
   (group-by
    (juxt :bucket :key)
-   (for [[inv op] (paired-ops ops (into put-ops delete-ops))
+   (for [[inv op] (mapcat mutation-pairs (paired-ops ops (into put-ops delete-ops)))
          :let [k (or (op-key op) (op-key inv))
                f (:f op (:f inv))
                status (op-http-status op)]
@@ -546,7 +586,8 @@
 (defn- pair-completed-reads
   [ops read-ops]
   (for [[inv op] (paired-ops ops read-ops)
-        :when (and op (not (explicit-versioned-read? inv))
+        :when (and op (not (conflicting-object? inv op))
+                   (not (explicit-versioned-read? inv))
                    (not (explicit-versioned-read? op))
                    (blank-id? (lookup-any (:value inv) [:version-id "versionId"])))]
     (assoc op :start (:index inv (:index op)) :paired? (some? inv)
