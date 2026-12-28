@@ -330,7 +330,11 @@
                                         (:scanner-status admin/paths))
                       metrics (get (admin/response-json resp) "metrics")
                       epoch (get-in metrics ["usage_publication" "scanner_epoch"])
-                      cycle (get metrics "current_cycle")]
+                      ;; current_cycle is zero between scans. Fence this retry
+                      ;; workload against the published generation instead.
+                      cycle (if (= :scanner-local-checkpoint-retry (:workload test))
+                              (get-in metrics ["usage_publication" "cycle"])
+                              (get metrics "current_cycle"))]
                   (when (and (true? (get metrics "leader_lock_held_by_this_process"))
                              (number? epoch) (number? cycle))
                     {:node member :epoch epoch :cycle cycle})))]
@@ -347,9 +351,11 @@
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (usage-wait-sec test) 0))))]
     (loop []
-      (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
+      (let [path (str (:data-usage admin/paths) (when (:snapshot-view? test) "?view=snapshot"))
+            resp (probe-admin http test endpoint path)
             doc (admin/response-json resp)
-            measured (verified-bucket-usage doc bucket fence)]
+            measured (when (or (not (:snapshot-view? test)) (true? (get doc "snapshot_view")))
+                       (verified-bucket-usage doc bucket fence))]
         (if (or measured (nil? fence) (not live?) (>= (System/currentTimeMillis) deadline))
           {:resp resp :doc doc :measured measured}
           (do
@@ -889,7 +895,9 @@
         (let [target (:target-node op)
               ep (topo/endpoint-url target (:s3-port test))
               {:keys [usage-fence written]} @state
-              {:keys [measured]} (wait-for-certified-usage http test ep bucket usage-fence)
+              {:keys [doc measured]} (wait-for-certified-usage http (assoc test :snapshot-view? true)
+                                                             ep bucket usage-fence)
+              cert (get-in doc ["buckets_usage" bucket "usage_certification"])
               scan (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))
               dirty (get-in scan ["metrics" "usage_freshness" "dirty_pending_buckets"])
               logs (try
@@ -910,6 +918,7 @@
                                  (finally (s3/close-client! s))))
                           (catch Exception _ nil))]
           (assoc op :type :ok :value {:node target :snapshot-fresh? (boolean measured)
+                                      :certificate (mapv #(safe-num (get cert %)) ["epoch" "cycle"])
                                       :observed-objects (safe-num (:observed-objects measured))
                                       :expected-objects (count written)
                                       :inventory-matches? (when listed

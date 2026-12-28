@@ -54,6 +54,37 @@
      :missing-evidence missing
      :errors errors}))
 
+(defn- checkpoint-window
+  "Last acknowledged drive fault. Require a full PUT inside it, the same
+  mount's restoration and a subsequent readiness barrier before the fence."
+  [history nodes]
+  (let [ops (vec history)
+        find-index (fn [pred] (first (keep-indexed (fn [i op] (when (pred op) i)) ops)))
+        nem? (fn [op f] (and (= :nemesis (:process op)) (= :info (:type op)) (= f (:f op))))
+        start (last (keep-indexed (fn [i op]
+                                    (when (and (nem? op :slow-disk) (map? (:value op))) i)) ops))
+        {:keys [node dir mode]} (:value (get ops start))
+        after (fn [idx pred]
+                (when idx (first (keep-indexed (fn [i op] (when (and (> i idx) (pred op)) i)) ops))))
+        stop (after start #(nem? % :restore-slow-disk))
+        restored (after start #(and (nem? % :restore-slow-disk) (= [[node dir]] (:value %))))
+        ready (after restored #(and (nem? % :wait-cluster-ready) (= :all-nodes-ready (:value %))))
+        fence (after ready #(and (= :scanner-usage-fence (:f %)) (= :ok (:type %))))
+        verify (find-index #(= :scanner-local-checkpoint-retry-verify (:f %)))
+        put-id (juxt :process #(get-in % [:value :key]))
+        overlap (when (and start stop)
+                  (reduce (fn [pending op]
+                            (if (and (= :scanner-put (:f op)) (seq (get-in op [:value :key])))
+                              (case (:type op)
+                                :invoke (conj pending (put-id op))
+                                :ok (if (pending (put-id op)) (reduced true) pending)
+                                (disj pending (put-id op)))
+                              pending))
+                          #{} (subvec ops (inc start) stop)))]
+    (when (and (nodes node) (seq dir) (#{"io-stress" "cgroup-v2"} mode)
+               (true? overlap) fence verify (< fence verify))
+      (:value (get ops fence)))))
+
 (defn scanner-local-checkpoint-retry-checker
   "A slow drive alone does not prove a local RetryBucket. Require the worker's
   checkpoint_retry_requeued event for the fixture, plus a fresh census on each node."
@@ -64,13 +95,24 @@
             final (filter #(= :scanner-local-checkpoint-retry-verify (:f %)) done)
             rows (map :value final)
             nodes (set (:nodes test))
+            {:keys [epoch cycle node]} (checkpoint-window history nodes)
+            injected? (boolean (some #(pos? (or (:requeued %) 0)) rows))
             complete (fn [row]
                        (and (true? (:snapshot-fresh? row))
+                            (number? epoch) (number? cycle)
+                            (= 2 (count (:certificate row)))
+                            (every? nat-int? (:certificate row))
+                            (== epoch (first (:certificate row))) (< cycle (second (:certificate row)))
                             (pos-int? (:expected-objects row))
                             (every? nat-int? ((juxt :observed-objects :dirty-pending-buckets
                                                    :scan-failed-log-count :requeued) row))
                             (true? (:inventory-matches? row))))
-            errors (vec
+            errors (into
+                    (cond-> []
+                      (some #(= :fail (:type %)) final)
+                      (conj {:type :endpoint-verification-failed})
+                      (< 1 (count (set (keep :expected-objects rows))))
+                      (conj {:type :inconsistent-acknowledged-counts}))
                     (for [{:keys [node observed-objects expected-objects inventory-matches?
                                   dirty-pending-buckets scan-failed-log-count]} rows
                           reason (cond-> []
@@ -84,13 +126,11 @@
                       (or (< (count nodes) 3) (not= nodes (set (map :node rows)))
                           (not= (count nodes) (count final)) (not-every? complete rows)
                           (not-every? #(= :ok (:type %)) final)) (conj :all-endpoints)
-                      (not-any? #(pos? (or (:requeued %) 0)) rows) (conj :local-checkpoint-retry)
-                      (not-any? #(and (= :scanner-put (:f %)) (= :ok (:type %))) done) (conj :writes)
-                      (not-any? #(and (= :slow-disk (:f %)) (= :nemesis (:process %))
-                                      (nodes (get-in % [:value :node]))
-                                      (#{"io-stress" "cgroup-v2"} (get-in % [:value :mode]))) done)
-                      (conj :drive-contention))]
-        {:valid? (cond (seq errors) false (seq missing) :unknown :else true)
+                      (not injected?) (conj :local-checkpoint-retry)
+                      (not (nodes node)) (conj :drive-contention))]
+        ;; Diagnostics survive an unexercised retry path without attributing
+        ;; unrelated dirty state to a RetryBucket that never happened.
+        {:valid? (cond (not injected?) :unknown (seq errors) false (seq missing) :unknown :else true)
          :missing-evidence missing :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
