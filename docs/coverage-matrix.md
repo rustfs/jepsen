@@ -20,7 +20,7 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | `register` | Bounded Knossos per key | Linearizable PUT / GET / DELETE and conditional CAS, strict HTTP 200 payload corruption detection, explicit success and conflict samples |
 | `append` | Elle `list-append` + `append-coverage-checker` | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item), non-vacuous append coverage, strict HTTP 200 payload parsing |
 | `versioned` | `versioned-checker` | Non-empty unique `VersionId`, zero lost/resurrected versions, single `isLatest`, exact SHA-256 (including `:info` PUTs), hard version delete, cross-node `ListObjectVersions` convergence |
-| `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
+| `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, empty `ListParts` (`0` parts, `#10678`) and single-part `ListParts` (`1` part) availability under single-node faults, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
 | `list` | `list-consistency-checker` | Complete cross-node `ListObjectsV2` convergence over overwrites & nested prefixes, zero deleted resurrections, zero phantom or duplicate keys |
 
 ## Storage Engine Chaos Workloads (`--suite storage`)
@@ -34,7 +34,9 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | `bucket-lifecycle` | `bucket-lifecycle-checker` | `BucketNotEmpty` rejection, zero deleted-bucket resurrection (`#9647`), clean bucket recreate without stale object ghosting, cross-node `ListBuckets` convergence |
 | `hdd-slow-disk` | `hdd-slow-disk-checker` | Single-drive HDD gray-failure (`:slow-disk`) zero-loss durability, read/write forward progress & latency percentiles, and Scanner `disk_io_budget` / concurrency recovery |
 
-## Enterprise Workloads (`--suite enterprise`)
+## Enterprise Workloads
+
+The `enterprise` and `all` suites omit seven probes that lack feature evidence. Use `--workload NAME` to run an explicit probe.
 
 | # | Workload | Checker | Key Distributed & Chaos Invariants |
 |---:|---|---|---|
@@ -44,17 +46,17 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | 4 | `lifecycle-transition` | `lifecycle-transition-checker` | Cold-tier transition never clobbers newer client overwrite or loses data on tier outage |
 | 5 | `lifecycle-expiration` | `lifecycle-expiration-checker` | Accurate age expiration without premature deletion or WORM-locked expiry |
 | 6 | `lifecycle-tag` | `lifecycle-tag-checker` | `Prefix + Tag` AND-rules & TOCTOU safety when objects are re-tagged mid-scan |
-| 7 | `pool-expansion` | `pool-expansion-checker` | Zero-downtime pre/post-expansion reads and exact cross-pool `ListObjectsV2` union |
-| 8 | `pool-decommission` | `pool-decommission-checker` | Write-admission fence (`Decommissioning` rejects new PUTs) and 100% source drain |
-| 9 | `pool-rebalance` | `pool-rebalance-checker` | Cross-pool utilization spread reduction with zero missing/duplicate keys |
+| 7 | `pool-expansion` | `pool-expansion-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 8 | `pool-decommission` | `pool-decommission-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 9 | `pool-rebalance` | `pool-rebalance-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 10 | `decommission-safety` | `decommission-safety-checker` | Concurrent overwrite & delete barriers, WORM retention preservation, crash durability |
 | 11 | `rebalance-safety` | `rebalance-safety-checker` | Source-shard bitrot healing, destination-durable-before-source-delete, zero duplicate listings |
 | 12 | `oidc` | `oidc-checker` | Fail-closed rejection of forged/expired/wrong-aud/revoked/retired-kid tokens; JWKS rotation & outage caching |
 | 13 | `notification` | `notification-checker` | At-least-once event delivery per prefix/suffix filter; S3 data path never blocked by target outage |
-| 14 | `audit` | `audit-checker` | Zero missing audit entries, intact tamper-evident hash chain, zero credential/secret leaks |
-| 15 | `tiering` | `tiering-checker` | In-use remote tier deletion rejected (`TierInUse`); credential rotation preserves stub readability |
-| 16 | `tiered-restore` | `tiered-restore-checker` | Bit-exact `RestoreObject`, anti-rollback (`#3074`), and TTL cache expiry preserving cold stub |
-| 17 | `s3-tables` | `s3-tables-checker` | Strictly single winner per Iceberg `versionToken` CAS, unbroken snapshot lineage, non-empty namespace protection |
+| 14 | `audit` | `audit-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 15 | `tiering` | `tiering-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 16 | `tiered-restore` | `tiered-restore-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
+| 17 | `s3-tables` | `s3-tables-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
@@ -65,7 +67,7 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
 | S1 | `scanner-checkpoint-failover` | `scanner-checkpoint-failover-checker` | `#7108`, `#8494`, `#7964`, `#8461`, `#8457`, `#8618`, `#8141`, `#8297`, `#8888`: SATB convergence under writes, checkpoint survival across leader failover & lock timeouts, `scanner_cycle_mismatch` self-recovery, retryable follower recovery |
-| S2 | `scanner-usage-convergence` | `scanner-usage-convergence-checker` | `#9520`, `#9471`, `#9664`, `#9672`, `#8478`, `#9543`, `#8670`, `#6958`, `#8106`, `#8924`: exits `usage_not_durable`/`Partial`, observes follower dirty marks, zero `ENOENT` debt, read-only `/tmp` restore, ILM usage decrement, zero cluster-wide quota 503 |
+| S2 | `scanner-usage-convergence` | `scanner-usage-convergence-checker` | `#10810`, `#9520`, `#9471`, `#9664`, `#9672`, `#8478`, `#9543`, `#8670`, `#6958`, `#8106`, `#8924`: exits `usage_not_durable`/`Partial`, retains completed observations across sweeps/restarts across `datausageinfo`/`accountinfo`/`info`, quiet three-surface numeric & certificate convergence, observes follower dirty marks, zero `ENOENT` debt, read-only `/tmp` restore, ILM usage decrement, zero cluster-wide quota 503 |
 | S3 | `scanner-mrf-discharge` | `scanner-mrf-discharge-checker` | `#9629`, `#9370`, `#8192`, `#5950`, `#7951`, `#7997`, `#8590`, `#8608`, `#9671`, `#9154`: discharges healthy/legacy/absent MRF entries, prevents MRF Normal bursts from starving scanner/read-repair heals, converges stranded `xl.meta.bkp` |
 | S4 | `scanner-deep-bitrot` | `scanner-deep-bitrot-checker` | `#5821`, `#5837`, `#8005`, `#8007`, `#5863`, `#8015`, `#8377`, `#8764`: in-place bitrot heal without `EEXIST`, `xl.meta` corruption & 1-byte tail truncation repair, stale delete-marker rejoin reconciliation, bounded Deep cadence |
 | S5 | `scanner-delete-recovery` | `scanner-delete-recovery-checker` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`: zero phantom keys or resurrected buckets, outdated-gen heal, ignores `.rustfs`, bounded legacy-residue quarantine, `DeleteObject` succeeds under `ENOSPC`, cleans sub-quorum MPUs |
@@ -73,6 +75,10 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
 | S8 | `scanner-all-responsibilities` | `scanner-all-responsibilities-checker` | Concurrent all-6 `ScannerWorkSource` duties on `dual-3x2` (usage, ILM, bucket replication, site replication, autonomous bitrot heal, foreground traffic) |
 | S9 | `scanner-foreground-sla` | `foreground-sla-checker` | 4-phase foreground latency/throughput isolation (`baseline` -> `scanner-active` -> `scanner-fault` -> `recovery`) |
+
+In `scanner-usage-convergence`, `--scanner-append-only` exercises the continuous-write path of #10810. It checks matching completed estimates between acknowledged writes, retention across restart boundaries and quiet LIST reconciliation. It excludes ILM, deletes and quota probes. A run with no matching live estimate reports missing evidence.
+
+For `scanner-usage-convergence` (and `--suite scanner` / `scanner-full`), strict mode defaults to requiring non-blank `bucket_incarnation` on both `DataUsageInfo` and `AccountInfo` (`:incarnation-fence-mode :strict-two-sided`), returning `:unknown` (`:quiet-verify-account-info-incarnation`) if `AccountInfo` omits `bucket_incarnation`. Pass `--allow-unincarnated-account-info` only when qualifying RustFS candidates whose `rustfs_madmin::BucketAccessInfo` wire schema omits `bucket_incarnation` while `DataUsageInfo` supplies it; this records `:incarnation-fence-mode :account-info-unincarnated-compat` in the verdict (proving numeric and certificate-timestamp convergence while still requiring `DataUsageInfo` `bucket_incarnation` and rejecting any populated incarnation mismatch, rather than proving two-sided incarnation fencing).
 
 ## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade` / `--suite cert`, 14 Workloads)
 

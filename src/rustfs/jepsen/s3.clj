@@ -554,17 +554,17 @@
 
 (defn list-objects-v2!
   "List objects in `bucket` via ListObjectsV2 with optional `:prefix`,
-  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?`.
+  `:delimiter`, `:start-after`, `:continuation-token`, `:max-keys`, and `:paginate?`.
   When `:max-keys` is supplied without `:paginate? true`, `:paginate?` defaults to
   `false` so single-page bounded calls preserve `:truncated?` and
   `:next-continuation-token`; otherwise `:paginate?` defaults to `true`.
   Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ...
   :next-continuation-token ... :pages ...}`."
-  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]}]
+  [^S3Client client bucket & {:keys [prefix delimiter start-after continuation-token max-keys paginate?]}]
   (let [auto-paginate? (if (some? paginate?)
                          (boolean paginate?)
                          (nil? max-keys))]
-    (loop [token nil
+    (loop [token continuation-token
            seen-tokens #{}
            objects []
            prefixes []
@@ -1128,13 +1128,24 @@
           (.uploads resp))))
 
 (defn list-parts!
-  "List uploaded parts for an in-progress multipart upload."
+  "List uploaded parts for an in-progress multipart upload, asserting a non-truncated response."
   [^S3Client client bucket key upload-id]
   (let [resp (.listParts client (-> (ListPartsRequest/builder)
                                     (.bucket bucket)
                                     (.key key)
                                     (.uploadId upload-id)
                                     (.build)))]
+    (when-not (= [bucket key upload-id] [(.bucket resp) (.key resp) (.uploadId resp)])
+      (throw (ex-info "ListParts returned an unexpected bucket, key or upload ID"
+                      {:expected [bucket key upload-id]
+                       :actual [(.bucket resp) (.key resp) (.uploadId resp)]})))
+    (when-not (false? (.isTruncated resp))
+      (throw (ex-info "ListParts returned a truncated or unspecified IsTruncated flag"
+                      {:bucket bucket
+                       :key key
+                       :upload-id upload-id
+                       :is-truncated (.isTruncated resp)
+                       :part-count (count (.parts resp))})))
     (mapv (fn [p]
             {:part-number (.partNumber p)
              :etag (normalize-etag (.eTag p))
