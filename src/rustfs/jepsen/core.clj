@@ -61,7 +61,7 @@
 (def cli-workloads
   "All workloads accepted by `-w / --workload`, including `:bulk-delete-windowed-s3c1307`
   (`:advanced`) and `:unversioned-overwrite-recovery` (`:storage`)."
-  (merge rwork/workloads rwork/explicitly-configured-workloads))
+  (merge rwork/workloads rwork/explicitly-configured-workloads rwork/enterprise-stubs))
 
 (defn- file-sha256 [path]
   (let [digest (MessageDigest/getInstance "SHA-256")
