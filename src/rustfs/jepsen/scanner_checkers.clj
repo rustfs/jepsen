@@ -5,7 +5,8 @@
   Every checker rejects non-2xx Admin HTTP responses or missing verification
   evidence as `:valid? :unknown` (never a vacuous `true`!), while failing closed
   (`:valid? false`) on any observed invariant violation."
-  (:require [jepsen.checker :as checker]))
+  (:require [jepsen.checker :as checker]
+            [rustfs.jepsen.topology :as topo]))
 
 (def ^:private required-evidence
   {:scanner-checkpoint-verify [:cycle-state :checkpoint-resumed-after-failover? :checkpoint-advanced-after-fault?
@@ -124,9 +125,14 @@
 (defn scanner-mrf-discharge-checker
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [final-op (last-verification history :scanner-mrf-verify)
             raw (:value final-op)
+            nodes (set (topo/site-a-nodes test))
+            coverage (:mrf-coverage raw)
+            covered? (and (true? (:complete? coverage))
+                          (= nodes (set (:hosts coverage)))
+                          (= (count nodes) (count (set (:node-ids coverage)))))
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
@@ -144,10 +150,10 @@
               (and v (pos? (or (:recreate-failed-loops v) 0)))
               (conj {:type :absent-object-recreate-failed-loop :count (:recreate-failed-loops v)})
 
-              (and v (some? (:scanner-heal-executed v)) (zero? (:scanner-heal-executed v)))
+              (and (or (empty? nodes) covered?) v (some? (:scanner-heal-executed v)) (zero? (:scanner-heal-executed v)))
               (conj {:type :scanner-heal-starved-by-mrf-burst})
 
-              (and v (some? (:read-repair-executed v)) (zero? (:read-repair-executed v)))
+              (and (or (empty? nodes) covered?) v (some? (:read-repair-executed v)) (zero? (:read-repair-executed v)))
               (conj {:type :read-repair-starved-by-mrf-burst})
 
               (and v (false? (:stranded-backup-converged? v)))
@@ -155,7 +161,12 @@
 
               (and v (false? (:valid-child-preserved? v)))
               (conj {:type :parent-heal-deleted-valid-child}))]
-        (verdict :scanner-mrf-verify final-op v errors)))))
+        (let [res (verdict :scanner-mrf-verify final-op v errors)]
+          (if (and (seq nodes) (or (not covered?) (not (true? (:checkpoint-readable? raw)))))
+            (-> res
+                (assoc :valid? (if (seq errors) false :unknown))
+                (update :missing-evidence conj :complete-mrf-checkpoints))
+            res))))))
 
 ;; ---------------------------------------------------------------------------
 ;; S4. Scanner Deep Bitrot, `xl.meta` Corruption & Tail-Truncation Checker

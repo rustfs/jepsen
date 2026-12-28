@@ -1014,58 +1014,36 @@
           (some? top-pending) top-pending
           :else nil)))))
 
-(defn- extract-node-mrf-checkpoint-readable
-  [node-entry]
-  (when (map? node-entry)
-    (let [reply (get node-entry "reply")
-          summary (cond
-                    (map? (get reply "summary")) (get reply "summary")
-                    (map? (get node-entry "summary")) (get node-entry "summary")
-                    (map? reply) reply
-                    :else nil)
-          err-str (str/lower-case (str (or (get reply "error") (get node-entry "error") "")))]
-      (cond
-        (and (map? summary) (boolean? (get summary "checkpointReadable")))
-        (get summary "checkpointReadable")
+(defn- unreadable-checkpoint? [row]
+  (some #(re-find #"(?i)checkpoint[_ -]*(?:is )?unreadable" (str (get row %)))
+        ["code" "error"]))
 
-        (and (map? summary) (boolean? (get summary "checkpoint_readable")))
-        (get summary "checkpoint_readable")
-
-        (or (str/includes? err-str "checkpointunreadable")
-            (str/includes? err-str "checkpoint is unreadable"))
-        false
-
-        :else nil))))
+(defn- node-readable [row]
+  (let [reply (get row "reply")
+        summary (or (get reply "summary") (get row "summary") reply row)
+        flags (map #(get summary %) ["checkpointReadable" "checkpoint_readable"])]
+    (cond
+      (or (unreadable-checkpoint? row) (unreadable-checkpoint? reply)
+          (some false? flags)) false
+      (and (or (nil? (get row "state")) (= "ok" (get row "state")))
+           (some true? flags)) true)))
 
 (defn extract-mrf-checkpoint-readable
-  "Extract cluster-wide MRF checkpoint readability boolean (`rustfs/rustfs#10949`)
-  from `/v4/heal/mrf/cluster` or `/v4/heal/mrf/cluster/responsibilities`.
-  Returns `false` if ANY node reports `checkpointReadable == false` or a
-  `CheckpointUnreadable` error (catching the #10949 false-green where
-  `pending_count == 0` only because startup replay failed!), `true` when at least
-  one node explicitly reports `true` and none report `false`, or `nil` when the
-  field is absent."
+  "Explicit errors take priority over positive flags. Partial v4 observations
+  and nodes without a checkpoint flag cannot attest to cluster readability."
   [resp-or-doc]
-  (let [doc (cond
-              (and (map? resp-or-doc) (contains? resp-or-doc :status))
-              (response-json resp-or-doc)
-              (map? resp-or-doc) resp-or-doc
-              :else nil)]
-    (when (map? doc)
-      (let [nodes (get doc "nodes")
-            node-flags (when (sequential? nodes)
-                         (vec (keep extract-node-mrf-checkpoint-readable nodes)))
-            top-flag (cond
-                       (boolean? (get doc "checkpointReadable")) (get doc "checkpointReadable")
-                       (boolean? (get doc "checkpoint_readable")) (get doc "checkpoint_readable")
-                       :else nil)
-            top-err (str/lower-case (str (get doc "error" "")))
-            err-unreadable? (or (str/includes? top-err "checkpointunreadable")
-                                (str/includes? top-err "checkpoint is unreadable"))]
-        (cond
-          (or err-unreadable? (false? top-flag) (some false? node-flags)) false
-          (or (true? top-flag) (seq node-flags)) true
-          :else nil)))))
+  (let [doc (if (contains? resp-or-doc :status) (parse-json-body resp-or-doc) resp-or-doc)
+        rows (get doc "nodes")
+        flags (when (sequential? rows) (mapv node-readable (filter map? rows)))
+        expected (get doc "expectedNodes")
+        top (when (map? doc) (node-readable doc))]
+    (cond
+      (or (false? top) (some false? flags)) false
+      (or (false? (get doc "pageComplete")) (some? (get doc "nextCursor"))) nil
+      (some? rows) (when (and (seq flags) (= (count rows) (count flags))
+                              (or (nil? expected) (and (number? expected) (== expected (count rows))))
+                              (every? true? flags)) true)
+      :else top)))
 
 (defn extract-mrf-durable-admission-failures
   "Extract cluster-wide durable MRF partial-write admission failure count from
