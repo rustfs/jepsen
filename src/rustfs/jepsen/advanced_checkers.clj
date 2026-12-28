@@ -19,7 +19,8 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
-            [rustfs.jepsen.checker :as rcheck]))
+            [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
@@ -497,25 +498,49 @@
          (and (string? code) (str/includes? (str/lower-case code) "quota"))
          (str/includes? (str/lower-case msg) "quota")))))
 
+(defn quota-drift-bound-bytes
+  "Explicit maximum allowed `|reported - live|` drift (and cross-node spread)
+  in bytes for `quota-v2-sharded-chaos-checker`: configurable via
+  `:max-quota-drift-bytes`, defaulting to `min(256 KiB, max(4 KiB, 5% of limit))`."
+  [limit-bytes opts]
+  (if-let [explicit (:max-quota-drift-bytes opts)]
+    (long explicit)
+    (let [lim (long (or limit-bytes 0))]
+      (if (pos? lim)
+        (min (* 256 1024) (max 4096 (quot lim 20)))
+        (* 256 1024)))))
+
 (defn quota-v2-sharded-chaos-checker
   "Verifies sharded v2 hard bucket quota under high-concurrency PUT, `UploadPart`,
-  trailing-slash keys, deletes, and faults (`#9807`):
+  trailing-slash keys, over-quota probes, deletes, and faults (`#9807`):
     1. Zero false `QuotaExceeded` rejections when live committed bytes + write size
        are strictly below 50% of the configured quota limit.
-    2. Zero over-quota writes admitted above the hard limit.
-    3. Post-heal reported and live bytes stay within the configured hard limit."
+    2. Explicit `:over-quota-probe? true` writes exceeding hard quota MUST be
+       rejected (zero over-quota writes admitted above the hard limit).
+    3. Post-heal verification across ALL nodes asserts reported and live bytes
+       stay within the hard limit, `|reported - live|` drift stays within an
+       explicit bound, and all nodes converge."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history opts]
       (let [write-fs #{:qv2-put :qv2-upload-part :qv2-trailing-slash-put}
             write-ops (filter #(and (#{:ok :fail :info} (:type %))
                                     (contains? write-fs (:f %)))
                               history)
             ok-writes (filter #(= :ok (:type %)) write-ops)
+            over-quota-probes (filter #(true? (get-in % [:value :over-quota-probe?])) write-ops)
+            over-quota-rejections (filter #(and (= :fail (:type %))
+                                                (true? (get-in % [:value :quota-exceeded?]))
+                                                (number? (get-in % [:value :limit-bytes]))
+                                                (> (get-in % [:value :write-bytes] 0)
+                                                   (get-in % [:value :limit-bytes]))
+                                                (= "qv2/over-quota-post-heal" (get-in % [:value :key])))
+                                          over-quota-probes)
             false-quota-errors
             (for [op write-ops
-                  :let [{:keys [key limit-bytes live-bytes-before write-bytes]} (:value op)]
-                  :when (and (quota-exceeded-op? op)
+                  :let [{:keys [key over-quota-probe? limit-bytes live-bytes-before write-bytes]} (:value op)]
+                  :when (and (not (true? over-quota-probe?))
+                             (quota-exceeded-op? op)
                              (number? limit-bytes) (pos? limit-bytes)
                              (number? live-bytes-before)
                              (< (+ live-bytes-before (long (or write-bytes 0)))
@@ -535,39 +560,98 @@
                :live-bytes-after live-bytes-after :limit-bytes limit-bytes})
             verifies (ok-ops history :qv2-final-verify)
             unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
+            live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
+            effective-limit (some #(let [l (get-in % [:value :limit-bytes])]
+                                     (when (and (number? l) (pos? l)) (long l)))
+                                  live-verifies)
+            drift-bound (quota-drift-bound-bytes effective-limit (merge (when (map? test) test) opts))
+            drifts (vec (keep (fn [op]
+                                (let [{:keys [reported-used-bytes live-committed-bytes]} (:value op)]
+                                  (when (and (number? reported-used-bytes) (number? live-committed-bytes))
+                                    (Math/abs (- (long reported-used-bytes) (long live-committed-bytes))))))
+                              live-verifies))
+            max-observed-drift (when (seq drifts) (apply max drifts))
             verify-errors
-            (for [op verifies
-                  :when (not (get-in op [:value :unconfigured?]))
-                  :let [{:keys [limit-bytes reported-used-bytes live-committed-bytes
-                                over-quota-admitted-count false-quota-exceeded-count]} (:value op)]
-                  err (cond-> []
-                        (and (number? limit-bytes) (pos? limit-bytes)
-                             (or (and (number? reported-used-bytes) (> reported-used-bytes limit-bytes))
-                                 (and (number? live-committed-bytes) (> live-committed-bytes limit-bytes))))
-                        (conj {:type :post-heal-usage-exceeds-hard-quota
-                               :reported reported-used-bytes :live live-committed-bytes :limit limit-bytes})
+            (concat
+             (for [op live-verifies
+                   :let [{:keys [endpoint limit-bytes reported-used-bytes live-committed-bytes
+                                 over-quota-admitted-count false-quota-exceeded-count]} (:value op)
+                         op-bound (quota-drift-bound-bytes (or limit-bytes effective-limit)
+                                                           (merge (when (map? test) test) opts))
+                         drift (when (and (number? reported-used-bytes) (number? live-committed-bytes))
+                                 (Math/abs (- (long reported-used-bytes) (long live-committed-bytes))))]
+                   err (cond-> []
+                         (and (number? limit-bytes) (pos? limit-bytes)
+                              (or (and (number? reported-used-bytes) (> reported-used-bytes limit-bytes))
+                                  (and (number? live-committed-bytes) (> live-committed-bytes limit-bytes))))
+                         (conj {:type :post-heal-usage-exceeds-hard-quota
+                                :endpoint endpoint :reported reported-used-bytes
+                                :live live-committed-bytes :limit limit-bytes})
 
-                        (pos? (long (or over-quota-admitted-count 0)))
-                        (conj {:type :over-quota-write-admitted
-                               :count over-quota-admitted-count})
+                         (and (some? drift) (> drift op-bound))
+                         (conj {:type :quota-reported-live-drift-exceeded
+                                :endpoint endpoint :reported reported-used-bytes
+                                :live live-committed-bytes :drift-bytes drift :max-drift-bytes op-bound})
 
-                        (pos? (long (or false-quota-exceeded-count 0)))
-                        (conj {:type :false-quota-exceeded-below-half-limit
-                               :count false-quota-exceeded-count}))]
-              err)
-            has-limit? (boolean (some #(and (number? (get-in % [:value :limit-bytes]))
-                                            (pos? (get-in % [:value :limit-bytes])))
-                                      verifies))
+                         (pos? (long (or over-quota-admitted-count 0)))
+                         (conj {:type :over-quota-write-admitted
+                                :endpoint endpoint :count over-quota-admitted-count})
+
+                         (pos? (long (or false-quota-exceeded-count 0)))
+                         (conj {:type :false-quota-exceeded-below-half-limit
+                                :endpoint endpoint :count false-quota-exceeded-count}))]
+               err)
+             (when (> (count live-verifies) 1)
+               (let [eps (mapv #(get-in % [:value :endpoint]) live-verifies)
+                     live-vals (vec (keep #(let [v (get-in % [:value :live-committed-bytes])]
+                                             (when (number? v) (long v)))
+                                          live-verifies))
+                     rep-vals (vec (keep #(let [v (get-in % [:value :reported-used-bytes])]
+                                            (when (number? v) (long v)))
+                                         live-verifies))
+                     rep-spread (when (> (count rep-vals) 1)
+                                  (- (apply max rep-vals) (apply min rep-vals)))]
+                 (cond-> []
+                   (and (> (count live-vals) 1) (not (apply = live-vals)))
+                   (conj {:type :quota-cross-node-live-divergence
+                          :endpoints eps :live-bytes live-vals})
+
+                   (and (some? rep-spread) (> rep-spread drift-bound))
+                   (conj {:type :quota-cross-node-reported-divergence
+                          :endpoints eps :reported-bytes rep-vals
+                          :spread-bytes rep-spread :max-drift-bytes drift-bound})))))
+            has-limit? (boolean (some? effective-limit))
+            has-reported? (and (seq live-verifies)
+                               (every? #(and (number? (get-in % [:value :reported-used-bytes]))
+                                             (number? (get-in % [:value :live-committed-bytes])))
+                                       live-verifies))
+            expected-eps (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+            verified-eps (keep #(get-in % [:value :endpoint]) live-verifies)
+            all-nodes-verified? (and (seq expected-eps)
+                                     (= (frequencies expected-eps) (frequencies verified-eps))
+                                     (= (count expected-eps) (count (completed-ops history :qv2-final-verify)))
+                                     (every? #(= effective-limit (get-in % [:value :limit-bytes])) live-verifies)
+                                     (every? #(every? (fn [k] (let [n (get-in % [:value k])]
+                                                                (and (integer? n) (<= 0 n))))
+                                                      [:reported-used-bytes :live-committed-bytes]) live-verifies))
             errors (vec (concat false-quota-errors over-quota-write-errors verify-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or unconfigured?
                        (empty? ok-writes)
-                       (empty? verifies)
-                       (not has-limit?)) :unknown
+                       (empty? over-quota-rejections)
+                       (empty? live-verifies)
+                       (not has-limit?)
+                       (not has-reported?)
+                       (not all-nodes-verified?)) :unknown
                    :else true)
          :ok-writes (count ok-writes)
-         :verified-snapshots (count verifies)
+         :over-quota-probes (count over-quota-probes)
+         :over-quota-rejections (count over-quota-rejections)
+         :verified-snapshots (count live-verifies)
+         :verified-endpoints (count verified-eps)
+         :max-observed-drift-bytes max-observed-drift
+         :drift-bound-bytes drift-bound
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
