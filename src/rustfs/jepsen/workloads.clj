@@ -12,6 +12,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.availability :as availability]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -901,6 +902,7 @@
 
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
+   :availability availability/workload
    :expansion-gate expansion/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
