@@ -823,6 +823,7 @@
        (let [fields [:window-ms :slide-ms :window-ops :slide-ops
                      :append-only-usage? :scanner-append-only? :allow-restart-reset? :target-pool
                      :require-monotonic-evidence? :require-multipool-evidence?
+                     :scanner-nodes :bucket
                      :put-ops :delete-ops :read-ops :counter-ops :fault-start-ops :fault-stop-ops]]
          (evaluate-sliding-windows history (merge (select-keys test fields)
                                                   opts (select-keys checker-opts fields))))))))

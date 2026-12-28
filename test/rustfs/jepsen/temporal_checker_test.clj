@@ -496,6 +496,15 @@
     (is (some? (get-in test [:checker :workload])))
     (is (nil? (get-in (build false) [:checker :temporal])))
     (is (true? (:valid? (under-load body))))
+    (testing "test and per-check options require the same live coordinator evidence as the CLI"
+      (let [chk (tc/non-quiescent-temporal-checker)
+            opts {:scanner-append-only? true :scanner-nodes (:nodes test) :bucket "hot"}
+            full (mk-history (concat [ack] body [ack]))
+            partial (mk-history (concat [ack] (live ["n1"]) [ack]))]
+        (is (true? (:valid? (checker/check chk opts full {}))))
+        (is (= :unknown (:valid? (checker/check chk opts partial {}))))
+        (is (= :unknown (:valid? (checker/check chk {} partial opts))))))
+
     (is (= :unknown (:valid? (check (concat [ack ack] body)))) "recovery only")
     (let [partial (under-load (concat (live ["n1" "n2" "n3"]) (poll "n1" 14)))]
       (is (= :unknown (:valid? partial)))
