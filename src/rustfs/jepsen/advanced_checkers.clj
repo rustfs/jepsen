@@ -19,6 +19,8 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.table-recovery :as tables]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.topology :as topo]))
 
@@ -408,116 +410,118 @@
 ;; ---------------------------------------------------------------------------
 
 (defn donor-shard-provenance-checker
-  "Verifies shard-level object provenance under equal-length intact donor `part.1`
-  substitution (`:donor-shard-swap`):
-    1. `GetObject` NEVER returns HTTP 200 with donor SHA-256 (or any corrupted digest).
-    2. Deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode=2`) NEVER marks
-       a swapped shard `verified_healthy` without repairing it.
-    3. Every swapped object either repairs cleanly to original target SHA-256 or
-       fails closed when > parity shards are swapped."
+  "Require an actual substitution, a read of that target before deep heal,
+  independent disk evidence and a successful final read from every endpoint."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [pairs (reduce (fn [acc op]
-                            (let [{:keys [target-key target-sha256 donor-key donor-sha256]} (:value op)]
-                              (if (and target-key target-sha256 donor-sha256)
-                                (assoc acc target-key {:target-sha256 target-sha256
-                                                       :donor-key donor-key
-                                                       :donor-sha256 donor-sha256})
-                                acc)))
-                          {}
-                          (ok-ops history :seed-target-donor-pair))
-            swap-ops (filter #(and (= :nemesis (:process %))
-                                   (= :swap-donor-shard (:f %))
-                                   (= :info (:type %))
-                                   (true? (get-in % [:value :swapped?])))
-                             history)
+    (check [_ test history _opts]
+      (let [pairs (into {} (map (fn [{:keys [value]}] [(:target-key value) value]))
+                        (ok-ops history :seed-target-donor-pair))
             gets (ok-ops history :provenance-get)
-            heals (ok-ops history :provenance-deep-heal)
-            swap-observed? (or (seq swap-ops)
-                               (some #(true? (get-in % [:value :swap-observed?])) heals))
-            get-errors
-            (for [op gets
-                  :let [{:keys [key status found? sha256 matches-donor?]} (:value op)
-                        pair (get pairs key)
-                        target-sha (:target-sha256 pair)
-                        donor-sha (:donor-sha256 pair)
-                        status-200? (or (nil? status) (= 200 status))
-                        err (cond
-                              (and found? status-200?
-                                   (or matches-donor? (and donor-sha (= sha256 donor-sha))))
-                              {:type :donor-shard-bytes-served-as-200
-                               :key key :donor-sha256 donor-sha :actual-sha256 sha256 :index (:index op)}
-
-                              (and found? status-200? target-sha (not= sha256 target-sha))
-                              {:type :provenance-get-corrupt-200
-                               :key key :expected target-sha :actual sha256 :index (:index op)})]
-                  :when err]
-              err)
-            heal-errors
-            (for [op heals
-                  :let [{:keys [marked-verified-healthy-unrepaired?
-                                donor-bytes-returned?
-                                repaired-or-rejected?]} (:value op)]
-                  err (cond-> []
-                        (true? marked-verified-healthy-unrepaired?)
-                        (conj {:type :deep-heal-false-verified-healthy-on-swapped-shard
-                               :index (:index op)})
-
-                        (true? donor-bytes-returned?)
-                        (conj {:type :donor-shard-bytes-served-as-200
-                               :index (:index op)})
-
-                        (false? repaired-or-rejected?)
-                        (conj {:type :swapped-shard-unrepaired-after-deep-heal
-                               :index (:index op)}))]
-              err)
-            errors (vec (concat get-errors heal-errors))]
+            heal (last (ok-ops history :provenance-deep-heal))
+            {:keys [key swap-details during heal-complete? heal-status heal-summary
+                    physical-shard-check]} (:value heal)
+            {:keys [target-key donor-key target-sha256]} (get pairs key)
+            {:keys [target-part donor-part node target-shard-sha256 donor-shard-sha256]} swap-details
+            current (:current-shard-sha256 physical-shard-check)
+            swapped? (and (true? (:swapped? swap-details)) target-key donor-key
+                          (some #{node} (:nodes test))
+                          (str/includes? (str target-part) (str "/" target-key "/"))
+                          (str/includes? (str donor-part) (str "/" donor-key "/"))
+                          (not (str/blank? target-shard-sha256)) (not (str/blank? donor-shard-sha256))
+                          (not= target-shard-sha256 donor-shard-sha256))
+            checked? (and swapped? (true? (:physical-shard-checked? physical-shard-check))
+                          (= node (:node physical-shard-check)) (= target-part (:target-part physical-shard-check))
+                          (= target-shard-sha256 (:original-target-shard-sha256 physical-shard-check))
+                          (= donor-shard-sha256 (:donor-shard-sha256 physical-shard-check))
+                          (not (str/blank? current)))
+            complete? (and (true? heal-complete?) (number? heal-status) (<= 200 heal-status 299))
+            after (when heal (next (drop-while #(not= heal %) history)))
+            finals (map :value (ok-ops after :provenance-final-get))
+            endpoints (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+            errors (vec
+                    (concat
+                     (for [{:keys [key sha256]} (concat (map :value gets) [(assoc during :key key)] finals)
+                           :let [pair (pairs key)]
+                           :when (and pair sha256 (not= (:target-sha256 pair) sha256))]
+                       {:type (if (= (:donor-sha256 pair) sha256)
+                                :donor-shard-bytes-served-as-200 :provenance-get-corrupt-200)
+                        :key key :actual sha256})
+                     (when (and complete? checked? (not= current target-shard-sha256))
+                       (cond-> [{:type (if (= current donor-shard-sha256)
+                                         :swapped-shard-still-contains-donor-bytes
+                                         :swapped-shard-not-physically-repaired)
+                                 :details physical-shard-check}]
+                         (= "verified_healthy" heal-summary)
+                         (conj {:type :deep-heal-false-verified-healthy-on-swapped-shard})))
+                     (for [f finals :when (and (= key (:key f)) (false? (:found? f)))]
+                       {:type :provenance-target-missing :endpoint (:endpoint f) :key key})))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? pairs)
-                       (not swap-observed?)
-                       (empty? gets)
-                       (empty? heals)) :unknown
-                   :else true)
-         :seeded-pairs (count pairs)
-         :swap-observed? (boolean swap-observed?)
-         :provenance-gets (count gets)
-         :deep-heal-checks (count heals)
-         :errors errors}))))
+                   (and checked? complete? (seq gets) (seq endpoints) (seq target-sha256)
+                        (or (and (= 200 (:status during)) (= target-sha256 (:sha256 during)))
+                            (#{404 409 500 503} (:status during)))
+                        (= (frequencies endpoints) (frequencies (map :endpoint finals)))
+                        (every? #(and (= key (:key %)) (true? (:found? %))
+                                      (= target-sha256 (:sha256 %))) finals)) true
+                   :else :unknown)
+         :seeded-pairs (count pairs) :swap-observed? (boolean swapped?)
+         :physical-shard-verified? (boolean (and checked? (= current target-shard-sha256)))
+         :verified-endpoints (count (distinct (map :endpoint finals)))
+         :provenance-gets (count gets) :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Quota v2 Sharded Reclamation & Enforcement Chaos Checker (#9807)
 ;; ---------------------------------------------------------------------------
 
 (defn- quota-exceeded-op? [op]
-  (let [v (:value op)
-        code (or (when (map? v) (:code v)) (error-code-str op))
-        msg (str (when (map? v) (:message v)) " " (when (sequential? (:error op)) (last (:error op))))]
-    (boolean
-     (or (and (map? v) (true? (:quota-exceeded? v)))
-         (and (string? code) (str/includes? (str/lower-case code) "quota"))
-         (str/includes? (str/lower-case msg) "quota")))))
+  ;; "quota service unavailable" is not a definite admission decision.
+  (and (= :fail (:type op))
+       (#{400 403 413} (error-status-code op))
+       (true? (get-in op [:value :quota-exceeded?]))))
+
+(defn quota-drift-bound-bytes
+  "Explicit maximum allowed `|reported - live|` drift (and cross-node spread)
+  in bytes for `quota-v2-sharded-chaos-checker`: configurable via
+  `:max-quota-drift-bytes`, defaulting to `min(256 KiB, max(4 KiB, 5% of limit))`."
+  [limit-bytes opts]
+  (if-let [explicit (:max-quota-drift-bytes opts)]
+    (long explicit)
+    (let [lim (long (or limit-bytes 0))]
+      (if (pos? lim)
+        (min (* 256 1024) (max 4096 (quot lim 20)))
+        (* 256 1024)))))
 
 (defn quota-v2-sharded-chaos-checker
   "Verifies sharded v2 hard bucket quota under high-concurrency PUT, `UploadPart`,
-  trailing-slash keys, deletes, and faults (`#9807`):
+  trailing-slash keys, over-quota probes, deletes, and faults (`#9807`):
     1. Zero false `QuotaExceeded` rejections when live committed bytes + write size
        are strictly below 50% of the configured quota limit.
-    2. Zero over-quota writes admitted above the hard limit.
-    3. Post-heal reported and live bytes stay within the configured hard limit."
+    2. Explicit `:over-quota-probe? true` writes exceeding hard quota MUST be
+       rejected (zero over-quota writes admitted above the hard limit).
+    3. Post-heal verification across ALL nodes asserts reported and live bytes
+       stay within the hard limit, `|reported - live|` drift stays within an
+       explicit bound, and all nodes converge."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history opts]
       (let [write-fs #{:qv2-put :qv2-upload-part :qv2-trailing-slash-put}
             write-ops (filter #(and (#{:ok :fail :info} (:type %))
                                     (contains? write-fs (:f %)))
                               history)
             ok-writes (filter #(= :ok (:type %)) write-ops)
+            over-quota-probes (filter #(true? (get-in % [:value :over-quota-probe?])) write-ops)
+            over-quota-rejections (filter #(and (quota-exceeded-op? %)
+                                                (number? (get-in % [:value :limit-bytes]))
+                                                (> (get-in % [:value :write-bytes] 0)
+                                                   (get-in % [:value :limit-bytes]))
+                                                (= "qv2/over-quota-post-heal" (get-in % [:value :key])))
+                                          over-quota-probes)
             false-quota-errors
             (for [op write-ops
-                  :let [{:keys [key limit-bytes live-bytes-before write-bytes]} (:value op)]
-                  :when (and (quota-exceeded-op? op)
+                  :let [{:keys [key over-quota-probe? limit-bytes live-bytes-before write-bytes]} (:value op)]
+                  :when (and (not (true? over-quota-probe?))
+                             (quota-exceeded-op? op)
                              (number? limit-bytes) (pos? limit-bytes)
                              (number? live-bytes-before)
                              (< (+ live-bytes-before (long (or write-bytes 0)))
@@ -537,39 +541,104 @@
                :live-bytes-after live-bytes-after :limit-bytes limit-bytes})
             verifies (ok-ops history :qv2-final-verify)
             unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
+            live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
+            effective-limit (some #(let [l (get-in % [:value :limit-bytes])]
+                                     (when (and (number? l) (pos? l)) (long l)))
+                                  live-verifies)
+            drift-bound (quota-drift-bound-bytes effective-limit (merge (when (map? test) test) opts))
+            drifts (vec (keep (fn [op]
+                                (let [{:keys [reported-used-bytes live-committed-bytes]} (:value op)]
+                                  (when (and (number? reported-used-bytes) (number? live-committed-bytes))
+                                    (Math/abs (- (long reported-used-bytes) (long live-committed-bytes))))))
+                              live-verifies))
+            max-observed-drift (when (seq drifts) (apply max drifts))
             verify-errors
-            (for [op verifies
-                  :when (not (get-in op [:value :unconfigured?]))
-                  :let [{:keys [limit-bytes reported-used-bytes live-committed-bytes
-                                over-quota-admitted-count false-quota-exceeded-count]} (:value op)]
-                  err (cond-> []
-                        (and (number? limit-bytes) (pos? limit-bytes)
-                             (or (and (number? reported-used-bytes) (> reported-used-bytes limit-bytes))
-                                 (and (number? live-committed-bytes) (> live-committed-bytes limit-bytes))))
-                        (conj {:type :post-heal-usage-exceeds-hard-quota
-                               :reported reported-used-bytes :live live-committed-bytes :limit limit-bytes})
+            (concat
+             (for [op live-verifies
+                   :let [{:keys [endpoint limit-bytes reported-used-bytes live-committed-bytes
+                                 over-quota-admitted-count false-quota-exceeded-count]} (:value op)
+                         op-bound (quota-drift-bound-bytes (or limit-bytes effective-limit)
+                                                           (merge (when (map? test) test) opts))
+                         drift (when (and (number? reported-used-bytes) (number? live-committed-bytes))
+                                 (Math/abs (- (long reported-used-bytes) (long live-committed-bytes))))]
+                   err (cond-> []
+                         (and (number? limit-bytes) (pos? limit-bytes)
+                              (or (and (number? reported-used-bytes) (> reported-used-bytes limit-bytes))
+                                  (and (number? live-committed-bytes) (> live-committed-bytes limit-bytes))))
+                         (conj {:type :post-heal-usage-exceeds-hard-quota
+                                :endpoint endpoint :reported reported-used-bytes
+                                :live live-committed-bytes :limit limit-bytes})
 
-                        (pos? (long (or over-quota-admitted-count 0)))
-                        (conj {:type :over-quota-write-admitted
-                               :count over-quota-admitted-count})
+                         (and (some? drift) (> drift op-bound))
+                         (conj {:type :quota-reported-live-drift-exceeded
+                                :endpoint endpoint :reported reported-used-bytes
+                                :live live-committed-bytes :drift-bytes drift :max-drift-bytes op-bound})
 
-                        (pos? (long (or false-quota-exceeded-count 0)))
-                        (conj {:type :false-quota-exceeded-below-half-limit
-                               :count false-quota-exceeded-count}))]
-              err)
-            has-limit? (boolean (some #(and (number? (get-in % [:value :limit-bytes]))
-                                            (pos? (get-in % [:value :limit-bytes])))
-                                      verifies))
+                         (pos? (long (or over-quota-admitted-count 0)))
+                         (conj {:type :over-quota-write-admitted
+                                :endpoint endpoint :count over-quota-admitted-count})
+
+                         (pos? (long (or false-quota-exceeded-count 0)))
+                         (conj {:type :false-quota-exceeded-below-half-limit
+                                :endpoint endpoint :count false-quota-exceeded-count}))]
+               err)
+             (when (> (count live-verifies) 1)
+               (let [eps (mapv #(get-in % [:value :endpoint]) live-verifies)
+                     live-vals (vec (keep #(let [v (get-in % [:value :live-committed-bytes])]
+                                             (when (number? v) (long v)))
+                                          live-verifies))
+                     rep-vals (vec (keep #(let [v (get-in % [:value :reported-used-bytes])]
+                                            (when (number? v) (long v)))
+                                         live-verifies))
+                     rep-spread (when (> (count rep-vals) 1)
+                                  (- (apply max rep-vals) (apply min rep-vals)))]
+                 (cond-> []
+                   (and (> (count live-vals) 1) (not (apply = live-vals)))
+                   (conj {:type :quota-cross-node-live-divergence
+                          :endpoints eps :live-bytes live-vals})
+
+                   (and (some? rep-spread) (> rep-spread drift-bound))
+                   (conj {:type :quota-cross-node-reported-divergence
+                          :endpoints eps :reported-bytes rep-vals
+                          :spread-bytes rep-spread :max-drift-bytes drift-bound})))))
+            has-limit? (boolean (some? effective-limit))
+            has-reported? (and (seq live-verifies)
+                               (every? #(and (number? (get-in % [:value :reported-used-bytes]))
+                                             (number? (get-in % [:value :live-committed-bytes])))
+                                       live-verifies))
+            expected-eps (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+            expected-limit (:quota-limit-bytes test (* 16 1024 1024))
+            verified-eps (for [{:keys [value]} live-verifies
+                               :when (and (admin/quota-evidence? (:bucket test) 2 expected-limit value)
+                                          (integer? (:live-committed-bytes value))
+                                          (<= 0 (:live-committed-bytes value)))]
+                           (:endpoint value))
+            all-nodes-verified? (and (seq expected-eps)
+                                     (= (frequencies expected-eps) (frequencies verified-eps))
+                                     (= (count expected-eps) (count (completed-ops history :qv2-final-verify)))
+                                     (every? #(= effective-limit (get-in % [:value :limit-bytes])) live-verifies)
+                                     (every? #(every? (fn [k] (let [n (get-in % [:value k])]
+                                                                (and (integer? n) (<= 0 n))))
+                                                      [:reported-used-bytes :live-committed-bytes]) live-verifies))
             errors (vec (concat false-quota-errors over-quota-write-errors verify-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or unconfigured?
                        (empty? ok-writes)
-                       (empty? verifies)
-                       (not has-limit?)) :unknown
+                       (empty? over-quota-rejections)
+                       (empty? live-verifies)
+                       (not has-limit?)
+                       (not has-reported?)
+                       (not all-nodes-verified?)) :unknown
                    :else true)
          :ok-writes (count ok-writes)
-         :verified-snapshots (count verifies)
+         :over-quota-probes (count over-quota-probes)
+         :over-quota-rejections (count over-quota-rejections)
+         :verified-snapshots (count live-verifies)
+         :verified-endpoints (count verified-eps)
+         :missing-endpoints (set (remove (set verified-eps) expected-eps))
+         :max-observed-drift-bytes max-observed-drift
+         :drift-bound-bytes drift-bound
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -698,60 +767,7 @@
 ;; 7. S3 Tables Cross-Namespace Rename Crash-Recovery Checker (#9421, #8993)
 ;; ---------------------------------------------------------------------------
 
-(defn s3-tables-rename-chaos-checker
-  "Verifies concurrent cross-namespace `RenameTable` + snapshot commits under
-  kills/disconnects (`#9421`, `#8993`):
-    1. Warehouse recovers cleanly across restart (zero permanent HTTP 503
-       `active_rename_id` wedge).
-    2. Cross-node Iceberg catalog metadata matches across all verified nodes.
-    3. Renamed table is never lost or duplicated across namespaces, and zero
-       double-commits occur on the same `versionToken`."
-  []
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [renames (completed-ops history :table-rename)
-            commits (ok-ops history :table-snapshot-commit)
-            by-base (group-by #(get-in % [:value :base-token]) commits)
-            double-commits
-            (for [[tok ops] by-base
-                  :when (and (some? tok) (> (count ops) 1))]
-              {:type :s3-tables-double-commit :base-token tok :winners (count ops)})
-            verifies (ok-ops history :table-rename-final-verify)
-            unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
-            live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
-            verify-errors
-            (concat
-             (for [op live-verifies
-                   :let [{:keys [endpoint active-rename-id-stuck? post-heal-rename-503?
-                                 table-lost? table-duplicated?]} (:value op)]
-                   err (cond-> []
-                         (or (true? active-rename-id-stuck?) (true? post-heal-rename-503?))
-                         (conj {:type :permanent-503-active-rename-id-wedge :endpoint endpoint})
-
-                         (true? table-lost?)
-                         (conj {:type :table-lost-during-rename :endpoint endpoint})
-
-                         (true? table-duplicated?)
-                         (conj {:type :table-duplicated-after-rename :endpoint endpoint}))]
-               err)
-             (when (> (count live-verifies) 1)
-               (let [catalogs (mapv #(get-in % [:value :catalog-tables]) live-verifies)]
-                 (when-not (apply = catalogs)
-                   [{:type :cross-node-table-catalog-divergence
-                     :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}]))))
-            rename-observed? (or (seq renames)
-                                 (some #(true? (get-in % [:value :rename-attempts-observed?])) live-verifies))
-            errors (vec (concat double-commits verify-errors))]
-        {:valid? (cond
-                   (seq errors) false
-                   (or unconfigured?
-                       (empty? live-verifies)
-                       (not rename-observed?)) :unknown
-                   :else true)
-         :rename-ops (count renames)
-         :snapshot-commits (count commits)
-         :verified-endpoints (count live-verifies)
-         :errors errors}))))
+(def s3-tables-rename-chaos-checker tables/recovery-checker)
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Versioned Site-Replication Bulk Purge Checker (#9068, #9670)

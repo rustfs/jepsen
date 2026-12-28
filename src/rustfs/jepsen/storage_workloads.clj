@@ -189,7 +189,7 @@
 
 (defn crash-recovery-workload
   "Writes a mix of inline objects and non-inline EC-striped objects across keys
-  while tolerating full-cluster power-loss kills (`:crash-all` / `:kill`), then
+  while tolerating full-cluster power-loss kills (`:crash-all`), then
   verifies 100% survival and cross-node bit-exact agreement post-heal."
   [opts]
   (let [topo-kw (:topology opts :4x4)
@@ -209,6 +209,13 @@
                   {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})
         final-gen (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
         workload {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
+                  ;; These distinct keys cannot be overwritten by later random
+                  ;; operations. Each remains a witness through the last crash.
+                  :warmup-generator (gen/phases
+                                     (gen/once {:type :invoke :f :durable-put
+                                                :value {:key "crash-witness-inline" :seed 11 :size 4096}})
+                                     (gen/once {:type :invoke :f :durable-put
+                                                :value {:key "crash-witness-striped" :seed 12 :size non-inline-size}}))
                   :generator (gen/mix [put-gen put-gen put-gen del-gen])
                   :final-generator final-gen
                   :checker (rcheck/crash-recovery-checker)}]
