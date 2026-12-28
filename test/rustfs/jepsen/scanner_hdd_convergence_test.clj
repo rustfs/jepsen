@@ -103,6 +103,9 @@
 
 (def cluster {:nodes ["n1" "n2" "n3"] :topology :3x2 :faults #{:slow-disk}})
 (def replica {:usage-state :certified :observed-objects 4 :bkp-timeouts 0
+              :status 200 :bucket-incarnation "inc"
+              :snapshot {"snapshot_view" true "usage_snapshot_complete" true
+                         "usage_snapshot_converged" true "usage_snapshot_partial" false}
               :certificate [1 4] :list-matches? true :payloads-match? true})
 (defn members [enabled? pid]
   (zipmap (:nodes cluster)
@@ -125,7 +128,7 @@
                :value {:usage-state :certified :orphan-residue-injected? true
                        :control? false :orphan-observations {"n1" 1 "n2" 0 "n3" 0}
                        :replicas (zipmap (:nodes cluster) (repeat replica))
-                       :fence {:epoch 1 :cycle 3}
+                       :fence {:epoch 1 :cycle 2} :dirty-pending-buckets 0
                        :expected-objects 4 :observed-objects 4
                        :bucket-failure-debt 0 :bkp-timeout-loops 0
                        :last-usage-save-result "saved" :final-epoch 1 :final-cycle 4}}
@@ -149,6 +152,17 @@
         (is (= :unknown (:valid? (result ctl))))
         (is (true? (:valid? (checker/check chk (assoc cluster :scanner-hdd-control? true)
                                           (mk-history (concat window [ctl])) {}))))))
+    (testing "completion evidence is distinct from a missing debt metric"
+      (let [r (result (update final :value dissoc :bucket-failure-debt))]
+        (is (= :unknown (:valid? r)))
+        (is (true? (:scanner-completion r)))
+        (is (nil? (:failure-debt r)))))
+    (testing "a requested OTLP sample must substantiate even a zero debt"
+      (let [r (checker/check chk (assoc cluster :scanner-hdd-debt-log "metrics.jsonl")
+                             (mk-history (concat window [final])) {})]
+        (is (= :unknown (:valid? r)))
+        (is (= [:bucket-failure-debt] (:missing-evidence r)))
+        (is (nil? (:failure-debt r)))))
     (testing "a higher epoch may reset the local cycle"
       (is (true? (:valid? (result (update final :value assoc :final-epoch 2 :final-cycle 1))))))
     (testing "a phase label alone, a failed injection or an unmatched restore never count"
@@ -159,7 +173,14 @@
     (testing "all nodes need fresh evidence even when the last endpoint passed"
       (doseq [op [(assoc-in final [:value :orphan-residue-injected?] false)
                   (update-in final [:value :replicas] dissoc "n2")
-                  (assoc-in final [:value :replicas "n2" :certificate] [1 3])
+                  (assoc-in final [:value :replicas "n2" :certificate] [1 2])
+                  (assoc-in final [:value :replicas "n2" :certificate] [1 6])
+                  (assoc-in final [:value :replicas "n2" :certificate] [2 1])
+                  (assoc-in final [:value :replicas "n2" :status] 503)
+                  (assoc-in final [:value :replicas "n2" :snapshot "usage_snapshot_partial"] true)
+                  (assoc-in final [:value :replicas "n2" :bucket-incarnation] "wrong")
+                  (assoc-in final [:value :fence :cycle] 1)
+                  (update final :value dissoc :dirty-pending-buckets)
                   (update-in final [:value :replicas "n1"] dissoc :bkp-timeouts)]]
         (is (= :unknown (:valid? (result op)))))
       (doseq [change [{:error "timeout"} {:bkp-timeouts 3} {:list-matches? false}
@@ -306,12 +327,12 @@
                           {:status 200
                            :body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":" cyc
                                       ",\"leader_lock_held_by_this_process\":" (= "http://n1:9000" endpoint)
-                                      ",\"usage_freshness\":{\"bucket_failure_debt\":0"
+                                      ",\"usage_freshness\":{\"bucket_failure_debt\":0,\"dirty_pending_buckets\":0"
                                       ",\"bkp_timeout_loops\":0"
                                       ",\"last_usage_save_result\":\"saved\"}"
                                       ",\"usage_publication\":{\"scanner_epoch\":1,\"cycle\":" cyc "}}}")})
                         {:status 200
-                         :body "{\"snapshot_view\":true,\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"usage_certification\":{\"epoch\":1,\"cycle\":50},\"objects_count\":4}}}"}))]
+                         :body "{\"snapshot_view\":true,\"usage_snapshot_partial\":false,\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"bucket_incarnation\":\"inc\",\"usage_value_state\":\"certified\",\"usage_certification\":{\"epoch\":1,\"cycle\":7},\"objects_count\":4}}}"}))]
         (let [cl (client/open! (:client w) test-cfg "n1")]
           (client/setup! cl test-cfg)
           (let [put-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :put :phase :scanner-fault

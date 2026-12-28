@@ -8,6 +8,7 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.scanner-hdd-debt :as hdd-debt]
             [rustfs.jepsen.sla-checker :as sla]))
 
 (def ^:private required-evidence
@@ -1224,11 +1225,11 @@
                    [[(long (or (:baseline-epoch v) 0)) (long (:baseline-cycle v))]
                     [(long (or (:final-epoch v) 0)) (long (:final-cycle v))]])]
     (cond
-      (seq explicit-pts) explicit-pts
       (seq sample-pts) (if-let [end-pt (when (number? (:final-cycle v))
                                          [(long (or (:final-epoch v) 0)) (long (:final-cycle v))])]
                          (conj sample-pts end-pt)
                          sample-pts)
+      (seq explicit-pts) explicit-pts
       (seq pair-pts) pair-pts
       :else [])))
 
@@ -1287,6 +1288,12 @@
                               (normalize-cycle-point (:value %))) window)
         during (sla/analyze-phase-ops window)
         fence (normalize-cycle-point (:fence v))
+        end-point (when (and (nat-int? (:final-epoch v)) (nat-int? (:final-cycle v)))
+                    [(:final-epoch v) (:final-cycle v)])
+        post-write? (and (seq samples)
+                         (= fence (normalize-cycle-point (:value (last samples))))
+                         (not-any? #(= :put (:f %))
+                                   (rest (drop-while #(not= % (last samples)) window))))
         bad (keep (fn [[n row]]
                     (when (or (:error row) (false? (:payloads-match? row)) (false? (:list-matches? row))
                               (and (number? (:observed-objects row))
@@ -1294,14 +1301,26 @@
                       {:type :replica-mismatch :node n :row row}))
                   replicas)
         complete? (fn [{:keys [certificate observed-objects usage-state bkp-timeouts
-                                payloads-match? list-matches?]}]
-                    (and fence (= 2 (count certificate)) (every? nat-int? certificate)
+                                payloads-match? list-matches? status snapshot bucket-incarnation]}]
+                    (and fence end-point (= 2 (count certificate)) (every? nat-int? certificate)
+                         (= 200 status) (seq bucket-incarnation)
+                         (true? (get snapshot "snapshot_view"))
+                         (true? (get snapshot "usage_snapshot_complete"))
+                         (true? (get snapshot "usage_snapshot_converged"))
+                         (false? (get snapshot "usage_snapshot_partial"))
+                         (= (first fence) (first certificate))
                          (pos? (compare certificate fence))
+                         (not (neg? (compare end-point certificate)))
                          (= :certified usage-state) (number? observed-objects)
                          (nat-int? bkp-timeouts) (true? payloads-match?) (true? list-matches?)))]
     {:missing (cond-> []
                 (not (and boot start (< boot start) switched?)) (conj :scanner-restart)
                 (not covered?) (conj :orphan-residue)
+                (not post-write?) (conj :post-write-fence)
+                (not= 1 (count (set (map :bucket-incarnation (vals replicas))))) (conj :bucket-incarnation)
+                (not (and (number? (:dirty-pending-buckets v))
+                          (zero? (:dirty-pending-buckets v))
+                          (#{"success" "saved"} (:last-usage-save-result v)))) (conj :settled-publication)
                 (or (not (seq window)) (< (count samples) 2)
                     (not-every? #(pos? (get-in during [:scanner-fault :by-op % :ok-ops] 0))
                                 [:put :get])) (conj :slow-disk-window)
@@ -1344,6 +1363,8 @@
              final-op (last-verification history :scanner-hdd-verify)
              v (when (= :ok (:type final-op)) (:value final-op))
              run (hdd-run-evidence test history v)
+             debt-known? (and (evidence-value? :bucket-failure-debt (:bucket-failure-debt v))
+                              (hdd-debt/valid-sample? test v))
              cycle-pts (when v (resolve-cycle-points history v))
              phases (sla/analyze-phase-ops history)
              fg-phase-key (or (:target-phase cfg)
@@ -1373,7 +1394,7 @@
                                (and v (not (evidence-value? :observed-objects (:observed-objects v))))
                                (conj :observed-objects)
 
-                               (and v (not (evidence-value? :bucket-failure-debt (:bucket-failure-debt v))))
+                               (and v (not debt-known?))
                                (conj :bucket-failure-debt)
 
                                (and (number? (:dirty-pending-buckets v))
@@ -1417,7 +1438,7 @@
                       :expected (:expected-objects v)
                       :observed (:observed-objects v)})
 
-               (and v (or (pos? (long (or (:bucket-failure-debt v) 0)))
+               (and v (or (and debt-known? (pos? (:bucket-failure-debt v)))
                           (and (seq debt-series) (pos? (long (last debt-series))))))
                (conj {:type :stuck-bucket-failure-debt
                       :debt (:bucket-failure-debt v)
@@ -1474,6 +1495,16 @@
                     (seq missing) :unknown
                     :else true)
           :missing-evidence missing
+          ;; The issue reports a stalled scan. Expose the observed scan outcome
+          ;; separately from the latency policy and the internal debt gauge.
+          :scanner-completion
+          (cond
+            (some #(not (str/starts-with? (name (:type %)) "foreground-")) errors) false
+            (seq (remove #{:bucket-failure-debt} missing)) :unknown
+            :else true)
+          :failure-debt (when debt-known? (:bucket-failure-debt v))
+          :debt-sample (when debt-known? (:debt-sample v))
+          :expected-objects (:expected-objects v)
           :control? (boolean (:scanner-hdd-control? test))
           :orphan-observations (:orphan-observations v)
           :scanner-restart-verified? (not (some #{:scanner-restart} (:missing run)))
