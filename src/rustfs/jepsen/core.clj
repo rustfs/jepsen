@@ -221,7 +221,7 @@
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
     :default nil]
 
-   [nil "--candidate-sha256 SHA" "Required SHA-256 of the --local-binary used for expansion-gate."
+   [nil "--candidate-sha256 SHA" "Pin --local-binary on every node, including bind-mounted binaries. Required for expansion-gate."
     :validate [#(re-matches #"[0-9a-f]{64}" %) "Use a lowercase SHA-256 digest."]]
 
    [nil "--expansion-mode MODE" "Expansion gate path: hot or cold."
