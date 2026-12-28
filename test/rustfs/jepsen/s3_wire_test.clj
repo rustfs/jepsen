@@ -857,3 +857,14 @@
       (fn [client _]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unexpected bucket"
                               (s3/list-parts! client "bkt" "mp" "uid")))))))
+
+(deftest local-replication-reads-are-per-request
+  (with-s3-server
+    (fn [exchange _ _] (xml-response! exchange 200 "payload"))
+    (fn [client requests]
+      (doseq [local? [true false]]
+        (is (= "payload" (:body (s3/get-object! client "bucket" "key"
+                                                :replication-local? local? :version-id "v1")))))
+      (is (= [["false"] nil]
+             (mapv #(get-in % [:headers "x-minio-source-proxy-request"]) @requests)))
+      (is (every? #(str/includes? (:query %) "versionId=v1") @requests)))))

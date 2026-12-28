@@ -26,6 +26,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.mixed-replication :as mixed-repl]
             [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
             [rustfs.jepsen.iceberg-noop :as ino]
@@ -1010,6 +1011,7 @@
    :s3-tables-merge ino/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
+   :mixed-version-replication mixed-repl/workload
    :ec0-fail-closed (partial shard/workload 0)
    :ec1-heal (partial shard/workload 1)
    :degraded-put-register degraded-put-register-workload
