@@ -646,6 +646,8 @@
                (when (= bucket "q-burst") (Thread/sleep 20))
                (when (and (= k "q-release") (= :release-refused scenario))
                  (throw (ex-info "refused" {:status 400 :message "Bucket quota exceeded"})))
+               (when (and (= bucket "q-burst") (= :slowdown scenario))
+                 (throw (ex-info "slow" {:status 503 :code "SlowDown" :message "Please reduce your request rate"})))
                (when (and (= k "q-burst-0") (= :burst-timeout scenario))
                  (throw (ex-info "lock" {:status 503 :message "namespace_lock_timeout"})))
                (swap! inventory assoc-in [bucket k] (count v)))
@@ -663,8 +665,9 @@
                       {:status 200 :body (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket)}))
                   admin/get-bucket-quota-stats!
                   (fn [{:keys [bucket]}]
-                    {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%d}"
-                                               bucket (reduce + 0 (vals (get @inventory bucket))))})]
+                    {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%s}"
+                                               bucket (if (and (= scenario :unmeasured) (= bucket "q-burst"))
+                                                        "null" (reduce + 0 (vals (get @inventory bucket)))))})]
       (let [ops [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)
                  (invoke "n1" :quota-check) (invoke "n2" :quota-check)
                  (invoke "n1" :quota-burst-check) (invoke "n2" :quota-burst-check)]]
@@ -715,6 +718,39 @@
     (is (= [:unknown true] (verdicts (run (subvec ops 1)))))
     (is (= [false false] (verdicts (run (assoc-in ops [1 :value :outcomes 0 :outcome] :lock-timeout)))))
     (is (= [true false] (verdicts (:result (run-quota-fixture :burst-timeout)))))))
+
+(deftest quota-burst-readiness-and-diagnostics
+  (let [{:keys [ops result inventory]} (run-quota-fixture :unmeasured)]
+    (is (true? (get-in result [:delete-credit :valid?])))
+    (is (= :unknown (get-in result [:concurrent-puts :valid?])))
+    (is (some #{:unverified-burst-baseline} (get-in result [:concurrent-puts :missing-evidence])))
+    (is (= :quota-unmeasured (get-in ops [1 :value :baseline :reason])))
+    (is (nil? (get-in ops [1 :value :outcomes])))
+    (is (empty? (get inventory "q-burst"))))
+  (let [{:keys [ops run result]} (run-quota-fixture :slowdown)
+        admission (:concurrent-puts result)]
+    (is (true? (:baseline-ready? admission)))
+    (is (true? (:concurrent? result)))
+    (is (= :unknown (:valid? admission)))
+    (is (= [:indeterminate-burst-writes] (:missing-evidence admission)))
+    (is (= {:unavailable 8} (:outcome-counts admission)))
+    (is (= {503 8} (:status-counts admission)))
+    (is (= {"SlowDown" 8} (:error-code-counts admission)))
+    (is (= {"storage_slowdown" 8}
+           (get-in (run (update-in ops [1 :value :outcomes]
+                                   #(mapv (fn [m] (assoc m :error-cause "storage_slowdown")) %)))
+                   [:concurrent-puts :error-cause-counts]))))
+  (let [{:keys [ops run]} (run-quota-fixture :normal)]
+    (doseq [path [[:endpoint] [:config-status] [:mode] [:bucket] [:reported-used-bytes] [:objects]]]
+      (let [history (assoc-in ops (into [1 :value :baseline] path) nil)]
+        (is (= :unknown (get-in (run history) [:concurrent-puts :valid?]))))))
+  (let [{:keys [ops run]} (run-quota-fixture :release-refused)]
+    (is (true? (get-in ops [0 :value :empty-after-cleanup?])))
+    (is (nil? (get-in ops [0 :value :empty-after-delete?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :empty-after-cleanup?] false))
+                             [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :first-put :size] 4097))
+                             [:delete-credit :valid?])))))
 
 (deftest quota-lock-timeout-requires-specific-evidence
   (let [error (fn [cause]

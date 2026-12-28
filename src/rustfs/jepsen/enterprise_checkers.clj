@@ -724,9 +724,15 @@
       (str bucket "-burst")
       (str "q-burst-" (java.util.UUID/nameUUIDFromBytes (.getBytes ^String bucket "UTF-8"))))))
 
+(defn quota-burst-ready? [test target baseline]
+  (and (admin/quota-evidence? target 1 (:quota-limit-bytes test 4096) baseline)
+       (some #(= (:endpoint baseline) (topo/endpoint-url % (:s3-port test 9000))) (:nodes test))
+       (= {} (:objects baseline))
+       (= 0 (:actual-live-bytes baseline) (:reported-used-bytes baseline))))
+
 (defn- quota-result
   "Each issue needs its own action, inventory, ledger and coordinator receipts."
-  [test history action check-f bucket expected-objects failures]
+  [test history action check-f bucket expected-objects failures action-reason]
   (let [limit (:quota-limit-bytes test 4096)
         expected (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
         completed (filter #(and (= check-f (:f %)) (#{:ok :fail :info} (:type %))) history)
@@ -748,11 +754,16 @@
                             (for [{:keys [endpoint actual-live-bytes reported-used-bytes]} verified
                                   :when (> (max actual-live-bytes reported-used-bytes) limit)]
                               {:type :quota-limit-exceeded :bucket bucket :endpoint endpoint :limit limit})))
-        complete? (and expected-objects (seq expected)
-                       (= (count expected) (count completed))
-                       (= (frequencies expected) (frequencies (map :endpoint verified)))
-                       (every? #(< (:index action) (:index %)) checks))]
-    {:valid? (cond (seq errors) false complete? true :else :unknown)
+        missing (cond-> []
+                  (nil? action) (conj :missing-action)
+                  (and action (nil? expected-objects)) (conj action-reason)
+                  (empty? expected) (conj :missing-configured-nodes)
+                  (not= (count expected) (count completed)) (conj :wrong-final-count)
+                  (not= (frequencies expected) (frequencies (map :endpoint verified)))
+                  (conj :missing-coordinator-receipts)
+                  (and action (some #(<= (:index %) (:index action)) checks)) (conj :premature-verification))]
+    {:valid? (cond (seq errors) false (seq missing) :unknown :else true)
+     :missing-evidence (if (seq errors) [] missing)
      :bucket bucket
      :verified-endpoints (count (distinct (map :endpoint verified)))
      :missing-endpoints (set (remove (set (map :endpoint verified)) expected))
@@ -766,15 +777,27 @@
         bucket (:bucket test)
         burst-bucket (quota-burst-bucket bucket)
         configured? (and (= limit limit-bytes) (pos? limit) (pos? (or deleted-bytes 0))
+                         ;; Older clients only returned a first PUT after an empty
+                         ;; LIST. New histories explicitly distinguish both deletes.
+                         (true? (get-in release [:value :empty-after-cleanup?] true))
                          (= bucket (get-in release [:value :bucket] bucket)))
         exercised? (and configured? empty-after-delete? (= :ok (:outcome first-put) (:outcome second-put))
                         (not= (:key first-put) (:key second-put))
                         (every? #(and (number? %) (<= % limit) (> (* 2 %) limit))
                                 [(:size first-put) (:size second-put)]))
+        rejected (when configured?
+                   (some #(when (and (= :quota-exceeded (:outcome %))
+                                     (integer? (:size %)) (<= 1 (:size %) limit)) %)
+                         [first-put (when empty-after-delete? second-put)]))
         credit (quota-result test history release :quota-check bucket
                              (when exercised? {(:key second-put) (:size second-put)})
-                             (when (and configured? (some #(= :quota-exceeded (:outcome %)) [first-put second-put]))
-                               [{:type :quota-delete-did-not-free-bytes :bucket bucket}]))
+                             (when rejected
+                               [{:type :quota-delete-did-not-free-bytes :bucket bucket
+                                 :deleted-bytes deleted-bytes :limit-bytes limit
+                                 :rejected-put (select-keys rejected [:key :size :code :status :message])}])
+                             :incomplete-delete-and-refill)
+        baseline (get-in burst [:value :baseline])
+        ready? (quota-burst-ready? test burst-bucket baseline)
         outcomes (get-in burst [:value :outcomes])
         live-keys (into {} (map (juxt :key :size)) outcomes)
         budget? (and (= burst-bucket (get-in burst [:value :bucket]))
@@ -789,15 +812,27 @@
                          (some (fn [a] (some #(and (not= (:key a) (:key %))
                                                   (< (:start %) (:end a)) (< (:start a) (:end %)))
                                             outcomes)) outcomes))
-        burst-ok? (and concurrent? (every? #(= :ok (:outcome %)) outcomes))
+        burst-ok? (and ready? concurrent? (every? #(= :ok (:outcome %)) outcomes))
         admission (quota-result test history burst :quota-burst-check burst-bucket
                                 (when burst-ok? live-keys)
                                 (cond-> []
                                   (and concurrent? (some #(= :lock-timeout (:outcome %)) outcomes))
                                   (conj {:type :quota-lock-serializes-puts :bucket burst-bucket})
                                   (and budget? (some #(= :quota-exceeded (:outcome %)) outcomes))
-                                  (conj {:type :quota-burst-refused-below-limit :bucket burst-bucket})))]
-    {:delete-credit credit :concurrent-puts admission
+                                  (conj {:type :quota-burst-refused-below-limit :bucket burst-bucket}))
+                                (cond
+                                  (some #(= :unavailable (:outcome %)) outcomes) :indeterminate-burst-writes
+                                  (not ready?) :unverified-burst-baseline
+                                  (not budget?) :incomplete-burst-budget
+                                  (not concurrent?) :no-observed-write-overlap
+                                  :else :missing-acknowledgements))]
+    {:delete-credit credit
+     :concurrent-puts (assoc admission
+                             :baseline-ready? (boolean ready?)
+                             :outcome-counts (frequencies (keep :outcome outcomes))
+                             :status-counts (frequencies (keep :status outcomes))
+                             :error-code-counts (frequencies (keep :code outcomes))
+                             :error-cause-counts (frequencies (keep :error-cause outcomes)))
      :errors (into (:errors credit) (:errors admission))
      :concurrent? (boolean concurrent?) :released? (boolean exercised?)
      :verified-endpoints (min (:verified-endpoints credit) (:verified-endpoints admission))

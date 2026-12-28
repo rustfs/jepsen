@@ -310,12 +310,13 @@
       (when (= {} (quota-inventory conn bucket))
         (let [size (quot (* 3 limit) 4)
               first-put (quota-put conn bucket "q-release" size)
-              deleted? (and (= :ok (:outcome first-put))
-                            (= {"q-release" size} (quota-inventory conn bucket))
-                            (do (s3/delete-object! conn bucket "q-release")
-                                (= {} (quota-inventory conn bucket))))]
+              deleted? (when (and (= :ok (:outcome first-put))
+                                  (= {"q-release" size} (quota-inventory conn bucket)))
+                         (s3/delete-object! conn bucket "q-release")
+                         (= {} (quota-inventory conn bucket)))]
           {:bucket bucket :limit-bytes limit :deleted-bytes (reduce + (vals before))
-           :first-put first-put :empty-after-delete? (boolean deleted?)
+           :empty-after-cleanup? true
+           :first-put first-put :empty-after-delete? deleted?
            :second-put (when deleted? (quota-put conn bucket "q-refill" size))})))))
 
 (defn- quota-burst! [conn bucket]
@@ -564,13 +565,17 @@
 
         :quota-concurrency
         (try
+          ;; Process readiness does not imply that quota accounting is ready.
+          ;; Observe the same coordinator before firing all eight PUTs once.
           (let [target (echeck/quota-burst-bucket bucket)
-                limit (:burst-limit-bytes @state)]
-            (if (and (number? limit) (< (* 8 64) limit)
-                     (= {} (quota-inventory conn target)))
-              (assoc op :type :ok :value {:bucket target :limit-bytes limit :initially-empty? true
-                                         :outcomes (quota-burst! conn target)})
-              (assoc op :type :fail :error :burst-fixture-not-ready :value {:bucket target})))
+                limit (:burst-limit-bytes @state)
+                baseline (when (and (number? limit) (< (* 8 64) limit))
+                           (quota-final conn http test endpoint target))
+                ready? (echeck/quota-burst-ready? test target baseline)]
+            (assoc op :type :ok
+                   :value {:bucket target :limit-bytes limit :baseline baseline
+                           :initially-empty? (= {} (:objects baseline))
+                           :outcomes (when ready? (quota-burst! conn target))}))
           (catch Throwable e (read-err op e)))
 
         (:quota-check :quota-burst-check)
