@@ -1113,22 +1113,30 @@
          :warmup-generator (gen/once {:type :invoke :f :migration-probe})))
 
 (def enterprise-workloads
+  "Twelve runnable enterprise workloads that collect real feature-specific
+  verification evidence (included in `--suite enterprise` and `--suite all`)."
   {:site-replication     site-replication-workload
    :bucket-replication   bucket-replication-workload
    :worm                 worm-workload
    :lifecycle-transition lifecycle-transition-workload
    :lifecycle-expiration lifecycle-expiration-workload
    :lifecycle-tag        lifecycle-tag-workload
-   :pool-expansion       pool-expansion-workload
-   :pool-decommission    pool-decommission-workload
-   :pool-rebalance       pool-rebalance-workload
    :decommission-safety  decommission-safety-workload
    :rebalance-safety     rebalance-safety-workload
    :oidc                 oidc-workload
    :notification         notification-workload
+   :quota                quota-workload
+   :on-demand-migration  on-demand-migration-workload})
+
+(def unimplemented-enterprise-stubs
+  "Seven enterprise stub workloads whose final verification ops currently return
+  `:unconfigured? true` (`:valid? :unknown`) without collecting feature-specific
+  evidence. Excluded from `--suite enterprise` and `--suite all` so suites only
+  run real workloads; still callable explicitly via `-w <name>`."
+  {:pool-expansion       pool-expansion-workload
+   :pool-decommission    pool-decommission-workload
+   :pool-rebalance       pool-rebalance-workload
    :audit                audit-workload
    :tiering              tiering-workload
    :tiered-restore       tiered-restore-workload
-   :s3-tables            s3-tables-workload
-   :quota                quota-workload
-   :on-demand-migration  on-demand-migration-workload})
+   :s3-tables            s3-tables-workload})
