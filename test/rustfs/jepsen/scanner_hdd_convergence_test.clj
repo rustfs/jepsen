@@ -168,6 +168,15 @@
                   :bkp-timeout-loop? false
                   :last-usage-save-result "saved"
                   :cycle-observations [{:epoch 1 :cycle 2} {:epoch 1 :cycle 4}]}]
+    (testing "a dirty bucket alone does not establish a stuck failure"
+      (doseq [row [(assoc good-val :dirty-pending-buckets 1)
+                   (-> good-val (dissoc :bucket-failure-debt) (assoc :dirty-pending-buckets 0))]]
+        (let [hist (mk-history (concat good-fault-ops
+                                       [{:process 0 :type :ok :f :scanner-hdd-verify :value row}]))
+              res (checker/check chk {} hist {})]
+          (is (= :unknown (:valid? res)))
+          (is (not-any? #(= :stuck-bucket-failure-debt (:type %)) (:errors res))))))
+
     (testing "flags stuck bucket_failure_debt"
       (let [hist (mk-history (concat good-fault-ops
                                      [{:process 0 :type :ok :f :scanner-hdd-verify

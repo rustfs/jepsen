@@ -1347,6 +1347,10 @@
                                (and v (not (evidence-value? :bucket-failure-debt (:bucket-failure-debt v))))
                                (conj :bucket-failure-debt)
 
+                               (and (number? (:dirty-pending-buckets v))
+                                    (pos? (:dirty-pending-buckets v)))
+                               (conj :pending-bucket-convergence)
+
                                (and v (not (evidence-value? :bkp-timeout-loops (:bkp-timeout-loops v))))
                                (conj :bkp-timeout-loops))
              fg-missing (cond-> []

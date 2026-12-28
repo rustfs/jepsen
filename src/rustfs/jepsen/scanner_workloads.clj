@@ -1477,7 +1477,7 @@
                                     [n (hdd-replica http test bucket written fence n)])))
               leader (hdd-leader http test)
               freshness (:freshness leader)
-              debt (or (get freshness "bucket_failure_debt") (get freshness "dirty_pending_buckets"))
+              debt (get freshness "bucket_failure_debt")
               timeouts (map :bkp-timeouts (vals replicas))
               row (get replicas (:node leader))]
           (assoc op :type :ok
@@ -1491,6 +1491,7 @@
                          :expected-objects (count written)
                          :observed-objects (:observed-objects row)
                          :bucket-failure-debt (safe-num debt)
+                         :dirty-pending-buckets (safe-num (get freshness "dirty_pending_buckets"))
                          :bkp-timeout-loops (when (and (seq timeouts) (every? nat-int? timeouts))
                                               (reduce + timeouts))
                          :last-usage-save-result (get freshness "last_usage_save_result")
