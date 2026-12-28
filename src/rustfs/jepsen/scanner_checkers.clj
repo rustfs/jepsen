@@ -352,6 +352,59 @@
                           (= "timeout" save-res)))
         (and deferred (str/includes? deferred "bkp") (str/includes? deferred "timeout")))))
 
+(defn- hdd-run-evidence [test history v]
+  (let [nodes (set (:nodes test))
+        replicas (:replicas v)
+        events (vec history)
+        first-index (fn [f pred]
+                      (first (keep-indexed (fn [i op]
+                                             (when (and (= f (:f op)) (pred op)) i))
+                                           events)))
+        nem? #(and (= :nemesis (:process %)) (= :info (:type %)))
+        start (first-index :slow-disk #(and (nem? %) (map? (:value %))))
+        {:keys [node dir mode]} (:value (get events start))
+        stop (first-index :restore-slow-disk nem?)
+        restored (first-index :restore-slow-disk
+                              #(and (nem? %) (= [[node dir]] (:value %))))
+        final (first-index :scanner-hdd-verify #(= :ok (:type %)))
+        window (when (and start stop restored final (< start stop) (<= stop restored) (< restored final)
+                          (nodes node) (seq dir) (#{"io-stress" "cgroup-v2"} mode))
+                 (subvec events (inc start) stop))
+        samples (filter #(and (= :scanner-hdd-sample (:f %)) (= :ok (:type %))
+                              (nodes (get-in % [:value :node]))
+                              (normalize-cycle-point (:value %))) window)
+        during (sla/analyze-phase-ops window)
+        fence (normalize-cycle-point (:fence v))
+        bad (keep (fn [[n row]]
+                    (when (or (:error row) (false? (:payloads-match? row)) (false? (:list-matches? row))
+                              (and (number? (:observed-objects row))
+                                   (not= (:expected-objects v) (:observed-objects row))))
+                      {:type :replica-mismatch :node n :row row}))
+                  replicas)
+        complete? (fn [{:keys [certificate observed-objects usage-state bkp-timeouts
+                                payloads-match? list-matches?]}]
+                    (and fence (= 2 (count certificate)) (every? nat-int? certificate)
+                         (pos? (compare certificate fence))
+                         (= :certified usage-state) (number? observed-objects)
+                         (nat-int? bkp-timeouts) (true? payloads-match?) (true? list-matches?)))]
+    {:missing (cond-> []
+                (not (true? (:orphan-residue-injected? v))) (conj :orphan-residue)
+                (or (not (seq window)) (< (count samples) 2)
+                    (not-every? #(pos? (get-in during [:scanner-fault :by-op % :ok-ops] 0))
+                                [:put :get])) (conj :slow-disk-window)
+                (or (< (count nodes) 3) (not= nodes (set (keys replicas)))
+                    (not-every? complete? (vals replicas))) (conj :replica-evidence))
+     :errors (cond-> (vec bad)
+               (some #(and (= :get (:f %)) (#{:ok :fail} (:type %))
+                           (let [{:keys [found? sha256 expected-sha256]} (:value %)]
+                             (or (false? found?)
+                                 (and (= :ok (:type %))
+                                      (not (and (true? found?) (seq sha256)
+                                                (= sha256 expected-sha256))))))) events)
+               (conj {:type :seeded-object-unreadable})
+               (some #(pos? (or (:bkp-timeouts %) 0)) (vals replicas))
+               (conj {:type :usage-cache-bkp-timeout-loop}))}))
+
 (defn scanner-hdd-convergence-checker
   "Verify Scanner convergence and foreground S3 SLA under HDD `:slow-disk` and
   unhealable orphan erasure payload / missing-`xl.meta` residue (rustfs/rustfs#10746):
@@ -377,6 +430,7 @@
                         opts)
              final-op (last-verification history :scanner-hdd-verify)
              v (when (= :ok (:type final-op)) (:value final-op))
+             run (hdd-run-evidence test history v)
              cycle-pts (when v (resolve-cycle-points history v))
              phases (sla/analyze-phase-ops history)
              fg-phase-key (or (:target-phase cfg)
@@ -414,14 +468,17 @@
              fg-missing (cond-> []
                           (zero? (long (:total-ops put-stats 0))) (conj :foreground-put-ops)
                           (zero? (long (:total-ops get-stats 0))) (conj :foreground-get-ops))
-             missing (into scanner-missing fg-missing)
              base-p99 (double (get-in baseline-phase [:latency-ms :p99] 0.0))
              fg-p99 (double (get-in fg-phase [:latency-ms :p99] 0.0))
              p99-ratio (when (and (pos? base-p99) (pos? fg-p99))
                          (/ fg-p99 base-p99))
+             missing (cond-> (into scanner-missing (concat fg-missing (:missing run)))
+                       (and (:sla-p99-ratio cfg) (nil? p99-ratio)) (conj :baseline)
+                       (not-every? #(pos? (get-in % [:latency-ms :count] 0)) [put-stats get-stats])
+                       (conj :timings))
              debt-series (:bucket-failure-debt-series v)
              errors
-             (cond-> []
+             (cond-> (:errors run)
                (and (>= (count cycle-pts) 2) (cycle-regressed? cycle-pts))
                (conj {:type :scanner-cycle-regressed :observations cycle-pts})
 
@@ -473,19 +530,19 @@
 
                (let [put-p99 (get-in put-stats [:latency-ms :p99])]
                  (and (number? put-p99) (number? (:sla-put-p99-ms cfg))
-                      (> (double put-p99) (double (:sla-put-p99-ms cfg)))))
+                      (> (double put-p99) (double (or (:sla-p99-ms test) (:sla-put-p99-ms cfg))))))
                (conj {:type :foreground-put-sla-breach
                       :phase fg-phase-key
                       :p99-ms (get-in put-stats [:latency-ms :p99])
-                      :limit-ms (:sla-put-p99-ms cfg)})
+                      :limit-ms (or (:sla-p99-ms test) (:sla-put-p99-ms cfg))})
 
                (let [get-p99 (get-in get-stats [:latency-ms :p99])]
                  (and (number? get-p99) (number? (:sla-get-p99-ms cfg))
-                      (> (double get-p99) (double (:sla-get-p99-ms cfg)))))
+                      (> (double get-p99) (double (or (:sla-p99-ms test) (:sla-get-p99-ms cfg))))))
                (conj {:type :foreground-get-sla-breach
                       :phase fg-phase-key
                       :p99-ms (get-in get-stats [:latency-ms :p99])
-                      :limit-ms (:sla-get-p99-ms cfg)})
+                      :limit-ms (or (:sla-p99-ms test) (:sla-get-p99-ms cfg))})
 
                (and p99-ratio (number? (:sla-p99-ratio cfg))
                     (> p99-ratio (double (:sla-p99-ratio cfg))))

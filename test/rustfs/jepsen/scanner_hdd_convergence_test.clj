@@ -41,7 +41,10 @@
                      ok? (< i count-ok)]
                  [{:process proc :type :invoke :f f :phase phase :time t0}
                   {:process proc :type (if ok? :ok :fail) :f f :phase phase
-                   :time t1 :latency-ns lat-ns}]))
+                   :time t1 :latency-ns lat-ns
+                   :value (if (= f :get)
+                            {:found? true :sha256 "seed" :expected-sha256 "seed"}
+                            {:sha256 "new"})}]))
              (range total)))))
 
 ;; ---------------------------------------------------------------------------
@@ -98,51 +101,57 @@
 ;; 2. Scanner HDD Convergence & Foreground S3 SLA Checker Tests (#10746)
 ;; ---------------------------------------------------------------------------
 
+(def cluster {:nodes ["n1" "n2" "n3"] :topology :3x2 :faults #{:slow-disk}})
+(def replica {:usage-state :certified :observed-objects 4 :bkp-timeouts 0
+              :certificate [1 4] :list-matches? true :payloads-match? true})
+(def start {:process :nemesis :type :info :f :slow-disk
+            :value {:node "n1" :dir "data1" :mode "io-stress"}})
+(def stop {:process :nemesis :type :info :f :restore-slow-disk :value [["n1" "data1"]]})
+(defn- sample [n]
+  {:process 0 :type :ok :f :scanner-hdd-sample :value {:epoch 1 :cycle n :node "n1"}})
+
 (deftest scanner-hdd-convergence-checker-positive-test
   (let [chk (sc/scanner-hdd-convergence-checker {:sla-put-p99-ms 100.0
                                                  :sla-get-p99-ms 80.0
                                                  :sla-p99-ratio 2.0})
         base-ops (mk-fg-ops :baseline 0 10 20.0)
         fault-ops (mk-fg-ops :scanner-fault 1000000000 12 30.0)
-        verify-val {:usage-state :certified
-                    :expected-objects 4
-                    :observed-objects 4
-                    :bucket-failure-debt 0
-                    :bkp-timeout-loops 0
-                    :bkp-timeout-loop? false
-                    :last-usage-save-result "saved"
-                    :cycle-observations [{:epoch 1 :cycle 2}
-                                         {:epoch 1 :cycle 3}
-                                         {:epoch 1 :cycle 4}]}]
-    (testing "passes when healthy objects are certified, cycles advance monotonically, debt/bkp clear, and S3 SLA holds"
-      (let [hist (mk-history (concat base-ops fault-ops
-                                     [{:process 0 :type :ok :f :scanner-hdd-verify :value verify-val}]))
-            res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)))
-        (is (empty? (:errors res)))
-        (is (empty? (:missing-evidence res)))
-        (is (= :scanner-fault (:fg-phase res)))))
-
-    (testing "accepts epoch rollover with monotonic lexicographical advancement"
-      (let [rollover (assoc verify-val :cycle-observations [{:epoch 1 :cycle 5} {:epoch 2 :cycle 1}])
-            hist (mk-history (concat base-ops fault-ops
-                                     [{:process 0 :type :ok :f :scanner-hdd-verify :value rollover}]))
-            res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)))
-        (is (empty? (:errors res)))))
-
-    (testing "aggregates :scanner-hdd-sample observations with :scanner-hdd-verify"
-      (let [hist (mk-history (concat fault-ops
-                                     [{:process 0 :type :ok :f :scanner-hdd-sample
-                                       :value {:epoch 1 :cycle 1 :bucket-failure-debt 1 :bkp-timeout-loops 0}}
-                                      {:process 0 :type :ok :f :scanner-hdd-sample
-                                       :value {:epoch 1 :cycle 2 :bucket-failure-debt 0 :bkp-timeout-loops 0}}
-                                      {:process 0 :type :ok :f :scanner-hdd-verify
-                                       :value (assoc (dissoc verify-val :cycle-observations)
-                                                     :final-epoch 1 :final-cycle 3)}]))
-            res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)))
-        (is (= [[1 1] [1 2] [1 3]] (:cycle-observations res)))))))
+        final {:process 0 :type :ok :f :scanner-hdd-verify
+               :value {:usage-state :certified :orphan-residue-injected? true
+                       :replicas (zipmap (:nodes cluster) (repeat replica))
+                       :fence {:epoch 1 :cycle 3}
+                       :expected-objects 4 :observed-objects 4
+                       :bucket-failure-debt 0 :bkp-timeout-loops 0
+                       :last-usage-save-result "saved" :final-epoch 1 :final-cycle 4}}
+        run (fn [ops] (checker/check chk cluster (mk-history ops) {}))
+        window (concat base-ops [start (sample 1)] fault-ops [(sample 2) stop])
+        result (fn [f] (run (concat window [f])))]
+    (let [res (result final)]
+      (is (true? (:valid? res)) (pr-str res))
+      (is (= :scanner-fault (:fg-phase res)))
+      (is (= [[1 1] [1 2] [1 4]] (:cycle-observations res))))
+    (testing "a higher epoch may reset the local cycle"
+      (is (true? (:valid? (result (update final :value assoc :final-epoch 2 :final-cycle 1))))))
+    (testing "a phase label alone, a failed injection or an unmatched restore never count"
+      (doseq [ops [(concat base-ops fault-ops [final])
+                   (concat base-ops fault-ops [start (sample 1) (sample 2) stop final])
+                   (concat (butlast window) [(assoc stop :value []) final])]]
+        (is (= :unknown (:valid? (run ops))))))
+    (testing "all nodes need fresh evidence even when the last endpoint passed"
+      (doseq [op [(assoc-in final [:value :orphan-residue-injected?] false)
+                  (update-in final [:value :replicas] dissoc "n2")
+                  (assoc-in final [:value :replicas "n2" :certificate] [1 3])
+                  (update-in final [:value :replicas "n1"] dissoc :bkp-timeouts)]]
+        (is (= :unknown (:valid? (result op)))))
+      (doseq [change [{:error "timeout"} {:bkp-timeouts 3} {:list-matches? false}
+                      {:payloads-match? false} {:observed-objects 3}]]
+        (is (false? (:valid? (result (update-in final [:value :replicas "n1"] merge change)))))))
+    (testing "an :ok GET of a seeded key must prove presence and exact content"
+      (doseq [change [{:found? false} {:sha256 "other"} {:expected-sha256 nil}]]
+        (is (false? (:valid? (run (concat window
+                                          [{:f :get :type :ok :process 1
+                                            :value (merge {:found? true :sha256 "seed"
+                                                           :expected-sha256 "seed"} change)} final])))))))))
 
 (deftest scanner-hdd-convergence-checker-negative-and-anti-vacuity-test
   (let [chk (sc/scanner-hdd-convergence-checker {:sla-put-p99-ms 100.0
@@ -240,51 +249,55 @@
 
 (deftest scanner-hdd-convergence-workload-client-test
   (testing ":scanner-hdd-convergence is registered in cli-workloads without altering 9-item scanner-workloads"
-    (is (= 9 (count workloads/scanner-workloads)))
+    (is (not (contains? workloads/scanner-workloads :scanner-hdd-convergence)))
     (is (contains? core/cli-workloads :scanner-hdd-convergence)))
 
   (testing "workload client executes setup!, timed :put/:get, :scanner-hdd-sample, and :scanner-hdd-verify cleanly"
-    (let [test-cfg {:nodes ["n1"] :topology :3x2 :s3-port 9000 :bucket "hdd-bkt"
+    (let [test-cfg (assoc cluster :s3-port 9000 :usage-wait-sec 0 :bucket "hdd-bkt"
                     :access-key "ak" :secret-key "sk"
-                    :sla-put-p99-ms 250.0 :sla-get-p99-ms 250.0}
+                    :sla-put-p99-ms 250.0 :sla-get-p99-ms 250.0)
           w ((get core/cli-workloads :scanner-hdd-convergence) test-cfg)
           cycle-num (atom 1)]
-      (with-redefs [s3/make-client (constantly :fake-s3)
+      (with-redefs [c/on-nodes (fn [_ [n] _] {n "0"})
+                    s3/make-client (constantly :fake-s3)
                     s3/close-client! (constantly nil)
                     s3/ensure-bucket! (constantly :ok)
                     s3/put-object! (fn [_ _ k _ & _] {:sha256 (str "sha-" k) :version-id "v1"})
                     s3/get-object! (fn [_ _ k & _] {:sha256 (str "sha-" k) :body "ok"})
                     s3/list-objects! (fn [_ _ & _] (mapv #(hash-map :key (str "hdd/healthy-" %)) (range 4)))
                     rnem/inject-orphan-erasure-payload-on-node! (fn [_ node idx bkt]
-                                                                  {:node node :drive-idx idx :bucket bkt :injected? true})
+                                                                  {:node node :drive-idx idx :bucket bkt :injected? true :part-path "part.1"})
                     admin/make-http-client (constantly :fake-http)
                     admin/close-http-client! (constantly nil)
                     admin/admin-request!
-                    (fn [{:keys [path]}]
+                    (fn [{:keys [path endpoint]}]
                       (if (= path (:scanner-status admin/paths))
                         (let [cyc (swap! cycle-num inc)]
                           {:status 200
                            :body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":" cyc
+                                      ",\"leader_lock_held_by_this_process\":" (= "http://n1:9000" endpoint)
                                       ",\"usage_freshness\":{\"bucket_failure_debt\":0"
                                       ",\"bkp_timeout_loops\":0"
                                       ",\"last_usage_save_result\":\"saved\"}"
                                       ",\"usage_publication\":{\"scanner_epoch\":1}}}")})
                         {:status 200
-                         :body "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"objects_count\":4}}}"}))]
+                         :body "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"hdd-bkt\":{\"usage_value_state\":\"certified\",\"usage_certification\":{\"epoch\":1,\"cycle\":50},\"objects_count\":4}}}"}))]
         (let [cl (client/open! (:client w) test-cfg "n1")]
           (client/setup! cl test-cfg)
           (let [put-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :put :phase :scanner-fault
                                                     :value {:key "hdd/healthy-0" :body "data"}})
                 get-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :get :phase :scanner-fault
                                                     :value {:key "hdd/healthy-0"}})
+                first-sample (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-sample})
                 samp-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-sample})
                 ver-op (client/invoke! cl test-cfg {:type :invoke :process 0 :f :scanner-hdd-verify})
                 chk-res (checker/check (:checker w) test-cfg
-                                       (mk-history [{:process 0 :type :invoke :f :put :phase :scanner-fault}
+                                       (mk-history [start first-sample
+                                                    {:process 0 :type :invoke :f :put :phase :scanner-fault}
                                                     (assoc put-op :process 0)
                                                     {:process 0 :type :invoke :f :get :phase :scanner-fault}
                                                     (assoc get-op :process 0)
-                                                    samp-op
+                                                    samp-op stop
                                                     ver-op])
                                        {})]
             (is (= :ok (:type put-op)))
@@ -293,4 +306,8 @@
             (is (= :certified (:usage-state (:value ver-op))))
             (is (= 0 (:bucket-failure-debt (:value ver-op))))
             (is (= 0 (:bkp-timeout-loops (:value ver-op))))
-            (is (true? (:valid? chk-res)))))))))
+            (is (true? (:valid? chk-res)) (pr-str [chk-res ver-op]))
+            (doseq [get-fn [(constantly {:sha256 "corrupted"})
+                            (fn [& _] (throw (ex-info "missing" {})))]]
+              (with-redefs [s3/get-object! get-fn]
+                (is (= :fail (:type (client/invoke! cl test-cfg {:f :get :value {:key "hdd/healthy-0"}}))))))))))))

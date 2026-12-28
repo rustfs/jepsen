@@ -920,17 +920,19 @@
                             "  mkdir -p \"" slow-disk-cgroup "\" 2>/dev/null || true; "
                             "  if [ -w \"" slow-disk-cgroup "/io.max\" ] && [ -f \"" rdb/pid-file "\" ]; then "
                             "    pid=$(cat \"" rdb/pid-file "\" 2>/dev/null || true); "
-                            "    if [ -n \"$pid\" ]; then echo \"$pid\" > \"" slow-disk-cgroup "/cgroup.procs\" 2>/dev/null || true; fi; "
+                            "    [ -n \"$pid\" ] && echo \"$pid\" > \"" slow-disk-cgroup "/cgroup.procs\" 2>/dev/null && "
+                            "    grep -qx \"$pid\" \"" slow-disk-cgroup "/cgroup.procs\" && "
                             "    echo \"$mm rbps=" rbps " wbps=" wbps " riops=" iops " wiops=" wiops "\" > \"" slow-disk-cgroup "/io.max\" 2>/dev/null && "
                             "      { echo \"cgroup-v2 $mm\"; exit 0; }; "
                             "  fi; "
                             "fi; "
                             ;; Fallback: bounded direct-IO + fsync loop saturating only this drive
+                            "dd if=/dev/zero of=\"" dir "/" slow-disk-load-name "\" bs=64k count=64 conv=fdatasync status=none; "
                             "nohup bash -c 'while true; do dd if=/dev/zero of=\"" dir "/" slow-disk-load-name "\" bs=64k count=64 conv=fdatasync status=none 2>/dev/null || sleep 0.2; done' >/dev/null 2>&1 & "
                             "echo $! > \"" dir "/" slow-disk-pid-name "\"; "
-                            "echo \"io-stress none\"")
+                            "kill -0 $!; echo \"io-stress none\"")
                 res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-                raw (str/trim (str (get res node "io-stress none")))
+                raw (str/trim (str (get res node)))
                 [mode mm] (str/split raw #"\s+" 2)
                 maj-min (when (and mm (not= "none" mm)) mm)
                 rec {:node node :dir dir :mode mode :maj-min maj-min
