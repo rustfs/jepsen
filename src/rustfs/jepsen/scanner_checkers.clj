@@ -5,8 +5,7 @@
   Every checker rejects non-2xx Admin HTTP responses or missing verification
   evidence as `:valid? :unknown` (never a vacuous `true`!), while failing closed
   (`:valid? false`) on any observed invariant violation."
-  (:require [clojure.string :as str]
-            [jepsen.checker :as checker]))
+  (:require [jepsen.checker :as checker]))
 
 (def ^:private required-evidence
   {:scanner-checkpoint-verify [:cycle-state :checkpoint-resumed-after-failover? :checkpoint-advanced-after-fault?
@@ -22,20 +21,16 @@
                            :infinite-retry-storm? :enospc-delete-succeeded? :sub-quorum-mp-cleaned?]
    :scanner-ilm-repl-verify [:deleted-rule-still-expiring? :already-deleted-error-storm :backfill-completed?
                              :site-repl-size-inflated? :head405-heal-retries :premature-restore-expiry?
-                             :tierless-bucket-walks :tier-corrupt-orphan-skipped?]
+                             :tierless-bucket-walks :tier-corrupt-orphan-skipped?
+                             :in-flight :repl-delete-converged?]
    :scanner-pool-fence-verify [:peak-cache-entries :cache-cap :concurrency-recovered? :drive-recovered-without-restart?
                                :status-read-lock-timeouts :over-64-parts-probed? :source-orphans-after-cleanup
-                               :list-file-corrupt-errors :odm-resurrected-tombstones]
-   :scanner-local-checkpoint-retry-verify [:usage-value-state :dirty-pending-buckets
-                                           :logs-inspected? :scan-failed-log-count]})
+                               :list-file-corrupt-errors :odm-resurrected-tombstones]})
 
 (defn- evidence-value? [k v]
   (case k
     :cycle-state (#{:completed :superseded} v)
     :usage-state (#{:certified :partial :usage-not-durable} v)
-    :usage-value-state (let [s (if (keyword? v) (name v) (str v))]
-                         (and (some? v) (not (str/blank? s))))
-    :logs-inspected? (true? v)
     (if (.endsWith (name k) "?")
       (boolean? v)
       (and (number? v) (not (neg? v)) (== v (bigint v))))))
@@ -55,6 +50,45 @@
                :else true)
      :missing-evidence missing
      :errors errors}))
+
+(defn scanner-local-checkpoint-retry-checker
+  "A slow drive alone does not prove a local RetryBucket. Require the worker's
+  checkpoint_retry_requeued event for the fixture, plus a fresh census on each node."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [done (filter #(not= :invoke (:type %)) history)
+            final (filter #(= :scanner-local-checkpoint-retry-verify (:f %)) done)
+            rows (map :value final)
+            nodes (set (:nodes test))
+            complete (fn [row]
+                       (and (true? (:snapshot-fresh? row))
+                            (pos-int? (:expected-objects row))
+                            (every? nat-int? ((juxt :observed-objects :dirty-pending-buckets
+                                                   :scan-failed-log-count :requeued) row))
+                            (true? (:inventory-matches? row))))
+            errors (vec
+                    (for [{:keys [node observed-objects expected-objects inventory-matches?
+                                  dirty-pending-buckets scan-failed-log-count]} rows
+                          reason (cond-> []
+                                   (pos? (or scan-failed-log-count 0)) (conj :scanner-disk-bucket-scan-failed)
+                                   (pos? (or dirty-pending-buckets 0)) (conj :dirty-pending-buckets-nonzero)
+                                   (false? inventory-matches?) (conj :inventory-mismatch)
+                                   (and observed-objects expected-objects
+                                        (not= observed-objects expected-objects)) (conj :usage-object-count-mismatch))]
+                      {:node node :type reason}))
+            missing (cond-> []
+                      (or (< (count nodes) 3) (not= nodes (set (map :node rows)))
+                          (not= (count nodes) (count final)) (not-every? complete rows)
+                          (not-every? #(= :ok (:type %)) final)) (conj :all-endpoints)
+                      (not-any? #(pos? (or (:requeued %) 0)) rows) (conj :local-checkpoint-retry)
+                      (not-any? #(and (= :scanner-put (:f %)) (= :ok (:type %))) done) (conj :writes)
+                      (not-any? #(and (= :slow-disk (:f %)) (= :nemesis (:process %))
+                                      (nodes (get-in % [:value :node]))
+                                      (#{"io-stress" "cgroup-v2"} (get-in % [:value :mode]))) done)
+                      (conj :drive-contention))]
+        {:valid? (cond (seq errors) false (seq missing) :unknown :else true)
+         :missing-evidence missing :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; S1. Scanner Checkpoint Failover & SATB Convergence Checker
@@ -256,7 +290,14 @@
               (conj {:type :tier-recovery-walked-tierless-cluster :walks (:tierless-bucket-walks v)})
 
               (and v (false? (:tier-corrupt-orphan-skipped? v)))
-              (conj {:type :tier-removal-wedged-by-file-corrupt}))]
+              (conj {:type :tier-removal-wedged-by-file-corrupt})
+
+              (and v (pos? (or (:in-flight v) 0)))
+              (conj {:type :replication-in-flight-leaked :in-flight (:in-flight v)})
+
+              (and v (false? (:repl-delete-converged? v)))
+              (conj {:type :replication-delete-convergence-failed
+                     :unconverged (get-in final-op [:value :repl-delete-unconverged-keys])}))]
         (verdict :scanner-ilm-repl-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
@@ -298,54 +339,3 @@
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
               (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))
-
-;; ---------------------------------------------------------------------------
-;; S8. Scanner Local Worker RetryBucket Checkpoint Contention Checker (#9934)
-;; ---------------------------------------------------------------------------
-
-(defn scanner-local-checkpoint-retry-checker
-  "Verifies local scanner worker `RetryBucket` checkpoint contention recovery
-  (`rustfs/rustfs#9934`):
-    1. Usage converges to `usage_value_state = \"certified\"`.
-    2. `dirty_pending_buckets` settles to `0`.
-    3. Zero `Scanner disk bucket scan failed` hard-failure drops appear in node logs.
-    4. Fails closed on partial/carried/non-certified usage, nonzero dirty buckets,
-       snapshot incompleteness, object-count mismatch, or log hard-failure drops;
-       returns `:valid? :unknown` when admin telemetry or node logs are missing."
-  []
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [final-op (last-verification history :scanner-local-checkpoint-retry-verify)
-            raw (when (= :ok (:type final-op)) (:value final-op))
-            v (when (and raw (not (:admin-unavailable? raw))) (measured final-op))
-            uv-state (some-> (:usage-value-state v)
-                             (#(if (keyword? %) (name %) (str %)))
-                             str/lower-case)
-            expected-objs (:expected-objects raw)
-            observed-objs (:observed-objects raw)
-            errors
-            (cond-> []
-              (and uv-state (not= "certified" uv-state))
-              (conj {:type :usage-value-state-not-certified :state (:usage-value-state v)})
-
-              (and v (pos? (or (:dirty-pending-buckets v) 0)))
-              (conj {:type :dirty-pending-buckets-nonzero :count (:dirty-pending-buckets v)})
-
-              (and v (pos? (or (:scan-failed-log-count v) 0)))
-              (conj {:type :scanner-disk-bucket-scan-failed :count (:scan-failed-log-count v)})
-
-              (and v (or (false? (:usage-snapshot-complete? raw))
-                         (false? (:usage-snapshot-converged? raw))))
-              (conj {:type :usage-snapshot-not-converged
-                     :complete? (:usage-snapshot-complete? raw)
-                     :converged? (:usage-snapshot-converged? raw)})
-
-              (and v (number? expected-objs) (number? observed-objs)
-                   (not (== expected-objs observed-objs)))
-              (conj {:type :usage-object-count-mismatch
-                     :expected expected-objs
-                     :observed observed-objs})
-
-              (and v (number? (:bucket-failures-hard raw)) (pos? (:bucket-failures-hard raw)))
-              (conj {:type :bucket-hard-failure-recorded :count (:bucket-failures-hard raw)}))]
-        (verdict :scanner-local-checkpoint-retry-verify final-op v errors)))))

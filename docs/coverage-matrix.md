@@ -1,12 +1,13 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 56 workloads across core (5), storage (6), enterprise (19), scanner (10), composite (2), advanced/upgrade (11), and identity/encryption (3) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 59 workloads across core (5), storage (7), enterprise (19), scanner (9), composite (2), advanced/upgrade (14), and identity/encryption (3) checks (plus `--suite cert` for Gate 3 certification). The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Identity and encryption histories (`--suite identity-encryption`)
 
 | Workload | Required observations |
 |---|---|
 | `encrypted-version-history` | Two acknowledged SSE-KMS versions, a load sample, and exact full/range/current reads on every configured node after recovery. |
+| `sse-s3-without-kms-default` | A running KMS without a service default on every node, two acknowledged SSE-S3 versions, and exact encrypted full/range/current reads from every node after recovery. |
 | `encrypted-tier-history` | The old version is observed on the named remote tier before overwrite, the transition is retried, and post-recovery historical reads still return those bytes. |
 | `oidc-jwks-rotation` | Per-node issuance checks across JWKS rotation, discovery outage and recovery. |
 
@@ -57,7 +58,7 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
-## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 10 Workloads)
+## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)
 
 The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair.
 
@@ -72,25 +73,33 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
 | S8 | `scanner-all-responsibilities` | `scanner-all-responsibilities-checker` | Concurrent all-6 `ScannerWorkSource` duties on `dual-3x2` (usage, ILM, bucket replication, site replication, autonomous bitrot heal, foreground traffic) |
 | S9 | `scanner-foreground-sla` | `foreground-sla-checker` | 4-phase foreground latency/throughput isolation (`baseline` -> `scanner-active` -> `scanner-fault` -> `recovery`) |
-| S10 | `scanner-local-checkpoint-retry` | `scanner-local-checkpoint-retry-checker` | `#9934`: local scanner passes under concurrent S3 writes and transient drive/checkpoint contention; usage converges (`usage_value_state = certified`, `dirty_pending_buckets = 0`) with zero `Scanner disk bucket scan failed` log drops |
 
-## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade`, 11 Workloads)
+## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade` / `--suite cert`, 14 Workloads)
 
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
 | 1 | `rolling-upgrade-rollback` (`--suite upgrade`) | `rolling-upgrade-rollback-checker` | `#6747`, `#5922`, `#8003`, `#9815`: continuous GET/PUT/DELETE + `/minio/health/cluster` probes across mixed-version `old -> new -> old` rolling transitions; 0 GET 503 on surviving nodes, 100% SHA-256 preservation, health 200 while quorum holds |
-| 2 | `cross-pool-lock-and-dual-commit` | `cross-pool-lock-and-dual-commit-checker` | `#9081`, multi-pool (`--pools 2`): concurrent cross-pool PUT, `If-Match` Multipart Complete, and WORM + Rebalance under partitions/kills; 0 orphan WRITE/READ locks in `/rustfs/admin/v3/top/locks` and 0 duplicate `(key, version-id)` entries across pools |
-| 3 | `ec1-rejoin-and-double-fault` | `ec1-rejoin-and-double-fault-checker` | `#9480`, `#8953`, `#9474`, `#9815`: `3x1` degraded non-existent `DELETE` never returns 500, `/minio/health/cluster` returns 200 during 1-node loss, stale `pool.bin` rejoin + second drive replacement recovery, bit-exact post-heal readback |
-| 4 | `donor-shard-provenance` | `donor-shard-provenance-checker` | Equal-length (>=256 KiB) non-inline target/donor `part.1` swap at identical coding index; `GetObject` never returns HTTP 200 with donor bytes and deep heal (`scanMode=2`) never marks swapped shards `verified_healthy` without repairing them |
-| 5 | `quota-v2-sharded-chaos` | `quota-v2-sharded-chaos-checker` | `#9807`: sharded v2 hard quota under high-concurrency PUT + `UploadPart` + trailing-slash keys + deletes; 0 false `QuotaExceeded` when live committed bytes < 50% of limit and 0 over-quota writes admitted |
-| 6 | `slow-lock-rpc-h2-chaos` | `slow-lock-rpc-h2-chaos-checker` | `#7962`, `#9811`, `#8843`. Concurrent 4 KiB PUTs, exact seeded-object listings, and 16 MiB streaming GETs. With `:slow-lock-peer`, checks for 0 `ENHANCE_YOUR_CALM` GOAWAY and stalled internode bodies, bounded lock timeouts, and quorum progress. With `:crash-all`, also requires a successful PUT and LIST between a witnessed full restart and the next crash. |
-| 7 | `s3-tables-rename-chaos` | `s3-tables-rename-chaos-checker` | `#9421`, `#8993`: concurrent cross-namespace `RenameTable` + snapshot commits under kills; clean restart recovery without permanent 503 `active_rename_id` wedge and matching cross-node catalog metadata |
-| 8 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) + force-delete under WAN faults; 0 `ServiceUnavailable` batch failures, identical `ListObjectVersions` on Site A & Site B, and Site B disk space reclamation |
-| 9 | `worm-adversarial-chaos` | `worm-adversarial-chaos-checker` | S3 Object Lock immutability under chaos against forged replication headers, multipart overwrites, self-`CopyObject`, batch null-version deletes, and `PutObjectRetention` downgrades; 0 unauthorized mutations/deletes and intact retention/bytes |
-| 10 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: fresh cluster under `:slow-disk` + `:packet` write stalls and `.usage-cache.bin.bkp` corruption; `held_unverified_legacy == 0` and scanner completes cycles without `RetryBucket` stall |
-| 11 | `replacement-heal-delete` | `replacement-heal-delete-checker` | `#9918`: blank-drive auto-replacement heal on 4x4 erasure cluster with concurrent live `DeleteObject` operations; `storageinfo` settles with zero `healing: true` or `unrecoverable` drives, bit-exact survivors, and 404 deleted keys |
+| 2 | `rolling-upgrade-cas` (`--suite upgrade`, `--suite cert`) | `rolling-upgrade-cas-checker` | `backlog#3491`, `backlog#3489`: 1-by-1 mixed-version rolling upgrade (`--upgrade-from-binary` -> `--local-binary`) under continuous conditional CAS and versioned read/write traffic; 0 CAS linearizability regressions, 0 HTTP 500 `InternalError` spikes on mixed-version RPC, full cluster target-version convergence, and post-upgrade `/v3/scanner/status` + `/v3/datausageinfo` valid state guard (never deadlocked `Unknown`) |
+| 3 | `conditional-cas` (`--suite cert`) | `conditional-cas-checker` | `backlog#3491` (Data-Lake / Apache Iceberg atomic commit linearizability): concurrent `If-None-Match: *` genesis race + monotonic `If-Match: "<etag>"` CAS transitions (`v0 -> v1 -> v2 ...`) under `partition`, `asymmetric-partition`, `pause`, `kill`; at most 1 genesis winner per table, zero forked dual CAS winners on the same parent ETag/seq, gap-free lineage with zero lost updates, byte-exact SHA-256 on every committed snapshot across all surviving endpoints, and anti-vacuous minimum CAS transition guard |
+| 4 | `repl-delete-marker-chaos` (`--suite cert`) | `repl-delete-marker-checker` | `backlog#3478`, `backlog#3485`: multi-pool / dual-site replication with concurrent versioned PUTs, DeleteMarkers, and unversioned read-proxy GETs under chaos; zero stale-version resurrection past an acknowledged source DeleteMarker (`#3478`), zero sustained HTTP 503 read lock wedges during replication status write-back (`#3485`), zero orphan locks, and post-heal target DeleteMarker convergence |
+| 5 | `cross-pool-lock-and-dual-commit` | `cross-pool-lock-and-dual-commit-checker` | `#9081`, multi-pool (`--pools 2`): concurrent cross-pool PUT, `If-Match` Multipart Complete, and WORM + Rebalance under partitions/kills; 0 orphan WRITE/READ locks in `/rustfs/admin/v3/top/locks` and 0 duplicate `(key, version-id)` entries across pools |
+| 6 | `ec1-rejoin-and-double-fault` | `ec1-rejoin-and-double-fault-checker` | `#9480`, `#8953`, `#9474`, `#9815`: `3x1` degraded non-existent `DELETE` never returns 500, `/minio/health/cluster` returns 200 during 1-node loss, stale `pool.bin` rejoin + second drive replacement recovery, bit-exact post-heal readback |
+| 7 | `donor-shard-provenance` | `donor-shard-provenance-checker` | Equal-length (>=256 KiB) non-inline target/donor `part.1` swap at identical coding index; `GetObject` never returns HTTP 200 with donor bytes and deep heal (`scanMode=2`) never marks swapped shards `verified_healthy` without repairing them |
+| 8 | `quota-v2-sharded-chaos` | `quota-v2-sharded-chaos-checker` | `#9807`: sharded v2 hard quota under high-concurrency PUT + `UploadPart` + trailing-slash keys + deletes; 0 false `QuotaExceeded` when live committed bytes < 50% of limit and 0 over-quota writes admitted |
+| 9 | `slow-lock-rpc-h2-chaos` | `slow-lock-rpc-h2-chaos-checker` | `#7962`, `#9811`, `#8843`. Concurrent 4 KiB PUTs, exact seeded-object listings, and 16 MiB streaming GETs. With `:slow-lock-peer`, checks for 0 `ENHANCE_YOUR_CALM` GOAWAY and stalled internode bodies, bounded lock timeouts, and quorum progress. With `:crash-all`, requires a successful workload PUT and exact LIST after a witnessed full restart and before the next crash. With `:crash-all` alone, waits for each restarted node's `/health/ready` within the existing readiness budget, then requires its first signed LIST to succeed. |
+| 10 | `s3-tables-rename-chaos` | `s3-tables-rename-chaos-checker` | `#9421`, `#8993`: concurrent cross-namespace `RenameTable` + snapshot commits under kills; clean restart recovery without permanent 503 `active_rename_id` wedge and matching cross-node catalog metadata |
+| 11 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) + force-delete under WAN faults; 0 `ServiceUnavailable` batch failures, identical `ListObjectVersions` on Site A & Site B, and Site B disk space reclamation |
+| 12 | `worm-adversarial-chaos` | `worm-adversarial-chaos-checker` | S3 Object Lock immutability under chaos against forged replication headers, multipart overwrites, self-`CopyObject`, batch null-version deletes, and `PutObjectRetention` downgrades; 0 unauthorized mutations/deletes and intact retention/bytes |
+| 13 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: fresh cluster under write stalls and `.usage-cache.bin.bkp` corruption. Use non-inline writes with shard-integrity witnesses disabled to exercise held legacy replay. After recovery, pick a held key, acknowledge its delete, require HEAD 404 through every peer, and query each witnessed ID on its owner once active replay is idle. Check scanner progress independently. |
+| 14 | `bulk-delete-windowed-s3c1307` | `bulk-delete-windowed-s3c1307-checker` | `#9707`, `#9893`, `#9892-B4`: windowed 32-key & 128-key `DeleteObjects` across `Enabled`, `Suspended`, WORM, and multi-pool buckets under concurrent overlapping PUTs, conditional duplicate pairs, degraded WORM isolation, restart reconciliation, and `/top/locks` leak checks |
 
 For the #9811 restart case on provisioned hostname-based nodes, run `lein run test --topology 4x4 --workload slow-lock-rpc-h2-chaos --faults crash-all --time-limit 90 --nemesis-interval 20`. The continuous S3 workload exercises the cluster as it comes back. DNS lookups use the deployment resolver.
+
+## Issue-Specific Regression Checkers
+
+| Checker | Upstream Issue | Verified Invariants |
+|---|---|---|
+| `delete-legacy-ambiguous-mrf-checker` | `#9669` | When a finished delete transaction (`TxA` `CommitFinished`, 0/N `xl.meta`) coexists with a separate unjournaled legacy backup (`TxB` `LegacyAmbiguous`, `xl.meta.bkp` on 1/N drives): preserves the ambiguous backup and `TxA` receipts, parks MRF partial-write responsibility in `status="blocked_delete_legacy_ambiguous"` with full identity (bucket, object, incarnation, pool, set), rejects risk acceptance, keeps `failed_tasks <= 1` (no infinite re-admission), emits deduplicated keyed `heal_storage_repair_op` (`result="failed"`) and scheduler `state="blocked_delete_legacy_ambiguous"` (bucket/object/version_id), and clears the responsibility after operator residue resolution and `recheck`. |
 
 ## Live fixtures
 

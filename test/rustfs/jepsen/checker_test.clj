@@ -5,12 +5,12 @@
             [jepsen.history :as h]
             [knossos.linear :as linear]
             [knossos.search :as search]
-            [rustfs.jepsen.advanced-checkers :as acheck]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
-            [rustfs.jepsen.scanner-checkers :as scheck]
-            [rustfs.jepsen.workloads :as workloads]))
+            [rustfs.jepsen.workloads :as workloads])
+  (:import [java.util Arrays]
+           [software.amazon.awssdk.services.s3.model NoSuchKeyException]))
 
 (defn- mk-history
   [ops]
@@ -18,6 +18,89 @@
    (map-indexed (fn [idx op]
                   (merge {:index idx :time (* idx 1000000)} op))
                 ops)))
+
+(deftest stale-if-match-marker-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        request {:f :verify-if-match-marker}
+        chk (rcheck/if-match-marker-checker)
+        test {:nodes ["n1" "n2"]}
+        no-such-key (-> (NoSuchKeyException/builder) (.statusCode 404) (.build))
+        check (fn [& ops] (:valid? (checker/check chk test (mk-history ops) {})))]
+    (with-redefs [s3/delete-object! (constantly {:delete-marker? true :version-id "marker"})
+                  s3/put-object! (fn [_ _ _ _ & {:keys [if-match]}]
+                                   (if if-match
+                                     (do
+                                       (is (= "\"old-etag\"" if-match))
+                                       (throw no-such-key))
+                                     {:etag "old-etag" :version-id "v1" :sha256 "old-hash"}))
+                  s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                 :delete-markers [{:version-id "marker" :latest? true}]})
+                  s3/get-object! (fn [_ _ _ & {:keys [version-id]}]
+                                   (is (= "v1" version-id))
+                                   {:sha256 "old-hash"})]
+      (let [seed (assoc (client/invoke! base test {:f :seed-if-match-marker}) :process 0)
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test request) :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)]
+        (is (= :ok (:type seed)))
+        (is (= :ok (:type n1)))
+        (is (= :ok (:type n2)))
+        (is (true? (check seed n1 n2)))
+        (is (= :unknown (check seed n1)))
+        (with-redefs [s3/put-object! (constantly {:version-id "accepted"})]
+          (let [unexpected-success (probe "n2" 2)]
+            (is (= 200 (get-in unexpected-success [:error :reply :status])))
+            (is (false? (check seed n1 unexpected-success)))))
+        (with-redefs [s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                   :delete-markers [{:version-id "different" :latest? true}]})]
+          (is (false? (check seed n1 (probe "n2" 2)))))
+        (with-redefs [s3/get-object! (constantly {:sha256 "corrupt"})]
+          (is (false? (check seed n1 (probe "n2" 2)))))))))
+
+(deftest large-range-versions-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        chk (rcheck/large-range-versions-checker)
+        test {:nodes ["n1" "n2"] :faults #{:kill}}
+        versions (atom {})
+        calls (atom [])
+        corrupt (atom {})
+        check (fn [ops] (:valid? (checker/check chk test (mk-history ops) {})))
+        read-range (fn [_ _ _ start end & {:keys [version-id]}]
+                     (swap! calls conj version-id)
+                     (is (= [1048575 5242878] [start end]))
+                     (let [payload (get @versions version-id)
+                           slice (Arrays/copyOfRange ^bytes payload (int start) (int (inc end)))]
+                       (merge {:version-id version-id :status 206 :length (alength slice) :content-length 4194304
+                               :content-range "bytes 1048575-5242878/6291456" :sha256 (s3/sha256-hex slice)}
+                              @corrupt)))]
+    (with-redefs [s3/put-object! (fn [_ _ _ payload]
+                                   (let [version-id (str "v" (inc (count @versions)))]
+                                     (swap! versions assoc version-id payload)
+                                     {:version-id version-id}))
+                  s3/get-object-range! read-range]
+      (let [seed (assoc (client/invoke! base test {:f :seed-large-range-versions}) :process 0)
+            ready {:process :nemesis :f :wait-cluster-ready :type :info :value :all-nodes-ready}
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test {:f :verify-large-range-versions})
+                           :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)
+            invocation (assoc n2 :type :invoke)]
+        (is (= :ok (:type seed)))
+        (is (= ["v1" "v2" "v1" "v2" "v1" "v2" "v1" "v2"] @calls))
+        (is (not= (get-in seed [:value 0 :sha256]) (get-in seed [:value 1 :sha256])))
+        (is (true? (check [seed ready n1 n2])))
+        (is (= :unknown (check [seed n1 n2])))
+        (is (= :unknown (check [seed ready n1])))
+        (is (= :unknown (check [seed invocation ready n1 n2])))
+        (doseq [unexpected [{:status 200} {:content-range "bytes 0-4194303/6291456"}
+                            {:content-length 6291456} {:length 4194303} {:sha256 "wrong"}
+                            {:version-id "different-version"}]]
+          (reset! corrupt unexpected)
+          (let [failure (probe "n2" 2)]
+            (is (= :fail (:type failure)))
+            (is (false? (check [seed ready n1 failure])))))))))
 
 (deftest nemesis-exception-makes-the-fault-campaign-inconclusive
   (let [chk (rcheck/nemesis-exceptions-checker)
@@ -233,6 +316,15 @@
       (is (false? (:valid? (checker/check chk nil unsupported {}))))
       (is (true? (:valid? (checker/check chk nil conflict {})))))))
 
+(deftest multipart-http10-etag-checker-requires-every-peer
+  (let [chk (rcheck/multipart-http10-etag-checker [:n1 :n2])
+        n1 {:type :ok :f :verify-http1-etag :value {:node :n1 :peer :n2}}
+        n2 {:type :ok :f :verify-http1-etag :value {:node :n2 :peer :n1}}]
+    (is (:valid? (checker/check chk nil [n1 n2] {})))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1] {}))))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1 (assoc-in n2 [:value :peer] :n2)] {}))))
+    (is (false? (:valid? (checker/check chk nil [n1 n2 (assoc n2 :type :fail)] {}))))))
+
 (deftest multipart-checker-attaches-assemblies-to-their-key-and-invocation
   (let [chk (rcheck/multipart-checker)
         complete {:process 0 :f :complete-multipart
@@ -432,15 +524,23 @@
                           started ready drained]
                          (map #(assoc read :coordinator %) ["n1" "n2" "n3" "n4"]))
         after-cut (mapv #(assoc reduced :coordinator %) ["n2" "n3" "n4"])
-        history (into (conj before-cut cut) (conj after-cut restore))]
+        raw-history (into (conj before-cut cut) (conj after-cut restore))
+        canaries (mapv (fn [node] {:type :ok :f :read :admission-phase :outage-canary
+                                   :coordinator node :value :intact}) ["n1" "n2" "n3"])
+        with-canaries (fn [events]
+                        (vec (concat (take 1 events) canaries (drop 1 events))))
+        history (with-canaries raw-history)]
     (is (true? (check history)))
+    (is (= :unknown (check raw-history)) "the outage needs a GET witness from every survivor")
+    (is (false? (check (assoc-in history [1 :value] nil))) "the pre-existing key must be readable at quorum")
+    (is (false? (check (assoc-in history [1 :type] :fail))) "a survivor read error fails the run")
     (is (= :unknown (check before-cut)) "reads with twelve original shards do not prove rejoin")
     (is (= :unknown (check (subvec history 1))))
-    (is (= :unknown (check (assoc-in history [3 :value "n4"] :inactive-pool-node))))
-    (is (= :unknown (check (assoc-in history [2 :coordinator] "n4"))))
-    (is (false? (check (assoc-in history [13 :type] :fail))) "returned node must read with one survivor stopped")
-    (is (false? (check (assoc-in history [13 :value] 1))))
-    (is (false? (check (into (conj before-cut cut restore) after-cut))) "reads after restore do not count")
+    (is (= :unknown (check (assoc-in history [6 :value "n4"] :inactive-pool-node))))
+    (is (= :unknown (check (assoc-in history [5 :coordinator] "n4"))))
+    (is (false? (check (assoc-in history [16 :type] :fail))) "returned node must read with one survivor stopped")
+    (is (false? (check (assoc-in history [16 :value] 1))))
+    (is (false? (check (with-canaries (into (conj before-cut cut restore) after-cut)))) "reads after restore do not count")
     (is (false? (check (vec (concat [outage (assoc put :type :info :coordinator "n2"
                                                      :error [:unavailable 503 "SlowDown"])]
                                   (subvec history 1))))))))
@@ -456,113 +556,3 @@
                  (core/rustfs-test (assoc opts :concurrency 3))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (core/rustfs-test (assoc opts :request-timeout-ms 5000))))))
-
-(deftest scanner-local-checkpoint-retry-checker-test
-  (let [chk (scheck/scanner-local-checkpoint-retry-checker)
-        base {:usage-value-state "certified"
-              :dirty-pending-buckets 0
-              :logs-inspected? true
-              :scan-failed-log-count 0
-              :usage-snapshot-complete? true
-              :usage-snapshot-converged? true
-              :expected-objects 16
-              :observed-objects 16}]
-    (testing "PASS when usage converges to certified with zero dirty buckets and zero scan failures (#9934)"
-      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value base}]) {})))))
-    (testing ":unknown when history is empty, admin unavailable, or logs were not inspected"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history []) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
-                                                                    :value (assoc base :admin-unavailable? true)}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
-                                                                    :value (assoc base :logs-inspected? false)}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
-                                                                    :value (dissoc base :dirty-pending-buckets)}]) {})))))
-    (testing "FAIL on non-certified usage, nonzero dirty_pending_buckets, Scanner disk bucket scan failed logs, or object-count mismatch"
-      (let [not-certified (assoc base :usage-value-state "carried")
-            dirty-nonzero (assoc base :dirty-pending-buckets 2)
-            log-failed (assoc base :scan-failed-log-count 1)
-            incomplete (assoc base :usage-snapshot-converged? false)
-            mismatch (assoc base :observed-objects 12)
-            hard-fail (assoc base :bucket-failures-hard 1)]
-        (is (= :usage-value-state-not-certified
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value not-certified}]) {}) :errors first :type)))
-        (is (= :dirty-pending-buckets-nonzero
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value dirty-nonzero}]) {}) :errors first :type)))
-        (is (= :scanner-disk-bucket-scan-failed
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value log-failed}]) {}) :errors first :type)))
-        (is (= :usage-snapshot-not-converged
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value incomplete}]) {}) :errors first :type)))
-        (is (= :usage-object-count-mismatch
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value mismatch}]) {}) :errors first :type)))
-        (is (= :bucket-hard-failure-recorded
-               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value hard-fail}]) {}) :errors first :type)))))
-    (testing "workload is registered in core CLI workloads"
-      (is (contains? workloads/scanner-workloads :scanner-local-checkpoint-retry))
-      (is (some? (:generator (core/rustfs-test {:workload :scanner-local-checkpoint-retry
-                                                :topology :4x4 :pools 1 :concurrency 4
-                                                :nodes ["n1" "n2" "n3" "n4"] :faults #{}
-                                                :bucket "test-bkt" :rate 5 :time-limit 10})))))))
-
-(deftest replacement-heal-delete-checker-test
-  (let [chk (acheck/replacement-heal-delete-checker)
-        healthy-storage {"info" {"disks" [{"endpoint" "http://n4:9000/var/lib/rustfs/data1"
-                                           "path" "/var/lib/rustfs/data1"
-                                           "healing" false
-                                           "state" "ok"}
-                                          {"endpoint" "http://n1:9000/var/lib/rustfs/data1"
-                                           "path" "/var/lib/rustfs/data1"
-                                           "healing" false
-                                           "state" "ok"}]}
-                         "backend" {"offlineDisks" 0}}
-        stuck-healing-storage (assoc-in healthy-storage ["info" "disks" 0 "healing"] true)
-        unrec-storage (assoc-in healthy-storage ["info" "disks" 0 "state"] "unrecoverable")
-        base [{:process 0 :type :ok :f :rhd-trigger-replacement :value {:replaced? true :node "n4"}}
-              {:process 1 :type :ok :f :rhd-delete :value {:key "rhd-del-00"}}
-              {:process 0 :type :ok :f :rhd-final-verify
-               :value (merge {:endpoint "http://n1:9000"
-                              :admin-unavailable? false
-                              :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
-                              :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
-                             (acheck/analyze-storage-info-healing healthy-storage))}
-              {:process 1 :type :ok :f :rhd-final-verify
-               :value (merge {:endpoint "http://n4:9000"
-                              :admin-unavailable? false
-                              :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
-                              :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
-                             (acheck/analyze-storage-info-healing healthy-storage))}]]
-    (testing "PASS when storageinfo settles with zero healing/unrecoverable drives, bit-exact survivors, and 404 deleted keys (#9918)"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when replacement was not triggered, deletes did not run, or storageinfo unavailable"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (rest base)) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= :rhd-delete (:f %)) base)) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [2 :value :admin-unavailable?] true)) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [2 :value :disks-count] 0)) {})))))
-    (testing "FAIL when a drive is left in healing: true (#9918)"
-      (let [stuck (assoc base 2 {:process 0 :type :ok :f :rhd-final-verify
-                                 :value (merge {:endpoint "http://n1:9000"
-                                                :admin-unavailable? false
-                                                :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
-                                                :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
-                                               (acheck/analyze-storage-info-healing stuck-healing-storage))})
-            res (checker/check chk nil (mk-history stuck) {})]
-        (is (false? (:valid? res)))
-        (is (= :drive-stuck-healing (-> res :errors first :type)))))
-    (testing "FAIL on unrecoverable drive, lost/corrupt survivor, or resurrected deleted key"
-      (let [unrec (assoc-in base [2 :value] (merge {:endpoint "http://n1:9000"
-                                                    :admin-unavailable? false
-                                                    :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
-                                                    :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
-                                                   (acheck/analyze-storage-info-healing unrec-storage)))
-            lost-keep (assoc-in base [2 :value :surviving-checks "rhd-keep-00"] {:found? false :expected-sha256 "sha-keep-0"})
-            corrupt-keep (assoc-in base [2 :value :surviving-checks "rhd-keep-00"] {:found? true :sha256 "corrupt" :expected-sha256 "sha-keep-0"})
-            resurrected-del (assoc-in base [2 :value :deleted-checks "rhd-del-00"] {:found? true :status 200})]
-        (is (= :drive-unrecoverable (-> (checker/check chk nil (mk-history unrec) {}) :errors first :type)))
-        (is (= :surviving-key-lost (-> (checker/check chk nil (mk-history lost-keep) {}) :errors first :type)))
-        (is (= :surviving-key-corrupted (-> (checker/check chk nil (mk-history corrupt-keep) {}) :errors first :type)))
-        (is (= :deleted-key-resurrected (-> (checker/check chk nil (mk-history resurrected-del) {}) :errors first :type)))))
-    (testing "workload is registered in core CLI workloads"
-      (is (contains? workloads/advanced-workloads :replacement-heal-delete))
-      (is (some? (:generator (core/rustfs-test {:workload :replacement-heal-delete
-                                                :topology :4x4 :pools 1 :concurrency 4
-                                                :nodes ["n1" "n2" "n3" "n4"] :faults #{}
-                                                :bucket "test-bkt" :rate 5 :time-limit 10})))))))

@@ -28,14 +28,15 @@
                     (reify HttpHandler
                       (handle [_ exchange]
                         (with-open [^HttpExchange exchange exchange]
-                          (let [request {:method (.getRequestMethod exchange)
+                          (let [req-body (with-open [body (.getRequestBody exchange)]
+                                           (String. (.readAllBytes body) StandardCharsets/UTF_8))
+                                request {:method (.getRequestMethod exchange)
                                          :query (.getQuery (.getRequestURI exchange))
+                                         :body req-body
                                          :headers (into {} (map (fn [[k v]] [(str/lower-case k) (vec v)])
-                                                                (.getRequestHeaders exchange)))}]
-                            (with-open [body (.getRequestBody exchange)]
-                              (.readAllBytes body))
-                            (let [attempt (count (swap! requests conj request))]
-                              (respond! exchange request attempt)))))))
+                                                                (.getRequestHeaders exchange)))}
+                                attempt (count (swap! requests conj request))]
+                            (respond! exchange request attempt))))))
     (.start server)
     (try
       (with-open [client (s3/make-client {:endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))
@@ -253,6 +254,18 @@
               :access-key "ak" :secret-key "sk"})
             (is (= "POST" (:method @captured)))
             (is (= "/rustfs/admin/v3/ilm/transition/run" (:path @captured)))
+            ;; Verify Admin v4 Console Bucket Settings batch permission query (#10673)
+            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]]
+              (let [checks (admin/bucket-settings-permission-checks "jepsen" cors-action)
+                    resp (admin/query-account-permissions!
+                          {:http http :endpoint ep :checks checks
+                           :access-key "ak" :secret-key "sk"})]
+                (is (= 200 (:status resp)))
+                (is (= "POST" (:method @captured)))
+                (is (= "/rustfs/admin/v4/account/permissions" (:path @captured)))
+                (is (str/includes? (:body @captured) (str "\"id\":\"3\",\"action\":\"" cors-action "\"")))
+                (is (str/includes? (:body @captured) "\"id\":\"6\",\"action\":\"admin:SetBucketQuota\""))
+                (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))))
             (finally
               (admin/close-http-client! http))))
         (finally
@@ -282,8 +295,21 @@
         (is (every? #(and (= "historical-1" (:version-id %)) (= "aws:kms" (:encryption %)) (= "key-1" (:kms-key-id %))) [p g r]))
         (is (= ["versionId=historical-1" "versionId=historical-1"] (mapv :query [get range-get])))
         (is (= ["bytes=1-2"] (get-in range-get [:headers "range"])))
+        (is (= 2 (:content-length r) (:length r)))
         (is (= [(s3/sha256-hex "abcd") (s3/sha256-hex "bc") 206 "bytes 1-2/4"]
                [(:sha256 g) (:sha256 r) (:status r) (:content-range r)]))))))
+
+(deftest encrypted-put-can-select-an-algorithm-without-naming-a-key
+  (with-s3-server
+    (fn [^HttpExchange exchange _ _] (.sendResponseHeaders exchange 200 -1))
+    (fn [client seen]
+      (s3/put-object! client "bucket" "s3" "abcd" :encryption "AES256")
+      (s3/put-object! client "bucket" "kms" "abcd" :encryption "aws:kms")
+      (is (= [[["AES256"] nil] [["aws:kms"] nil]]
+             (mapv (fn [{:keys [headers]}]
+                     ((juxt #(get % "x-amz-server-side-encryption")
+                            #(get % "x-amz-server-side-encryption-aws-kms-key-id")) headers))
+                   @seen))))))
 
 (deftest purge-and-delete-bucket-wire-test-bugs-15-and-18
   (testing "clean purge + DeleteBucket + absent HeadBucket succeeds"
@@ -623,3 +649,154 @@
           (finally
             (admin/close-http-client! http)
             (.stop server 0)))))))
+
+(deftest get-and-head-object-extract-tag-count-header
+  (testing "get-object! and head-object! parse x-amz-tagging-count when present and return nil when absent"
+    (with-s3-server
+      (fn [exchange {:keys [method]} attempt]
+        (let [^HttpExchange exchange exchange
+              headers (.getResponseHeaders exchange)
+              body (.getBytes "tagged-body" StandardCharsets/UTF_8)]
+          (.set headers "ETag" "\"etag-1\"")
+          (.set headers "x-amz-version-id" "v-tag-1")
+          (when (<= attempt 2)
+            (.set headers "x-amz-tagging-count" "3"))
+          (if (= "HEAD" method)
+            (do (.set headers "Content-Length" (str (alength body)))
+                (.sendResponseHeaders exchange 200 -1))
+            (do (.sendResponseHeaders exchange 200 (alength body))
+                (with-open [out (.getResponseBody exchange)]
+                  (.write out body))))))
+      (fn [client _]
+        (let [g1 (s3/get-object! client "bucket" "tagged-k" :version-id "v-tag-1")
+              h1 (s3/head-object! client "bucket" "tagged-k" :version-id "v-tag-1")
+              g2 (s3/get-object! client "bucket" "untagged-k")
+              h2 (s3/head-object! client "bucket" "untagged-k")]
+          (is (= 3 (:tag-count g1)))
+          (is (= 3 (:tag-count h1)))
+          (is (nil? (:tag-count g2)))
+          (is (nil? (:tag-count h2))))))))
+
+(deftest set-bucket-versioning-supports-enabled-and-suspended
+  (testing "set-bucket-versioning! sends Enabled and Suspended XML payloads and rejects invalid statuses"
+    (with-s3-server
+      (fn [exchange _ _]
+        (xml-response! exchange 200 ""))
+      (fn [client requests]
+        (is (= :ok (s3/set-bucket-versioning! client "ver-bkt" :enabled)))
+        (is (= :ok (s3/set-bucket-versioning! client "ver-bkt" :suspended)))
+        (let [[r1 r2] @requests]
+          (is (= "PUT" (:method r1)))
+          (is (= "versioning" (:query r1)))
+          (is (str/includes? (:body r1) "<Status>Enabled</Status>"))
+          (is (= "PUT" (:method r2)))
+          (is (= "versioning" (:query r2)))
+          (is (str/includes? (:body r2) "<Status>Suspended</Status>")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported bucket versioning status"
+                              (s3/set-bucket-versioning! client "ver-bkt" :invalid)))))))
+
+(deftest delete-objects-wire-preconditions-and-timeout-override
+  (testing "delete-objects! serializes per-row If-Match ETag, LastModifiedTime, Size and parses per-row Deleted/Error"
+    (with-s3-server
+      (fn [exchange _ _]
+        (xml-response!
+         exchange 200
+         (str "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+              "<Deleted><Key>k-cond</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>dm-1</DeleteMarkerVersionId></Deleted>"
+              "<Error><Key>k-cond</Key><Code>PreconditionFailed</Code><Message>ETag mismatch</Message></Error>"
+              "</DeleteResult>")))
+      (fn [client requests]
+        (let [mtime (Instant/parse "2026-12-01T10:15:30Z")
+              res (s3/delete-objects!
+                   client "cond-bkt"
+                   [{:key "k-cond"
+                     :if-match "\"valid-etag\""
+                     :if-match-last-modified-time mtime
+                     :if-match-size 4096}
+                    {:key "k-cond"
+                     :if-match "\"stale-etag\""}]
+                   :timeout-ms 10000)
+              req (first @requests)]
+          (is (= "POST" (:method req)))
+          (is (= "delete" (:query req)))
+          (is (str/includes? (:body req) "<ETag>&quot;valid-etag&quot;</ETag>"))
+          (is (str/includes? (:body req) "<ETag>&quot;stale-etag&quot;</ETag>"))
+          (is (str/includes? (:body req) "<LastModifiedTime>"))
+          (is (str/includes? (:body req) "<Size>4096</Size>"))
+          (is (= [{:key "k-cond" :version-id nil :delete-marker? true :delete-marker-version-id "dm-1"}]
+                 (:deleted res)))
+          (is (= [{:key "k-cond" :version-id nil :code "PreconditionFailed" :message "ETag mismatch"}]
+                 (:errors res)))))))
+
+  (testing "delete-objects! honors per-call :timeout-ms override"
+    (with-s3-server
+      (fn [exchange _ _]
+        (Thread/sleep 700)
+        (xml-response! exchange 200 "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
+      (fn [client _]
+        (is (thrown? SdkClientException
+                     (s3/delete-objects! client "slow-bkt" [{:key "slow-k"}] :timeout-ms 150)))))))
+
+(deftest post-object-sigv4-policy-lifetime-wire-test
+  (testing "build-sigv4-post-form signs against signed-at UTC day across midnight and submits over HTTP (#10856)"
+    (let [signed-at (Instant/parse "2026-12-22T23:50:00Z")
+          expires-at (Instant/parse "2026-12-23T05:50:00Z")
+          form (s3/build-sigv4-post-form
+                {:bucket "skew-bkt"
+                 :key "logs/aged.log"
+                 :payload "aged-post-body"
+                 :access-key "ak-test"
+                 :secret-key "sk-test"
+                 :region "us-east-1"
+                 :signed-at signed-at
+                 :expires-at expires-at
+                 :success-action-status 204})]
+      (is (= "20261222T235000Z" (:amz-date form)))
+      (is (= "20261222" (:date-stamp form)))
+      (is (= "ak-test/20261222/us-east-1/s3/aws4_request" (:credential form)))
+      (is (str/includes? (:policy-json form) "\"expiration\":\"2026-12-23T05:50:00Z\""))
+      (is (str/includes? (:policy-json form) "{\"x-amz-date\":\"20261222T235000Z\"}"))
+      (is (= 64 (count (:signature form)))))
+    (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+          captured (atom nil)]
+      (.createContext srv "/"
+                      (reify HttpHandler
+                        (handle [_ exch]
+                          (let [body-str (String. (.readAllBytes (.getRequestBody exch)) StandardCharsets/UTF_8)
+                                ctype (.getFirst (.getRequestHeaders exch) "Content-Type")
+                                path (.getRawPath (.getRequestURI exch))]
+                            (reset! captured {:method (.getRequestMethod exch)
+                                              :path path
+                                              :content-type ctype
+                                              :body body-str})
+                            (if (str/includes? body-str "logs/future.log")
+                              (xml-response! exch 403 "<Error><Code>RequestTimeTooSkewed</Code></Error>")
+                              (do (.sendResponseHeaders exch 204 -1)
+                                  (.close exch)))))))
+      (.start srv)
+      (try
+        (let [http (admin/make-http-client 2000)
+              ep (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+              now (Instant/now)]
+          (try
+            (let [aged (s3/post-object-form!
+                        {:http http :endpoint ep :bucket "skew-bkt" :key "logs/aged.log"
+                         :payload "aged-ok" :access-key "ak" :secret-key "sk"
+                         :signed-at (.minusSeconds now 3600)
+                         :expires-at (.plusSeconds now 18000)})]
+              (is (= 204 (:status aged)))
+              (is (= "POST" (:method @captured)))
+              (is (= "/skew-bkt" (:path @captured)))
+              (is (str/starts-with? (str (:content-type @captured)) "multipart/form-data; boundary="))
+              (is (str/includes? (:body @captured) "aged-ok")))
+            (let [future-resp (s3/post-object-form!
+                               {:http http :endpoint ep :bucket "skew-bkt" :key "logs/future.log"
+                                :payload "future-bad" :access-key "ak" :secret-key "sk"
+                                :signed-at (.plusSeconds now 1200)
+                                :expires-at (.plusSeconds now 7200)})]
+              (is (= 403 (:status future-resp)))
+              (is (= "RequestTimeTooSkewed" (:error-code future-resp))))
+            (finally
+              (admin/close-http-client! http))))
+        (finally
+          (.stop srv 0))))))

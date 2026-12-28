@@ -6,10 +6,46 @@
             [jepsen.generator :as gen]
             [jepsen.generator.test :as gtest]
             [jepsen.nemesis :as nemesis]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
+
+(deftest restart-all-probes-each-ready-node-once
+  (let [events (atom [])
+        nodes ["n1" "n2"]
+        test {:nodes nodes :topology :3x2 :workload :slow-lock-rpc-h2-chaos
+              :faults #{:crash-all} :bucket "test-bucket"
+              :db (reify db/Kill
+                    (kill! [_ _ _] :killed)
+                    (start! [_ _ node] (swap! events conj [:start node]) :started))}]
+    (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                  admin/make-http-client (constantly nil)
+                  admin/admin-request! (fn [{:keys [endpoint path]}]
+                                         (swap! events conj [path endpoint])
+                                         {:status 200})
+                  s3/make-client :endpoint
+                  s3/close-client! (constantly nil)
+                  s3/list-objects! (fn [endpoint bucket & _]
+                                     (swap! events conj [:list endpoint bucket])
+                                     (when (= "http://n2:9000" endpoint)
+                                       (throw (ex-info "unavailable" {}))))
+                  s3/classify-exception (constantly {:status 503 :code "ServiceUnavailable"})]
+      (let [res (nemesis/invoke! (rnem/crash-all-nemesis) test {:f :restart-all})]
+        (is (= {"n1" :started "n2" :started} (:value res)))
+        (is (= :ok (get-in res [:node-readiness "n1" :list])))
+        (is (= {:status 503 :code "ServiceUnavailable"} (get-in res [:node-readiness "n2" :error])))
+        (is (= [[:start "n1"] [:start "n2"]
+                ["/health/ready" "http://n1:9000"] [:list "http://n1:9000" "test-bucket"]
+                ["/health/ready" "http://n2:9000"] [:list "http://n2:9000" "test-bucket"]]
+               @events)))
+      (reset! events [])
+      (let [mixed (update test :faults conj :slow-lock-peer)
+            res (nemesis/invoke! (rnem/crash-all-nemesis) mixed {:f :restart-all})]
+        (is (nil? (:node-readiness res)))
+        (is (= [[:start "n1"] [:start "n2"]] @events))))))
 
 (deftest only-requested-faults-are-installed
   (let [opts {:db (rdb/db) :nodes ["n1" "n2" "n3"]}]
@@ -122,6 +158,49 @@
       (c/su (rdb/start-node! test "n1"))
       (is (= rdb/daemon-user (first @launch)))
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
+
+(deftest expansion-checks-mounted-candidate-on-every-setup
+  (let [calls (atom [])
+        mounted (atom true)
+        digest (atom "pinned")
+        test {:local-binary "/fixture/rustfs" :expansion-gate? true :candidate-sha256 "pinned"}]
+    (with-redefs [c/upload (fn [source target] (swap! calls conj [:upload source target]))
+                  c/exec (fn [cmd & _]
+                           (swap! calls conj cmd)
+                           (case cmd
+                             :mountpoint (if @mounted "mounted" "upload")
+                             :sha256sum (str @digest "  " rdb/binary-path)
+                             :test nil
+                             :chmod nil))]
+      (rdb/install-release! test)
+      (is (= [:mountpoint :sha256sum :test] @calls))
+      (reset! calls [])
+      (reset! digest "changed")
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SHA-256" (rdb/install-release! test)))
+      (is (= [:mountpoint :sha256sum] @calls))
+      (reset! calls [])
+      (reset! digest "pinned")
+      (reset! mounted false)
+      (rdb/install-release! test)
+      (is (= [:mountpoint [:upload "/fixture/rustfs" rdb/binary-path] :sha256sum :chmod] @calls))
+      (reset! calls [])
+      (rdb/install-release! (dissoc test :candidate-sha256))
+      (is (= [[:upload "/fixture/rustfs" rdb/binary-path] :chmod] @calls)))))
+
+(deftest expansion-restart-matches-rustfs-after-shell-exec
+  (let [test {:nodes ["n1" "n2"] :topology :2x2 :s3-port 9000 :expansion-gate? true}
+        launch (atom nil)]
+    ;; Capture the real start-stop-daemon arguments produced by Jepsen.
+    (with-redefs [rdb/write-credentials! (constantly nil)
+                  rdb/data-device-ids! (constantly ["1" "2"])
+                  c/exec (fn [& [_ command args]]
+                           (when (= :start-stop-daemon command)
+                             (reset! launch args)))]
+      (is (= :started (db/start! (rdb/db) test "n1")))
+      (let [options (set (partition 2 1 (flatten @launch)))]
+        (is (contains? options [:--pidfile rdb/pid-file]))
+        (is (contains? options [:--exec rdb/binary-path]))
+        (is (contains? options [:--startas "/bin/sh"]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
   (testing "supported-faults includes all 20 fault injectors"
