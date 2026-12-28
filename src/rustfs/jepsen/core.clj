@@ -215,6 +215,9 @@
    [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
     :default false]
 
+   [nil "--verify-degraded-empty-list-parts" "Require at least one successful degraded empty ListParts observation under tolerated node or drive faults."
+    :default false]
+
    [nil "--scanner-usage-wait-sec SEC" "Override the 30-second scanner usage warmup, recovery and final certificate deadlines."
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
