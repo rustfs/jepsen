@@ -408,83 +408,65 @@
 ;; ---------------------------------------------------------------------------
 
 (defn donor-shard-provenance-checker
-  "Verifies shard-level object provenance under equal-length intact donor `part.1`
-  substitution (`:donor-shard-swap`):
-    1. `GetObject` NEVER returns HTTP 200 with donor SHA-256 (or any corrupted digest).
-    2. Deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode=2`) NEVER marks
-       a swapped shard `verified_healthy` without repairing it.
-    3. Every swapped object either repairs cleanly to original target SHA-256 or
-       fails closed when > parity shards are swapped."
+  "Require an actual substitution, a read of that target before deep heal,
+  independent disk evidence and a successful final read from every endpoint."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [pairs (reduce (fn [acc op]
-                            (let [{:keys [target-key target-sha256 donor-key donor-sha256]} (:value op)]
-                              (if (and target-key target-sha256 donor-sha256)
-                                (assoc acc target-key {:target-sha256 target-sha256
-                                                       :donor-key donor-key
-                                                       :donor-sha256 donor-sha256})
-                                acc)))
-                          {}
-                          (ok-ops history :seed-target-donor-pair))
-            swap-ops (filter #(and (= :nemesis (:process %))
-                                   (= :swap-donor-shard (:f %))
-                                   (= :info (:type %))
-                                   (true? (get-in % [:value :swapped?])))
-                             history)
+    (check [_ test history _opts]
+      (let [pairs (into {} (map (fn [{:keys [value]}] [(:target-key value) value]))
+                        (ok-ops history :seed-target-donor-pair))
             gets (ok-ops history :provenance-get)
-            heals (ok-ops history :provenance-deep-heal)
-            swap-observed? (or (seq swap-ops)
-                               (some #(true? (get-in % [:value :swap-observed?])) heals))
-            get-errors
-            (for [op gets
-                  :let [{:keys [key status found? sha256 matches-donor?]} (:value op)
-                        pair (get pairs key)
-                        target-sha (:target-sha256 pair)
-                        donor-sha (:donor-sha256 pair)
-                        status-200? (or (nil? status) (= 200 status))
-                        err (cond
-                              (and found? status-200?
-                                   (or matches-donor? (and donor-sha (= sha256 donor-sha))))
-                              {:type :donor-shard-bytes-served-as-200
-                               :key key :donor-sha256 donor-sha :actual-sha256 sha256 :index (:index op)}
-
-                              (and found? status-200? target-sha (not= sha256 target-sha))
-                              {:type :provenance-get-corrupt-200
-                               :key key :expected target-sha :actual sha256 :index (:index op)})]
-                  :when err]
-              err)
-            heal-errors
-            (for [op heals
-                  :let [{:keys [marked-verified-healthy-unrepaired?
-                                donor-bytes-returned?
-                                repaired-or-rejected?]} (:value op)]
-                  err (cond-> []
-                        (true? marked-verified-healthy-unrepaired?)
-                        (conj {:type :deep-heal-false-verified-healthy-on-swapped-shard
-                               :index (:index op)})
-
-                        (true? donor-bytes-returned?)
-                        (conj {:type :donor-shard-bytes-served-as-200
-                               :index (:index op)})
-
-                        (false? repaired-or-rejected?)
-                        (conj {:type :swapped-shard-unrepaired-after-deep-heal
-                               :index (:index op)}))]
-              err)
-            errors (vec (concat get-errors heal-errors))]
+            heal (last (ok-ops history :provenance-deep-heal))
+            {:keys [key swap-details during heal-complete? heal-status heal-summary
+                    physical-shard-check]} (:value heal)
+            {:keys [target-key donor-key target-sha256]} (get pairs key)
+            {:keys [target-part donor-part node target-shard-sha256 donor-shard-sha256]} swap-details
+            current (:current-shard-sha256 physical-shard-check)
+            swapped? (and (true? (:swapped? swap-details)) target-key donor-key
+                          (some #{node} (:nodes test))
+                          (str/includes? (str target-part) (str "/" target-key "/"))
+                          (str/includes? (str donor-part) (str "/" donor-key "/"))
+                          (not (str/blank? target-shard-sha256)) (not (str/blank? donor-shard-sha256))
+                          (not= target-shard-sha256 donor-shard-sha256))
+            checked? (and swapped? (true? (:physical-shard-checked? physical-shard-check))
+                          (= node (:node physical-shard-check)) (= target-part (:target-part physical-shard-check))
+                          (= target-shard-sha256 (:original-target-shard-sha256 physical-shard-check))
+                          (= donor-shard-sha256 (:donor-shard-sha256 physical-shard-check))
+                          (not (str/blank? current)))
+            complete? (and (true? heal-complete?) (number? heal-status) (<= 200 heal-status 299))
+            after (when heal (next (drop-while #(not= heal %) history)))
+            finals (map :value (ok-ops after :provenance-final-get))
+            endpoints (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+            errors (vec
+                    (concat
+                     (for [{:keys [key sha256]} (concat (map :value gets) [(assoc during :key key)] finals)
+                           :let [pair (pairs key)]
+                           :when (and pair sha256 (not= (:target-sha256 pair) sha256))]
+                       {:type (if (= (:donor-sha256 pair) sha256)
+                                :donor-shard-bytes-served-as-200 :provenance-get-corrupt-200)
+                        :key key :actual sha256})
+                     (when (and complete? checked? (not= current target-shard-sha256))
+                       (cond-> [{:type (if (= current donor-shard-sha256)
+                                         :swapped-shard-still-contains-donor-bytes
+                                         :swapped-shard-not-physically-repaired)
+                                 :details physical-shard-check}]
+                         (= "verified_healthy" heal-summary)
+                         (conj {:type :deep-heal-false-verified-healthy-on-swapped-shard})))
+                     (for [f finals :when (and (= key (:key f)) (false? (:found? f)))]
+                       {:type :provenance-target-missing :endpoint (:endpoint f) :key key})))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? pairs)
-                       (not swap-observed?)
-                       (empty? gets)
-                       (empty? heals)) :unknown
-                   :else true)
-         :seeded-pairs (count pairs)
-         :swap-observed? (boolean swap-observed?)
-         :provenance-gets (count gets)
-         :deep-heal-checks (count heals)
-         :errors errors}))))
+                   (and checked? complete? (seq gets) (seq endpoints) (seq target-sha256)
+                        (or (and (= 200 (:status during)) (= target-sha256 (:sha256 during)))
+                            (#{404 409 500 503} (:status during)))
+                        (= (frequencies endpoints) (frequencies (map :endpoint finals)))
+                        (every? #(and (= key (:key %)) (true? (:found? %))
+                                      (= target-sha256 (:sha256 %))) finals)) true
+                   :else :unknown)
+         :seeded-pairs (count pairs) :swap-observed? (boolean swapped?)
+         :physical-shard-verified? (boolean (and checked? (= current target-shard-sha256)))
+         :verified-endpoints (count (distinct (map :endpoint finals)))
+         :provenance-gets (count gets) :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Quota v2 Sharded Reclamation & Enforcement Chaos Checker (#9807)
