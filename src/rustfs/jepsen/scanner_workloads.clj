@@ -10,12 +10,13 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checkpoint-retry :as retry]
+            [rustfs.jepsen.db :as db]
             [rustfs.jepsen.metrics :as metrics]
             [rustfs.jepsen.mrf-observation :as mrf]
             [rustfs.jepsen.nemesis :as rnem]
-            [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-checkers :as scheck]
+            [rustfs.jepsen.scanner-hdd-debt :as hdd-debt]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- node-client
@@ -494,6 +495,95 @@
       (finally
         (s3/close-client! tc)))))
 
+(defn- hdd-position [metrics]
+  ;; current_cycle resets to zero between scans and can be ahead of the
+  ;; durable publication while a walk is active. Never mix the two clocks.
+  (let [pub (get metrics "usage_publication")
+        epoch (safe-num (get pub "scanner_epoch"))
+        cycle (safe-num (get pub "cycle"))]
+    (when (and (nat-int? epoch) (nat-int? cycle))
+      {:epoch epoch :cycle cycle})))
+
+(defn- hdd-leader [http test]
+  (let [candidates (keep (fn [node]
+                           (let [ep (topo/endpoint-url node (:s3-port test))
+                                 doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))
+                                 m (get doc "metrics")
+                                 point (hdd-position m)]
+                             (when (and point (true? (get doc "enabled"))
+                                        (true? (get m "leader_lock_held_by_this_process")))
+                               (assoc point :node node :freshness (get m "usage_freshness")))))
+                         (topo/site-a-nodes test))]
+    (when (= 1 (count candidates)) (first candidates))))
+
+(defn- hdd-backup-timeouts [test node]
+  ;; prepare-drives! clears the per-run server log. A missing/unreadable log
+  ;; must never look like zero timeouts, even if the API omits this counter.
+  (let [script (str "test -s " db/log-file " || exit 2; "
+                    "grep -icE 'scanner cache backup save timed out|usage-cache[.]bin[.]bkp.*(timeout|timed out)' "
+                    db/log-file " || test $? -eq 1")
+        result (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))]
+    (parse-long (str/trim (str (get result node))))))
+
+(defn- hdd-members [http test]
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ n]
+      (let [ep (topo/endpoint-url n (:s3-port test))
+            doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))]
+        {:enabled? (get doc "enabled")
+         :process (c/su (db/node-process!))}))))
+
+(defn- hdd-start-scanner! [http test]
+  (let [before (hdd-members http test)
+        _ (db/reconfigure-and-restart-cluster! test {:RUSTFS_SCANNER_ENABLED "true"})
+        after (hdd-members http test)]
+    {:before before :after after
+     :leader (wait-for-usage-leader http test)}))
+
+(defn- hdd-orphan-observations [test bucket]
+  ;; Look for the actual scanner decision, not just the injected file.
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ _]
+      (let [output (c/su (c/exec :bash :-c
+                                  (str "test -s " db/log-file " || exit 2; "
+                                       "grep -F orphan_erasure_data_unhealable " db/log-file
+                                       " || test $? -eq 1")))]
+        (count (filter #(and (str/includes? % bucket)
+                             (str/includes? % "orphan-residue/unhealable-0"))
+                       (str/split-lines output)))))))
+
+(defn- hdd-replica [http test bucket written fence node]
+  (try
+    (let [ep (topo/endpoint-url node (:s3-port test))
+          {:keys [doc measured resp]}
+          (wait-for-certified-usage http (assoc test :snapshot-view? true
+                                                :usage-wait-sec (:usage-wait-sec test (:time-limit test 30)))
+                                    ep bucket fence)
+          cert (get-in doc ["buckets_usage" bucket "usage_certification"])
+          timeouts (hdd-backup-timeouts test node)
+          conn (node-client test node)]
+      (try
+        (let [listed (mapv :key (s3/list-objects! conn bucket))
+              mismatch (some (fn [[k {:keys [sha256]}]]
+                               (when-not (and (seq sha256)
+                                              (= sha256 (:sha256 (s3/get-object! conn bucket k))))
+                                 k))
+                             written)]
+          (merge (update measured :observed-objects safe-num)
+                 {:certificate (mapv #(safe-num (get cert %)) ["epoch" "cycle"])
+                  :status (:status resp)
+                  :snapshot (select-keys doc ["snapshot_view" "usage_snapshot_complete"
+                                              "usage_snapshot_converged" "usage_snapshot_partial"])
+                  :bucket (select-keys (get-in doc ["buckets_usage" bucket])
+                                       ["usage_value_state" "objects_count"])
+                  :bkp-timeouts timeouts
+                  :list-matches? (and (= (count written) (count listed))
+                                      (= (set (keys written)) (set listed)))
+                  :payloads-match? (nil? mismatch)
+                  :mismatch mismatch}))
+        (finally (s3/close-client! conn))))
+    (catch Exception e {:error (.getMessage e)})))
+
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
   (open! [this test node]
@@ -529,6 +619,17 @@
                              (swap! state assoc-in [:written k]
                                     {:key k :sha256 (:sha256 res) :size (count body)}))))
                        chunks)))
+              :scanner-hdd-convergence
+              (do
+                (dotimes [i (max 4 (:key-count test 4))]
+                  (let [k (str "hdd/healthy-" i)
+                        res (s3/put-object! c bucket k (str "hdd-healthy-payload-" i))]
+                    (swap! state assoc-in [:written k] {:key k :sha256 (:sha256 res)
+                                                        :version-id (:version-id res)
+                                                        :size (count (str "hdd-healthy-payload-" i))})))
+                (when-not (:scanner-hdd-control? test)
+                  (swap! state assoc :orphan-residue
+                         (rnem/inject-orphan-erasure-payload-on-node! test first-node 1 bucket))))
 
               :scanner-usage-convergence
               (when-not (:scanner-append-only? test)
@@ -1418,7 +1519,89 @@
                    (number? source-orphans) (assoc :source-orphans-after-cleanup source-orphans)
                    (= "FileCorrupt" list-result) (assoc :list-file-corrupt-errors 1)
                    (= :ok list-result) (assoc :list-file-corrupt-errors 0)
-                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected)))))))
+                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected))))
+
+        :put
+        (let [{:keys [key body seed size]} (:value op)
+              payload (cond
+                        (some? body) body
+                        (and seed size) (s3/deterministic-payload-bytes seed size)
+                        :else (str "hdd-fg-" key))
+              t0 (System/nanoTime)]
+          (try
+            (let [res (s3/put-object! conn bucket key payload)
+                  dt (- (System/nanoTime) t0)]
+              (swap! state assoc-in [:written key] {:key key :sha256 (:sha256 res)
+                                                    :version-id (:version-id res)})
+              (assoc op :type :ok :latency-ns dt :value {:key key :sha256 (:sha256 res)}))
+            (catch Throwable e
+              (assoc (write-err op e) :latency-ns (- (System/nanoTime) t0)))))
+
+        :get
+        (let [k (get-in op [:value :key])
+              expected (get-in @state [:written k :sha256])
+              t0 (System/nanoTime)]
+          (try
+            (let [actual (:sha256 (s3/get-object! conn bucket k))]
+              (assoc op :type (if (and (seq expected) (= expected actual)) :ok :fail)
+                     :latency-ns (- (System/nanoTime) t0)
+                     :value {:key k :found? true :sha256 actual :expected-sha256 expected}))
+            (catch Exception e
+              (assoc (read-err op e) :latency-ns (- (System/nanoTime) t0)
+                     :value {:key k :found? false :expected-sha256 expected}))))
+
+        :scanner-hdd-start
+        (assoc op :type :ok :value (hdd-start-scanner! http test))
+
+        :scanner-hdd-sample
+        (if-let [leader (hdd-leader http test)]
+          (do (swap! state assoc :hdd-fence (dissoc leader :freshness))
+              (assoc op :type :ok :value (dissoc leader :freshness)))
+          (assoc op :type :fail :error :no-unique-scanner-leader))
+
+        :scanner-hdd-verify
+        (let [{:keys [written orphan-residue hdd-fence]} @state
+              ;; Captured after foreground quiescence, before recovery.
+              fence hdd-fence
+              replicas (when fence
+                         ;; Give each node the same post-restore deadline.
+                         (let [jobs (mapv (fn [n]
+                                            (future [n (hdd-replica http test bucket written fence n)]))
+                                          (topo/site-a-nodes test))]
+                           (into {} (map deref jobs))))
+              before (hdd-leader http test)
+              point (when (and before (= (set (:nodes test)) (set (keys replicas)))
+                               (every? #(= :certified (:usage-state %)) (vals replicas)))
+                      (hdd-debt/read-sample! test fence before))
+              leader (if point (hdd-leader http test) before)
+              sample (when (= (select-keys before [:node :epoch]) (select-keys leader [:node :epoch]))
+                       point)
+              freshness (:freshness leader)
+              debt (if (:scanner-hdd-debt-log test)
+                     (:value sample)
+                     (get freshness "bucket_failure_debt"))
+              timeouts (map :bkp-timeouts (vals replicas))
+              row (get replicas (:node leader))]
+          (assoc op :type :ok
+                 :value {:fence (dissoc fence :freshness)
+                         :replicas replicas
+                         :orphan-observations (hdd-orphan-observations test bucket)
+                         :control? (boolean (:scanner-hdd-control? test))
+                         :orphan-residue-injected? (and (true? (:injected? orphan-residue))
+                                                       (boolean (seq (:part-path orphan-residue))))
+                         :final-cycle (:cycle leader)
+                         :final-epoch (:epoch leader)
+                         :final-leader (:node leader)
+                         :debt-sample sample
+                         :usage-state (:usage-state row)
+                         :expected-objects (count written)
+                         :observed-objects (:observed-objects row)
+                         :bucket-failure-debt (safe-num debt)
+                         :dirty-pending-buckets (safe-num (get freshness "dirty_pending_buckets"))
+                         :bkp-timeout-loops (when (and (seq timeouts) (every? nat-int? timeouts))
+                                              (reduce + timeouts))
+                         :last-usage-save-result (get freshness "last_usage_save_result")
+                         :last-deferred-reason (get freshness "last_deferred_reason")})))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -1582,6 +1765,53 @@
         poll (fn [_ _] {:type :invoke :f :scanner-status-poll})]
     (mk-scanner-workload :scanner-pool-fence opts (gen/mix [put get-op poll])
                          :scanner-pool-fence-verify (scheck/scanner-pool-fence-checker))))
+
+(defn scanner-hdd-convergence-workload
+  "Verify Scanner cycle certification, zero stuck `bucket_failure_debt`, absence
+  of `.usage-cache.bin.bkp` timeout loops, and foreground S3 `put`/`get` SLA
+  compliance under HDD `:slow-disk` and orphan erasure payload residue
+  (rustfs/rustfs#10746)."
+  [opts]
+  (when-not (and (= #{:slow-disk} (:faults opts))
+                 (>= (count (:nodes opts)) 3) (not (topo/dual-site? (:topology opts))))
+    (throw (ex-info "Requires one site, >=3 nodes and --faults slow-disk" {})))
+  (when (and (:scanner-hdd-debt-log opts) (not (hdd-debt/supported? opts)))
+    (throw (ex-info "--scanner-hdd-debt-log requires one 4x1 pool" {})))
+  (let [n (atom 0)
+        seed-count (max 4 (:key-count opts 4))
+        stream (fn [phase seconds]
+                 (gen/clients
+                  (gen/time-limit seconds
+                    (gen/stagger (/ 1.0 (:rate opts))
+                      (fn [_ _]
+                        (let [i (swap! n inc)]
+                          ;; Unique keys avoid ambiguous last-writer order.
+                          (if (odd? i)
+                            {:f :put :phase phase :value {:key (str "hdd/fg-" i)}}
+                            {:f :get :phase phase
+                             :value {:key (str "hdd/healthy-" (rand-int seed-count))}})))))))
+        sample (gen/clients (gen/once {:f :scanner-hdd-sample}))]
+    {:client (ScannerJepsenClient. nil nil nil (:bucket opts "jepsen") :scanner-hdd-convergence
+                                   (atom {:written {} :deleted #{} :key-locks {}}))
+     :db-env {:RUSTFS_SCANNER_ENABLED "false" :RUSTFS_SCANNER_START_DELAY_SECS "1"
+              :RUSTFS_SCANNER_CYCLE "2" :RUSTFS_SCANNER_SPEED "fastest"
+              :RUSTFS_HEAL_ENABLED "true" :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"}
+     :phased-generator-fn
+     (fn [{:keys [time-limit]} _ recovery]
+       (gen/phases
+        (stream :baseline (/ time-limit 3.0))
+        ;; Exceed the 30s in-flight rename grace without altering mtimes.
+        (gen/sleep 31)
+        (gen/clients (gen/once {:f :scanner-hdd-start}))
+        (gen/nemesis (gen/once {:type :info :f :slow-disk}))
+        sample
+        (stream :scanner-fault (* 2/3 time-limit))
+        sample
+        recovery
+        (gen/clients (gen/once {:f :scanner-hdd-verify}))))
+     :checker (scheck/scanner-hdd-convergence-checker
+               (select-keys opts [:sla-put-p99-ms :sla-get-p99-ms :sla-p99-ratio
+                                  :max-fg-error-rate :max-bkp-timeouts]))}))
 
 (def scanner-workloads
   {:scanner-checkpoint-failover scanner-checkpoint-failover-workload

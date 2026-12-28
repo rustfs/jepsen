@@ -1030,6 +1030,7 @@
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload
+   :scanner-hdd-convergence swork/scanner-hdd-convergence-workload
    :conditional-get (partial api/workload :conditional-get)
    :copy-object (partial api/workload :copy-object)
    :create-bucket-compat (partial api/workload :create-bucket-compat)})
