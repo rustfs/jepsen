@@ -438,6 +438,18 @@
                   (wait-ready! t n)))
     :expanded))
 
+(defn release-for-node [test node]
+  (cond
+    (and (= :mixed-version-replication (:workload test))
+         (not (:replication-same-binary test))
+         (= :site-a (topo/node-site test node)))
+    (assoc test :local-binary (:upgrade-from-binary test) :candidate-sha256 (:source-sha256 test))
+
+    (and (= :replacement-timeout (:workload test)) (:upgrade-from-binary test))
+    (-> test (assoc :local-binary (:upgrade-from-binary test)) (dissoc :candidate-sha256))
+
+    :else test))
+
 (defn db
   "Construct the Jepsen DB implementation for RustFS."
   []
@@ -447,10 +459,7 @@
       (when-let [fixture (:workload-db-fixture test)]
         (db/setup! fixture test node))
       (c/su
-       ;; A remounted timeout must originate on an entirely legacy cluster.
-       (install-release! (if (and (= :replacement-timeout (:workload test)) (:upgrade-from-binary test))
-                           (-> test (assoc :local-binary (:upgrade-from-binary test)) (dissoc :candidate-sha256))
-                           test))
+       (install-release! (release-for-node test node))
        (prepare-drives! test node)
        (when (:expansion-gate? test)
          (let [topology (:topology test)
