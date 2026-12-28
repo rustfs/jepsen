@@ -57,7 +57,7 @@ The `enterprise` and `all` suites omit seven probes that lack feature evidence. 
 | 15 | `tiering` | `tiering-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 16 | `tiered-restore` | `tiered-restore-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
 | 17 | `s3-tables` | `s3-tables-checker` | Explicit only. The admin probe cannot certify feature behavior and returns `:unknown`. |
-| 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
+| 18 | [`quota`](quota-v1.md) | `quota-checker` | Hard quota v1 delete credit, bounded recovery and concurrent PUTs with an unlimited control and per-node verification |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
 ## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)

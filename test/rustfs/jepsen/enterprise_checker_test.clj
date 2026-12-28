@@ -426,7 +426,7 @@
           worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])
           incomplete-body (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "IncompleteBody" :extract-partial-stored? false}}])
           partial-stored (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? true}}])]
-      (is (true? (:valid? (checker/check chk nil good {}))))
+      (is (= :unknown (:valid? (checker/check chk nil good {}))) "one stats snapshot alone is insufficient")
       (is (false? (:valid? (checker/check chk nil over {}))))
       (is (false? (:valid? (checker/check chk nil worm {}))))
       (is (false? (:valid? (checker/check chk nil incomplete-body {}))))
@@ -445,8 +445,11 @@
     (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000}
           workload (ew/quota-workload opts)
           c (assoc (:client workload) :node "n1")]
-      (with-redefs [admin/admin-request! (constantly {:status 200
-                                                      :body "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}"})
+      (with-redefs [admin/admin-request!
+                    (fn [{:keys [path]}]
+                      {:status 200 :body (if (= path "/rustfs/admin/v3/quota/q-bkt")
+                                           "{\"bucket\":\"q-bkt\",\"quota\":4096,\"quota_type\":\"hard\",\"reservation_protocol\":1}"
+                                           "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}")})
                     s3/list-objects! (constantly [{:key "q-1" :size 8192}])]
         (let [op (client/invoke! c opts {:process 0 :type :invoke :f :quota-check})
               res (checker/check (:checker workload) opts (mk-history [op]) {})]
@@ -633,3 +636,299 @@
       (is (number? put-seed-idx))
       (is (number? copy-seed-idx))
       (is (< put-seed-idx copy-seed-idx)))))
+
+(defn- quota-http-503 [code cause]
+  (let [response (-> (software.amazon.awssdk.http.SdkHttpResponse/builder)
+                     (.statusCode 503) (.putHeader "x-rustfs-error-cause" cause) .build)
+        details (-> (software.amazon.awssdk.awscore.exception.AwsErrorDetails/builder)
+                    (.errorCode code) (.sdkHttpResponse response) .build)]
+    (-> (software.amazon.awssdk.services.s3.model.S3Exception/builder)
+        (.statusCode 503) (.awsErrorDetails details) (.message "Service unavailable") .build)))
+
+(defn- run-quota-fixture [scenario]
+  (let [nodes (if (= :four scenario) ["n1" "n2" "n3" "n4"] ["n1" "n2"])
+        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0 :quota-reclaim-wait-ms 100 :quota-retry-interval-ms 10}
+        {:keys [client checker]} (ew/quota-workload opts)
+        c (assoc client :node "n1")
+        inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {} "q-control" {}})
+        sent (atom [])
+        cold? (atom (= :cold scenario))
+        recovered? (atom false)
+        put! (fn [conn bucket k v]
+               (when (re-matches #"q-burst-\d+" k)
+                 (swap! sent conj [bucket conn k (count v)])
+                 (Thread/sleep 30))
+               (when (and (= k "q-release") (= :release-unavailable scenario))
+                 (throw (ex-info "outage" {:status 503 :message "Service unavailable"})))
+               (when (or (and (= k "q-release") (= :release-refused scenario))
+                         (and (= k "q-refill") (= :refill-refused scenario))
+                         (and (or (and (= k "q-release") (= :release-recovered scenario))
+                                  (and (= k "q-refill") (= :refill-recovered scenario)))
+                              (compare-and-set! recovered? false true)))
+                 (throw (ex-info "refused" {:status 400 :message "Bucket quota exceeded"})))
+               (when (and (= bucket "q-burst") (= k "q-ready") (compare-and-set! cold? true false))
+                 (throw (quota-http-503 "SlowDown" "storage_slowdown")))
+               (when (and (= bucket "q-burst") (not= k "q-ready") (= :slowdown scenario))
+                 (throw (quota-http-503 "SlowDown" "storage_slowdown")))
+               (when (and (= k "q-burst-0")
+                          (or (and (= bucket "q-burst") (= :burst-timeout scenario))
+                              (= :both-timeout scenario)))
+                 (throw (quota-http-503 "ServiceUnavailable" "namespace_lock_timeout")))
+               (swap! inventory assoc-in [bucket k] (count v)))
+        invoke (fn [node f]
+                 (client/invoke! (assoc c :node node) opts {:process 0 :type :invoke :f f}))
+        run (fn [ops] (checker/check checker opts (mk-history ops) {}))
+        classify s3/classify-exception]
+    (swap! (:state c) assoc :quota-limit-bytes 4096 :burst-limit-bytes 4096)
+    (with-redefs [s3/put-object! put!
+                  s3/make-client :endpoint s3/close-client! (constantly nil)
+                  s3/classify-exception #(or (ex-data %) (classify %))
+                  s3/list-objects! (fn [_ bucket] (mapv (fn [[k size]] {:key k :size size}) (get @inventory bucket)))
+                  s3/delete-object! (fn [_ bucket k] (swap! inventory update bucket dissoc k))
+                  admin/admin-request!
+                  (fn [{:keys [path]}]
+                    (let [bucket (last (clojure.string/split path #"/"))]
+                      {:status 200
+                       :body (if (= bucket "q-control")
+                               "{\"bucket\":\"q-control\",\"quota\":null,\"quota_type\":\"HARD\"}"
+                               (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket))}))
+                  admin/get-bucket-quota-stats!
+                  (fn [{:keys [bucket]}]
+                    {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%s}"
+                                               bucket (if (and (= scenario :unmeasured) (= bucket "q-burst"))
+                                                        "null" (reduce + 0 (vals (get @inventory bucket)))))})]
+      (let [ops (vec (concat [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)]
+                             (mapv #(invoke % :quota-check) nodes)
+                             (mapv #(invoke % :quota-burst-check) nodes)
+                             [(invoke "n1" :quota-control)]
+                             (mapv #(invoke % :quota-control-check) nodes)))]
+        {:ops ops :sent @sent :inventory @inventory :run run :result (run ops)}))))
+
+(deftest quota-reservation-deletes-and-quiet-burst
+  (let [{:keys [ops inventory run result]} (run-quota-fixture :normal)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= {"q-refill" 3072} (get inventory "q")))
+    (is (= 576 (reduce + (vals (get inventory "q-burst")))))
+    (is (true? (get-in ops [0 :value :empty-after-delete?])))
+    (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
+               (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
+               (assoc-in ops [2 :value :protocol] 2)
+               (assoc-in ops [3 :value :protocol] nil)
+               (assoc-in ops [3 :value :stats-status] 503)
+               (assoc-in ops [2 :value :config-status] 503)
+               (assoc-in ops [3 :value :stats-bucket] "another")
+               (assoc-in ops [2 :value :config-limit-bytes] 1024)
+               (assoc-in ops [3 :value :reported-used-bytes] nil)
+               (assoc-in ops [5 :value :protocol] 2)
+               (assoc-in ops [4 :value :bucket] "q")
+               (assoc-in ops [1 :value :bucket] "q")
+               (assoc-in ops [1 :value :initially-empty?] false)
+               (conj ops (assoc (last ops) :type :fail))
+               (assoc-in ops [0 :value :empty-after-delete?] false)
+               (update-in ops [1 :value :outcomes]
+                          #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
+      (is (= :unknown (:valid? (run h))) (pr-str (run h))))
+    (doseq [[path value expected]
+            [[[1 :value :outcomes 2] (assoc (get-in ops [1 :value :outcomes 2])
+                                             :outcome :quota-exceeded :status 400 :code "QuotaExceeded")
+              :quota-burst-refused-below-limit]
+             [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
+             [[3 :value :objects] {} :quota-final-inventory-mismatch]
+             [[4 :value :objects] {} :quota-final-inventory-mismatch]]]
+      (let [result (run (assoc-in ops path value))]
+        (is (false? (:valid? result)))
+        (is (some #(= expected (:type %)) (:errors result)))))))
+
+(deftest quota-retains-initial-denial-and-checks-recount
+  (doseq [[scenario stage] [[:release-recovered :after-cleanup] [:refill-recovered :after-delete]]]
+    (let [{:keys [result]} (run-quota-fixture scenario)
+          phase (get-in result [:delete-credit stage])]
+      (is (= (= :after-cleanup stage) (:valid? result)) (pr-str result))
+      (when (= :after-delete stage)
+        (is (= :quota-delete-credit-delayed (get-in result [:errors 0 :type]))))
+      (is (= :denied (:immediate phase)))
+      (is (= 1 (:denial-count phase)))
+      (is (= 2 (:attempt-count phase)))
+      (is (= :admitted (:terminal phase)))))
+  (let [{:keys [result run ops]} (run-quota-fixture :refill-refused)]
+    (is (false? (:valid? result)))
+    (is (true? (get-in result [:concurrent-puts :valid?])))
+    (is (= :quota-delete-did-not-free-bytes (get-in result [:delete-credit :errors 0 :type])))
+    (is (= :denied (get-in result [:delete-credit :after-delete :terminal])))
+    (is (<= 2 (get-in result [:delete-credit :after-delete :elapsed-ms])))
+    (doseq [h [(assoc-in ops [0 :value :second-put-retries] [])
+               (assoc-in ops [0 :value :second-put-retries 0 :empty-before?] false)
+               (assoc-in ops [0 :value :second-put-retries 0 :key] "wrong")
+               (assoc-in ops [0 :value :second-put-retries 0 :status] 503)]]
+      (is (false? (:valid? (run h))))
+      (is (= :unknown (get-in (run h) [:delete-credit :after-delete :terminal])))))
+  (let [{:keys [result ops]} (run-quota-fixture :release-unavailable)]
+    (is (= :unknown (get-in result [:delete-credit :valid?])))
+    (is (empty? (get-in ops [0 :value :first-put-retries])))))
+
+(deftest quota-fenced-refill-and-deadline
+  (let [{:keys [ops run result]} (run-quota-fixture :four)
+        refill (get-in ops [0 :value :second-put])
+        delayed (assoc refill :outcome :quota-exceeded :status 400 :code "InvalidRequest"
+                       :message "Bucket quota exceeded")
+        later (-> refill (update :start + 10000000) (update :end + 10000000))
+        history (-> ops (assoc-in [0 :value :second-put] delayed)
+                    (assoc-in [0 :value :second-put-retries] [later]))
+        verdict (run history)]
+    (is (= 4 (count (get-in result [:delete-credit :empty-list-endpoints]))))
+    (is (false? (:valid? verdict)))
+    (is (= :quota-delete-credit-delayed (get-in verdict [:errors 0 :type])))
+    (is (= "http://n1:9000" (get-in verdict [:errors 0 :endpoint])))
+    (is (= :admitted (get-in verdict [:delete-credit :after-delete :terminal])))
+    (is (true? (:released? verdict)))
+    (doseq [bad [(update-in history [0 :value :post-delete-lists] pop)
+                 (assoc-in history [0 :value :post-delete-lists 3] (get-in history [0 :value :post-delete-lists 2]))
+                 (assoc-in history [0 :value :post-delete-lists 0 :objects] {"q-release" 3072})
+                 (assoc-in history [0 :value :post-delete-lists 1 :end] (inc (:start delayed)))
+                 (assoc-in history [0 :value :post-delete-lists 2 :endpoint] "http://unknown:9000")
+                 (assoc-in history [0 :value :second-put :endpoint] "http://n2:9000")
+                 (assoc-in history [0 :value :delete :outcome] :unavailable)]]
+      (is (= :unknown (:valid? (run bad)))))
+    (let [late (run (assoc-in ops [0 :value :second-put :end] (+ (:start refill) 100000001)))]
+      (is (= :unknown (:valid? late)))
+      (is (= :late-admission (get-in late [:delete-credit :after-delete :terminal]))))
+    (is (false? (:valid? (run (update-in history [0 :value :second-put-retries 0 :end] + 100000000)))))))
+
+(deftest quota-kill-requires-a-real-outage-and-in-window-mutation
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9000 :faults #{:kill} :quota-reclaim-wait-ms 100}
+        {:keys [ops]} (run-quota-fixture :normal)
+        event (fn [f v] {:type :info :process :nemesis :f f :value v})
+        invoke {:process 1 :type :invoke :f :put}
+        ok (assoc invoke :type :ok)
+        kill (event :kill {"n1" :killed})
+        start (event :start {"n1" :started "n2" :started})
+        ready (event :wait-cluster-ready :all-nodes-ready)
+        run (fn [prefix] (checker/check (ec/quota-checker) opts (mk-history (concat prefix ops)) {}))
+        r (run [(event :kill :one) kill invoke ok (event :start :all) start ready])]
+    (is (true? (:valid? r)) (pr-str r))
+    (is (= 1 (get-in r [:kill-evidence :writes-while-down])))
+    (doseq [events [[] [(event :kill :one) invoke ok start ready] [kill invoke ok ready]
+                    [kill invoke ok start] [kill invoke ok (event :start {"n2" :started}) ready]
+                    [invoke kill ok start ready] [kill invoke (event :start :all) ok start ready]
+                    [kill invoke (assoc ok :type :fail) start ready] [kill start invoke ok ready]]]
+      (is (= :unknown (:valid? (run events)))))))
+
+(deftest quota-independent-issue-verdicts
+  (let [verdicts (fn [r] [(get-in r [:delete-credit :valid?]) (get-in r [:concurrent-puts :valid?])])
+        {:keys [ops inventory run result]} (run-quota-fixture :release-refused)]
+    (is (false? (:valid? result)))
+    (is (= [false true] (verdicts result)))
+    (is (= 9 (count (get inventory "q-burst"))))
+    (is (= [false :unknown] (verdicts (run (pop ops)))))
+    (is (= [:unknown true] (verdicts (run (subvec ops 1)))))
+    (is (= [false false] (verdicts (run (update-in ops [1 :value :outcomes 0]
+                                                  assoc :outcome :lock-timeout :status 503
+                                                  :error-cause "namespace_lock_timeout")))))
+    (is (= [true false] (verdicts (:result (run-quota-fixture :burst-timeout)))))))
+
+(deftest quota-burst-readiness-and-diagnostics
+  (let [{:keys [ops result inventory]} (run-quota-fixture :unmeasured)]
+    (is (true? (get-in result [:delete-credit :valid?])))
+    (is (= :unknown (get-in result [:concurrent-puts :valid?])))
+    (is (some #{:unverified-burst-baseline} (get-in result [:concurrent-puts :missing-evidence])))
+    (is (= :quota-unmeasured (get-in ops [1 :value :baseline :reason])))
+    (is (nil? (get-in ops [1 :value :outcomes])))
+    (is (empty? (get inventory "q-burst"))))
+  (let [{:keys [ops run result]} (run-quota-fixture :slowdown)
+        admission (:concurrent-puts result)]
+    (is (true? (:baseline-ready? admission)))
+    (is (true? (:concurrent? result)))
+    (is (= :unknown (:valid? admission)))
+    (is (= [:indeterminate-burst-writes] (:missing-evidence admission)))
+    (is (= {:unavailable 8} (:outcome-counts admission)))
+    (is (= {503 8} (:status-counts admission)))
+    (is (= {"SlowDown" 8} (:error-code-counts admission)))
+    (is (= {"storage_slowdown" 8}
+           (get-in (run (update-in ops [1 :value :outcomes]
+                                   #(mapv (fn [m] (assoc m :error-cause "storage_slowdown")) %)))
+                   [:concurrent-puts :error-cause-counts]))))
+  (let [{:keys [ops run]} (run-quota-fixture :normal)]
+    (doseq [path [[:endpoint] [:config-status] [:mode] [:bucket] [:reported-used-bytes] [:objects]]]
+      (let [history (assoc-in ops (into [1 :value :baseline] path) nil)]
+        (is (= :unknown (get-in (run history) [:concurrent-puts :valid?]))))))
+  (let [{:keys [ops run]} (run-quota-fixture :release-refused)]
+    (is (true? (get-in ops [0 :value :empty-after-cleanup?])))
+    (is (nil? (get-in ops [0 :value :empty-after-delete?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :empty-after-cleanup?] false))
+                             [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :first-put :status] 503))
+                             [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [2 :value :protocol] 2))
+                             [:delete-credit :valid?])))
+    (is (= :unknown (get-in (run (assoc-in ops [0 :value :first-put :size] 4097))
+                             [:delete-credit :valid?])))))
+
+(deftest quota-lock-timeout-requires-specific-evidence
+  (let [probe (fn [cause]
+                (with-redefs [s3/put-object! (fn [& _] (throw (quota-http-503 "ServiceUnavailable" cause)))]
+                  (#'ew/quota-put :c "q" "k" 64)))]
+    (is (= :lock-timeout (:outcome (probe "namespace_lock_timeout"))))
+    (is (= :unavailable (:outcome (probe "scanner_pending"))))))
+
+(deftest quota-burst-control-comparison
+  (let [{:keys [result ops run]} (run-quota-fixture :burst-timeout)]
+    (is (true? (get-in result [:unlimited-control :valid?])))
+    (is (= :quota-only-namespace-lock-timeout (get-in result [:concurrent-puts :errors 0 :type])))
+    (doseq [h [(pop ops)
+               (update-in ops [6 :value :baseline] dissoc :config-limit-bytes)
+               (assoc-in ops [7 :value :config-limit-bytes] 4096)
+               (assoc-in ops [4 :value :protocol] 2)
+               (assoc-in ops [1 :value :seeded-objects] {})
+               (update-in ops [1 :value :outcomes 0] assoc :start 0 :end 1)
+               (assoc-in ops [6 :value :outcomes 0 :endpoint] "http://n2:9000")
+               (assoc-in ops [1 :value :outcomes 0 :error-cause] "storage_slowdown")]]
+      (is (= :unknown (get-in (run h) [:concurrent-puts :valid?])))))
+  (let [r (:result (run-quota-fixture :both-timeout))]
+    (is (= :unknown (:valid? r)))
+    (is (= :unknown (get-in r [:unlimited-control :valid?])))
+    (is (= :unknown (get-in r [:concurrent-puts :valid?]))))
+  (let [{:keys [result sent]} (run-quota-fixture :four)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= 16 (count sent)))
+    (is (= (frequencies (for [bucket ["q-control" "q-burst"] i (range 8)]
+                          [bucket (str "http://n" (inc (mod i 4)) ":9000") (str "q-burst-" i) 64]))
+           (frequencies sent)))
+    (is (= 4 (:verified-endpoints result))))
+  (let [{:keys [ops result sent]} (run-quota-fixture :cold)]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (= 16 (count sent)))
+    (is (= ["storage_slowdown" nil] (mapv :error-cause (get-in ops [1 :value :warmup-attempts]))))))
+
+(deftest quota-v1-wire-evidence-per-endpoint
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0}
+        c (:client (ew/quota-workload opts))
+        requests (atom [])
+        response (fn [{:keys [method path endpoint] :as request}]
+                   (swap! requests conj request)
+                   (cond
+                     (= method "PUT") {:status 200}
+                     (= path "/rustfs/admin/v3/quota/q")
+                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":4096,\"quota_type\":\"HARD\",\"reservation_protocol\":1}"}
+                     (= path "/rustfs/admin/v3/quota-stats/q")
+                     {:status 200 :body (if (= "http://n2:9100" endpoint)
+                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":null}"
+                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":0}")}))
+        invoke (fn [node]
+                 (:value (client/invoke! (assoc c :node node) opts {:type :invoke :f :quota-check})))]
+    (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
+                  admin/make-http-client (constantly :h) admin/close-http-client! (constantly nil)
+                  s3/ensure-bucket! (constantly nil) s3/list-objects! (constantly [])
+                  s3/put-object! (constantly {}) admin/admin-request! response]
+      (client/setup! c opts)
+      (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "outage" {:status 503 :message "quota service exceeded timeout"})))
+                    s3/classify-exception ex-data]
+        (is (= :unavailable (:outcome (#'ew/quota-put :c "q" "k" 4)))))
+      (is (= #{"/rustfs/admin/v3/quota/q" "/rustfs/admin/v3/quota/q-burst"} (set (map :path @requests))))
+      (is (every? #(== 1 (get (admin/parse-json-body %) "reservation_protocol")) @requests))
+      (let [measured (invoke "n1") unknown (invoke "n2")]
+        (is (admin/quota-evidence? "q" 1 4096 measured))
+        (is (= 0 (:reported-used-bytes measured)))
+        (is (= 200 (:stats-status unknown)))
+        (is (nil? (:reported-used-bytes unknown)))
+        (is (= :quota-unmeasured (:reason unknown)))
+        (is (= ["http://n2:9100" "http://n2:9100"] (mapv :endpoint (take-last 2 @requests))))))))
