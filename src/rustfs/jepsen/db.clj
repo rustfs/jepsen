@@ -49,7 +49,9 @@
   [test]
   (if-let [local-bin (:local-binary test)]
     (let [expected (:candidate-sha256 test)
-          mounted? (and (:expansion-gate? test) (seq expected)
+          mounted? (and (or (:expansion-gate? test)
+                            (= :unversioned-overwrite-recovery (:workload test)))
+                        (seq expected)
                         (= "mounted" (str/trim (c/exec :mountpoint :-q binary-path
                                                       (c/lit "&& echo mounted || echo upload")))))]
       (when-not mounted?
