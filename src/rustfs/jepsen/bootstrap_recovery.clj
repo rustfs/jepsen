@@ -135,9 +135,12 @@
             digest (or prior (seed!))]
         (merge receipt {:ready ready} (wait-for-members! test digest)))
       (catch Exception e
-        (assoc receipt :failure (str (class e)) :message (.getMessage e))))))
+        (assoc receipt :failure (if (= "Timed out waiting for RustFS S3 readiness." (.getMessage e))
+                                  :s3-readiness-timeout
+                                  (str (class e)))
+               :failed-node (:node (ex-data e)) :message (.getMessage e))))))
 
-(defn verdict [{:keys [nodes workload]} {:keys [stage before after ready failure format-polls missing-formats]}]
+(defn verdict [{:keys [nodes workload]} {:keys [stage before after ready failure failed-node format-polls missing-formats]}]
   (let [fresh? (= :interrupted-first-format workload)
         members (if fresh? nodes [(last nodes)])
         staged? (and (= (set members) (set (keys stage)))
@@ -151,7 +154,8 @@
                                      (:deployment (get after (first nodes))))))]
     {:valid? (cond (not staged?) :unknown failure false
                    (or (nil? after) (nil? ready)) :unknown :else (boolean restored?))
-     :prepared? (boolean staged?) :failure failure :format-polls format-polls
+     :prepared? (boolean staged?) :failure failure :failed-node failed-node
+     :format-polls format-polls
      :missing-formats missing-formats
      :verified-endpoints (count (filter #(and (:matches? %) (:listed? %) (:deployment %) (:drive %) (:sets %))
                                         (vals after)))}))

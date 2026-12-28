@@ -22,6 +22,11 @@
     (is (= :unknown (check fresh (assoc-in sample [:stage "n4"] "format.json"))))
     (is (= :unknown (check rebuild (dissoc other :before))))
     (is (false? (check fresh (assoc sample :failure :timeout))))
+    (let [failed (b/verdict fresh (assoc (select-keys sample [:stage])
+                                         :failure :s3-readiness-timeout :failed-node "n1"))]
+      (is (false? (:valid? failed)))
+      (is (= :s3-readiness-timeout (:failure failed)))
+      (is (= "n1" (:failed-node failed))))
     (doseq [node nodes]
       (is (false? (check fresh (assoc-in sample [:after node :matches?] false))))
       (is (false? (check rebuild (update other :after dissoc node))))

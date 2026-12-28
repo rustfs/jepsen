@@ -22,3 +22,9 @@ The second run covers a blank replacement with three intact peers
 deployment identity and pre-existing marker across the replacement.
 Temporary volumes are detached by the workload fixture. The usual Jepsen
 disposable-data setup and teardown still apply.
+
+A readiness timeout reports a failed recovery after staging. It does not
+isolate the failed rename as the cause. A fully formatted set with no
+bootstrap identity can also fail during pool metadata initialization.
+Compare clean empty volumes and a complete four-file fixture, then inspect
+the storage startup logs before attributing the failure to a specific step.
