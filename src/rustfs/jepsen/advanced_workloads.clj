@@ -2386,7 +2386,11 @@
 (def ^:private rhd-source "jepsen-delete-during-heal")
 
 (defn- rhd-mounted? []
-  (= rhd-source (str/trim (c/exec :findmnt :-nro :SOURCE :--target rhd-drive))))
+  ;; findmnt returns both the original mount and the overlay on Linux.
+  ;; Match the visible filesystem by device number, not by line order.
+  (let [visible (str/trim (c/exec :stat :-c "%Hd:%Ld" rhd-drive))
+        mounts (str/split-lines (c/exec :findmnt :-nro "MAJ:MIN,SOURCE" :--target rhd-drive))]
+    (boolean (some #{(str visible " " rhd-source)} mounts))))
 
 (defn- rhd-fixture []
   (reify db/DB

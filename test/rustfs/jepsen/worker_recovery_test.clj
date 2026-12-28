@@ -1,6 +1,8 @@
 (ns rustfs.jepsen.worker-recovery-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.control :as c]
+            [rustfs.jepsen.advanced-workloads :as aw]
             [jepsen.generator.test :as gtest]
             [rustfs.jepsen.advanced-checkers :as ac]
             [rustfs.jepsen.core :as core]
@@ -70,3 +72,14 @@
     (is (= (:nodes cluster) (mapv :node (drop 3 ops)))))
   (is (:generator (core/rustfs-test (assoc cluster :workload :scanner-local-checkpoint-retry
                                            :faults #{:slow-disk})))))
+
+
+(deftest detect-stacked-test-mount
+  (let [visible (atom "0:73")]
+    (with-redefs [c/exec (fn [command & _]
+                           (case command
+                             :stat @visible
+                             :findmnt "7:3 /dev/loop3\n0:73 jepsen-delete-during-heal\n"))]
+      (is (#'aw/rhd-mounted?))
+      (reset! visible "7:3")
+      (is (not (#'aw/rhd-mounted?))))))
