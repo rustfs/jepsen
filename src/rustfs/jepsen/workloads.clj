@@ -7,11 +7,14 @@
     - :multipart -> All-or-nothing multipart upload atomicity, abort & out-of-order parts
     - :list      -> Read-after-write & cross-node ListObjectsV2 convergence"
   (:require [clojure.string :as str]
+            [clojure.tools.logging :refer [warn]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
+            [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.availability :as availability]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -95,7 +98,8 @@
 
   (invoke! [this test op]
     (let [key (get op :register-key key)
-          op (assoc op :coordinator (:coordinator this))]
+          op (cond-> (assoc op :coordinator (:coordinator this))
+               (:cold-probe op) (assoc :node (:coordinator this)))]
       (case (:f op)
         :await-mrf-drain
         (try
@@ -116,7 +120,8 @@
             (let [{:keys [body sha256]} (:resp fetched)
                   parsed (s3/parse-strict-edn body)]
               (if (:ok? parsed)
-                (assoc op :type :ok :value (:value parsed))
+                (cond-> (assoc op :type :ok :value (:value parsed))
+                  (:cold-probe op) (assoc :sha256 sha256))
                 (assoc op :type :ok :value (assoc parsed :sha256 sha256))))
             (let [e (:error fetched)
                   {:keys [class]} (s3/classify-exception e)]
@@ -177,9 +182,10 @@
 
                 :else
                 (try
-                  (s3/put-object! conn bucket key (pr-str replacement)
-                                  :if-match (str "\"" (:etag observed) "\""))
-                  (assoc op :type :ok)
+                  (let [written (s3/put-object! conn bucket key (pr-str replacement)
+                                                :if-match (str "\"" (:etag observed) "\""))]
+                    (cond-> (assoc op :type :ok)
+                      (:cold-probe op) (assoc :sha256 (:sha256 written))))
                   (catch Throwable e
                     (handle-write-err op e))))))))))
 
@@ -209,16 +215,30 @@
   [opts]
   (let [first-key "jepsen-register"
         keys (cons first-key (map #(str first-key "-" %) (range 1 (:key-count opts 4))))
+        cold-key (str "jepsen-register-cold-" (random-uuid))
+        cold-read {:type :invoke :f :read :register-key cold-key}
         choices (for [key keys f [:read :read :write :cas :delete]]
-                  (fn [_ _] {:type :invoke :f f :register-key key}))]
+                  (fn [_ _] {:type :invoke :f f :register-key key}))
+        ;; One cold read every 20 operations, independent of the hot key count.
+        ops (cycle [(gen/once (assoc cold-read :cold-probe :sample))
+                    (gen/limit 19 (gen/mix choices))])]
     {:client (RegisterClient. nil (:bucket opts) first-key)
      :warmup-generator (gen/phases
                         (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -1] :register-probe :create})
                         (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -2] :register-probe :conflict})
-                        (gen/once {:type :invoke :f :cas :register-key first-key :value [-1 -3] :register-probe :replace}))
-     :generator (->RegisterGenerator (gen/mix choices) 0 {first-key -3})
+                        (gen/once {:type :invoke :f :cas :register-key first-key :value [-1 -3] :register-probe :replace})
+                        (gen/once {:type :invoke :f :cas :register-key cold-key :value [nil -4] :cold-probe :create})
+                        (gen/once {:type :invoke :f :cas :register-key cold-key :value [-4 -5] :cold-probe :replace}))
+     :generator (->RegisterGenerator ops 0 {first-key -3})
+     ;; Every worker thread is bound to node (thread mod node-count).
+     ;; With fewer workers than nodes, emit the reachable probes and let
+     ;; the checker report :unknown for the missing endpoints.
+     :final-generator (gen/on-threads
+                       #(and (integer? %) (< % (count (:nodes opts))))
+                       (gen/each-thread (gen/once (assoc cold-read :cold-probe :final))))
      :checker (checker/compose
-               {:linearizable (rcheck/linearizable-register-checker)
+               {:cold-key (rcheck/register-cold-key-checker)
+                :linearizable (rcheck/linearizable-register-checker)
                 :conditional-coverage (rcheck/register-conditional-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :cas)})}))
 
@@ -648,6 +668,81 @@
                   (throw cleanup)))))))
       (finally (s3/close-client! peer-conn)))))
 
+(defn- current-time-nanos
+  "Monotonic timestamp aligned with Jepsen's history `:time` origin when running
+  under `jepsen.core/run!`, falling back to `System/nanoTime` in isolated tests."
+  []
+  (if (some? util/*relative-time-origin*)
+    (util/relative-time-nanos)
+    (System/nanoTime)))
+
+(defn- upload-multipart-parts!
+  "Create a multipart upload, verify ListParts returns empty before any part is
+  uploaded (#10678), upload the first part and verify ListParts reports it,
+  then upload the second part."
+  [conn bucket key {:keys [seed part1-size part2-size reverse-order?]} stage-atom stage-times-atom upload-id-atom]
+  (let [p1 (s3/multipart-part-bytes seed 1 part1-size)
+        p2 (s3/multipart-part-bytes seed 2 part2-size)
+        [first-num first-bytes second-num second-bytes] (if reverse-order?
+                                                          [2 p2 1 p1]
+                                                          [1 p1 2 p2])]
+    (reset! stage-atom :create-multipart)
+    (let [uid (s3/create-multipart-upload! conn bucket key)]
+      (reset! upload-id-atom uid)
+      (reset! stage-atom :empty-list-parts)
+      (swap! stage-times-atom assoc :empty-list-parts-start-nanos (current-time-nanos))
+      (let [empty-parts (try
+                          (s3/list-parts! conn bucket key uid)
+                          (finally
+                            (swap! stage-times-atom assoc :empty-list-parts-end-nanos (current-time-nanos))))]
+        (when (seq empty-parts)
+          (throw (ex-info "Empty multipart upload unexpectedly returned parts"
+                          {:key key :upload-id uid :parts empty-parts}))))
+      ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
+      (reset! stage-atom :upload-first-part)
+      (let [first-part (s3/upload-part! conn bucket key uid first-num first-bytes)]
+        (reset! stage-atom :first-part-list-parts)
+        (swap! stage-times-atom assoc :first-part-list-parts-start-nanos (current-time-nanos))
+        (let [listed-parts (try
+                             (s3/list-parts! conn bucket key uid)
+                             (finally
+                               (swap! stage-times-atom assoc :first-part-list-parts-end-nanos (current-time-nanos))))
+              listed (first listed-parts)
+              expected-etag (s3/normalize-etag (:etag first-part))]
+          (when-not (and (= 1 (count listed-parts))
+                         (= first-num (:part-number listed))
+                         (= expected-etag (:etag listed))
+                         (= (long (alength first-bytes)) (:size listed)))
+            (throw (ex-info "ListParts after first UploadPart did not match uploaded part"
+                            {:key key :upload-id uid :expected-part first-num
+                             :expected-etag expected-etag :expected-size (alength first-bytes)
+                             :parts listed-parts}))))
+        (reset! stage-atom :upload-second-part)
+        (let [second-part (s3/upload-part! conn bucket key uid second-num second-bytes)]
+          {:upload-id uid
+           :stage-times @stage-times-atom
+           :parts (if reverse-order? [second-part first-part] [first-part second-part])})))))
+
+(defn- multipart-op-error
+  [conn bucket op node upload-id stage stage-times terminal-stage ^Throwable e]
+  (let [{:keys [class status code message]} (s3/classify-exception e)
+        terminal? (= stage terminal-stage)
+        key (get-in op [:value :key])
+        op' (cond-> op
+              (seq stage-times) (update :value merge stage-times))]
+    ;; Abort only when CompleteMultipartUpload was not attempted, or
+    ;; when it was definitely rejected. An indeterminate complete may
+    ;; already be the visible object; aborting it races the commit.
+    (when (and upload-id
+               (or (not terminal?)
+                   (and (= :complete-multipart terminal-stage)
+                        (#{:definite-fail :precondition :not-found} class))))
+      (try (s3/abort-multipart! conn bucket key upload-id) (catch Throwable _)))
+    (if terminal?
+      (assoc (handle-write-err op' e) :coordinator node :stage stage)
+      (assoc op' :type :fail :coordinator node :stage stage
+             :error [:multipart-before-complete class status code message]))))
+
 (defrecord MultipartClient [conn bucket node]
   client/Client
   (open! [this test node]
@@ -672,54 +767,39 @@
                             suppressed (assoc :suppressed-errors (mapv ex-message suppressed)))))))
 
       :complete-multipart
-      (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)
+      (let [key (get-in op [:value :key])
             upload-id (atom nil)
-            complete-attempted? (atom false)]
+            stage (atom :create-multipart)
+            stage-times (atom {})]
         (try
-          (let [uid (s3/create-multipart! conn bucket key)
-                _ (reset! upload-id uid)
-                ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
-                [r1 r2] (if reverse-order?
-                          (let [u2 (s3/upload-part! conn bucket key uid 2 p2)
-                                u1 (s3/upload-part! conn bucket key uid 1 p1)]
-                            [u1 u2])
-                          [(s3/upload-part! conn bucket key uid 1 p1)
-                           (s3/upload-part! conn bucket key uid 2 p2)])]
-            (reset! complete-attempted? true)
-            (let [res (s3/complete-multipart! conn bucket key uid [r1 r2])]
-              (assoc op :type :ok :value (merge (:value op) res))))
+          (let [{:keys [upload-id parts stage-times]}
+                (upload-multipart-parts! conn bucket key (:value op) stage stage-times upload-id)]
+            (reset! stage :complete-multipart)
+            (let [res (s3/complete-multipart! conn bucket key upload-id parts)]
+              (assoc op :type :ok :coordinator node
+                     :value (merge (:value op) res stage-times
+                                   {:empty-parts-count 0 :first-part-list-count 1}))))
           (catch Throwable e
-            (let [classified (s3/classify-exception e)
-                  cls (:class classified)]
-              ;; Abort only when CompleteMultipartUpload was not attempted, or
-              ;; when it was definitely rejected. An indeterminate complete may
-              ;; already be the visible object; aborting it races the commit.
-              (when (and @upload-id
-                         (or (not @complete-attempted?)
-                             (#{:definite-fail :precondition :not-found} cls)))
-                (try (s3/abort-multipart! conn bucket key @upload-id) (catch Throwable _)))
-              (if @complete-attempted?
-                (handle-write-err op e)
-                (assoc op :type :fail :error [:multipart-before-complete cls
-                                              (:status classified) (:code classified)
-                                              (:message classified)]))))))
+            (multipart-op-error conn bucket op node @upload-id @stage @stage-times :complete-multipart e))))
 
       :abort-multipart
       ;; Upload real parts (targeting a live key!) then explicitly AbortMultipartUpload
       ;; to verify aborted assemblies never become visible and never clobber existing data.
-      (let [{:keys [key seed part1-size part2-size]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)]
+      (let [key (get-in op [:value :key])
+            upload-id (atom nil)
+            stage (atom :create-multipart)
+            stage-times (atom {})]
         (try
-          (let [uid (s3/create-multipart! conn bucket key)]
-            (s3/upload-part! conn bucket key uid 1 p1)
-            (s3/upload-part! conn bucket key uid 2 p2)
-            (s3/abort-multipart! conn bucket key uid)
-            (assoc op :type :ok :value (assoc (:value op) :upload-id uid :aborted? true)))
+          (let [{:keys [upload-id stage-times]}
+                (upload-multipart-parts! conn bucket key (:value op) stage stage-times upload-id)]
+            (reset! stage :abort-multipart)
+            (s3/abort-multipart! conn bucket key upload-id)
+            (assoc op :type :ok :coordinator node
+                   :value (merge (:value op) stage-times
+                                 {:upload-id upload-id :aborted? true
+                                  :empty-parts-count 0 :first-part-list-count 1})))
           (catch Throwable e
-            (handle-write-err op e))))
+            (multipart-op-error conn bucket op node @upload-id @stage @stage-times :abort-multipart e))))
 
       (:get-object :final-get)
       (let [k (get-in op [:value :key])]
@@ -741,6 +821,10 @@
         nodes (:nodes opts)
         _ (when (and verify-etag? (< (count (distinct nodes)) 2))
             (throw (ex-info "The HTTP/1.0 ETag multipart probe requires at least two nodes" {})))
+        require-degraded? (or (:verify-degraded-empty-list-parts opts)
+                              (and (= #{:kill} (:faults opts))
+                                   (= [:one] (:kill-targets opts [:one]))
+                                   (>= (count (distinct nodes)) 3)))
         key-count (:key-count opts 3)
         seq-id (atom 0)
         ;; S3 and RustFS require every non-final part to be at least 5 MiB.
@@ -770,7 +854,9 @@
         final-gen (map (fn [i]
                          (gen/each-node
                           (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
-                       (range key-count))]
+                       (range key-count))
+        mp-checker (rcheck/multipart-checker
+                    {:require-degraded-empty-list-parts? require-degraded?})]
     {:client (MultipartClient. nil (:bucket opts) nil)
      :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
      :final-generator (if verify-etag?
@@ -778,9 +864,9 @@
                                     (gen/each-node (gen/once {:type :invoke :f :verify-http1-etag})))
                         final-gen)
      :checker (if verify-etag?
-                (checker/compose {:multipart (rcheck/multipart-checker)
+                (checker/compose {:multipart mp-checker
                                   :http1-etag (rcheck/multipart-http10-etag-checker nodes)})
-                (rcheck/multipart-checker))}))
+                mp-checker)}))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload
@@ -789,7 +875,7 @@
 (defrecord ListClient [conn bucket]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node (topo/node-name node)))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -797,7 +883,7 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [{:keys [node]} _test op]
     (case (:f op)
       :put
       (let [{:keys [key body]} (:value op)]
@@ -823,11 +909,12 @@
           (handle-read-err op e)))
 
       :final-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value items))
-        (catch Throwable e
-          (handle-read-err op e)))))
+      (let [op (assoc op :node node)]
+        (try
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value items))
+          (catch Throwable e
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -852,7 +939,11 @@
         mid-list-gen (fn [_ _] {:type :invoke :f :mid-list})]
     {:client (ListClient. nil (:bucket opts))
      :generator (gen/mix [put-gen put-gen put-gen del-gen mid-list-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :final-list}))
+     ;; One worker per reachable node. With fewer workers than nodes, finish
+     ;; and report missing coverage instead of waiting for an unbound node.
+     :final-generator (gen/on-threads
+                       #(and (integer? %) (< % (count (:nodes opts))))
+                       (gen/each-thread (gen/once {:type :invoke :f :final-list})))
      :checker (rcheck/list-consistency-checker)}))
 
 (def core-workloads
@@ -865,6 +956,13 @@
 (def storage-workloads stwork/storage-workloads)
 
 (def enterprise-workloads ework/enterprise-workloads)
+
+(def enterprise-stubs
+  (into {} (map (fn [[k build]]
+                  [k (fn [opts]
+                       (warn "Explicit enterprise stub, feature evidence unavailable" k)
+                       (assoc (build opts) :unimplemented-stub? true))])
+                ework/unimplemented-enterprise-stubs)))
 
 (def identity-and-encryption-workloads
   {:encrypted-version-history (partial enc/workload false)
@@ -896,6 +994,7 @@
 
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
+   :availability availability/workload
    :expansion-gate expansion/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)

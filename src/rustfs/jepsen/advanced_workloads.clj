@@ -29,6 +29,7 @@
             [rustfs.jepsen.table-recovery :as tables]
             [rustfs.jepsen.topology :as topo])
   (:import [java.io IOException]
+           [java.nio.charset StandardCharsets]
            [java.time Instant]
            [java.time.temporal ChronoUnit]
            [java.util.concurrent.locks ReentrantReadWriteLock]
@@ -333,12 +334,79 @@
 ;; 2. Cross-Pool Lock Hygiene & Dual-Commit Workload (`:cross-pool-lock-and-dual-commit`)
 ;; ---------------------------------------------------------------------------
 
+(defn- safe-path-segment? [s]
+  (boolean (and (string? s) (re-matches #"^[A-Za-z0-9._/@:-]+$" s)
+                (not (str/includes? s "..")))))
+
+(defn- version-hex-patterns [vid]
+  (let [s (str/trim (str vid))
+        stripped (str/replace (str/lower-case s) "-" "")
+        raw-uuid (when (re-matches #"[0-9a-f]{32}" stripped) stripped)
+        ascii-hex (apply str (map #(format "%02x" (bit-and % 0xff))
+                                  (.getBytes s StandardCharsets/UTF_8)))]
+    [raw-uuid ascii-hex]))
+
+(defn inspect-dual-pool-versions!
+  "Return the [key version] pairs witnessed in this node's xl.meta files.
+  A failed drive read is unknown. Every node is inspected once per final phase."
+  [test node bucket versions]
+  (let [drives (get-in topo/topologies [(:topology test) :drives-per-node])
+        keys (distinct (map :key versions))]
+    (when (and node drives (safe-path-segment? bucket) (every? safe-path-segment? keys))
+      (try
+        (let [script (str "set -eo pipefail; "
+                          "for drive in " (str/join " " (map topo/data-dir (range 1 (inc drives)))) "; do "
+                          "test -d \"$drive\"; for key in " (str/join " " (map #(str "'" % "'") keys)) "; do "
+                          "f=\"$drive/" bucket "/$key/xl.meta\"; if test -f \"$f\"; then "
+                          "printf '%s|' \"$key\"; od -An -v -tx1 \"$f\" | tr -d ' \\n'; echo; fi; done; done; echo DONE")
+              result (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+              lines (str/split-lines (str (get result node)))
+              files (group-by first (map #(str/split % #"\|" 2) (butlast lines)))]
+          (when (= "DONE" (last lines))
+            (vec (for [{:keys [key version-id]} versions
+                       :when (and (string? version-id) (not (str/blank? version-id)))
+                       :let [patterns (remove nil? (version-hex-patterns version-id))]
+                       :when (some (fn [[_ hex]] (some #(str/includes? hex %) patterns)) (files key))]
+                   [key version-id]))))
+        (catch Exception _ nil)))))
+
+(defn verify-cross-pool-locks!
+  "ttl_secs is the remaining lease, truncated to whole seconds (#9836).
+  Wait for the remainder plus rounding and a reaper tick. Never infer expiry
+  from elapsed_secs or from a single zero, which can still mean 999 ms left."
+  [request buckets sleep!]
+  (let [snapshot (fn []
+                   (let [doc (admin/response-json (request))
+                         rows (if (map? doc) (get doc "locks") doc)]
+                     (when (and (vector? rows)
+                                (every? #(string? (or (get % "resource") (get % "path"))) rows))
+                       (filterv (fn [r]
+                                  (let [resource (or (get r "resource") (get r "path"))]
+                                    (some #(or (= % (get r "bucket")) (= % resource)
+                                               (str/starts-with? resource (str % "/"))) buckets))) rows))))
+        before (snapshot)
+        ttls (map #(get % "ttl_secs") before)]
+    (cond
+      (or (nil? before) (not-every? #(and (number? %) (<= 0 % 60)) ttls)) {:top-locks-checked? false}
+      (empty? before) {:top-locks-checked? true :leaked-locks []}
+      :else
+      (let [wait-ms (+ 2250 (* 1000 (long (apply max ttls))))
+            _ (sleep! wait-ms)
+            after (snapshot)
+            seen (set (map admin/lock-identity before))
+            retained (filterv #(contains? seen (admin/lock-identity %)) after)
+            leaks (filterv #(and (some? (get % "since")) (some? (get % "owner"))
+                                 (number? (get % "ttl_secs")) (zero? (get % "ttl_secs"))) retained)]
+        {:top-locks-checked? (and (some? after) (empty? retained))
+         :wait-ms wait-ms :leaked-locks leaks}))))
+
 (defrecord CrossPoolLockClient [conn http endpoint base-bucket state]
   client/Client
   (open! [this test node]
     (assoc this
            :conn (node-client test node)
            :http (admin/make-http-client (:request-timeout-ms test 10000))
+           :node node
            :endpoint (topo/endpoint-url node (:s3-port test 9000))))
 
   (setup! [_ test]
@@ -381,7 +449,7 @@
               (s3/close-client! c)
               (admin/close-http-client! h)))))))
 
-  (invoke! [_ test op]
+  (invoke! [this test op]
     (let [ver-bkt (or (:ver-bucket @state) (str base-bucket "-xpool"))
           worm-bkt (or (:worm-bucket @state) (str base-bucket "-xpool-worm"))]
       (case (:f op)
@@ -391,6 +459,16 @@
             (let [{:keys [version-id sha256 etag]} (s3/put-object! conn ver-bkt key body)]
               (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256 :etag etag}))
             (catch Throwable e (write-err op e))))
+
+        :xpool-get
+        (let [{:keys [key]} (:value op)]
+          (try
+            (let [{:keys [version-id sha256 etag]} (s3/get-object! conn ver-bkt key)]
+              (assoc op :type :ok :value {:key key :found? true :version-id version-id :sha256 sha256 :etag etag}))
+            (catch Throwable e
+              (if (= :not-found (:class (s3/classify-exception e)))
+                (assoc op :type :ok :value {:key key :found? false})
+                (read-err op e)))))
 
         :xpool-ifmatch-mpu
         (let [{:keys [key seed part1-size]} (:value op)
@@ -426,29 +504,33 @@
                                           :worm-delete-succeeded? (:succeeded? del-res)
                                           :reject-status (:status del-res)}))))
 
+        :xpool-lock-verify
+        (try
+          (let [request #(admin/get-top-locks! {:http http :endpoint endpoint
+                                                 :access-key (:access-key test) :secret-key (:secret-key test)
+                                                 :timeout-ms (:request-timeout-ms test 5000)})
+                result (verify-cross-pool-locks! request #{ver-bkt worm-bkt} #(Thread/sleep %))]
+            (assoc op :type :ok :value (assoc result :endpoint endpoint)))
+          (catch Throwable e (read-err op e)))
+
         :xpool-final-verify
-        (locking state
-          (try
-            (let [vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
-                  worm-checks (vec
-                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
-                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
-                                   {:key k
-                                    :found? (boolean (:found? obs))
-                                    :sha-ok? (= sha256 (:sha256 obs))})))
-                  ;; Inspect locks only after all S3 reads finish (serialized across workers),
-                  ;; polling up to 5 attempts if any fresh (elapsed_secs < 2) lock appears.
-                  locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt]
-                                                {:max-attempts 5 :poll-ms 500})]
-              (assoc op :type :ok
-                     :value {:endpoint endpoint
-                             :top-locks-checked? (:checked? locks-res)
-                             :top-locks-status (:status locks-res)
-                             :leaked-locks (:leaked locks-res)
-                             :listed-versions (mapv #(select-keys % [:key :version-id :latest?]) vers)
-                             :dual-pool-versions []
-                             :worm-checks worm-checks}))
-            (catch Throwable e (read-err op e)))))))
+        (try
+          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
+                                                   :access-key (:access-key test) :secret-key (:secret-key test)})
+                            (catch Throwable _ nil))
+                pools (admin/pool-entries (admin/response-json p-resp))
+                vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
+                listed (when (sequential? vers) (mapv #(select-keys % [:key :version-id :latest?]) vers))
+                placement (when (seq listed)
+                            (inspect-dual-pool-versions! test (:node this) ver-bkt listed))
+                worm-checks (mapv (fn [[k {:keys [version-id sha256]}]]
+                                    (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                      {:key k :found? (:found? obs) :sha-ok? (= sha256 (:sha256 obs))}))
+                                  (:worm @state))]
+            (assoc op :type :ok :value {:endpoint endpoint :pool-count (when pools (count pools))
+                                        :listed-versions listed :placed-versions placement
+                                        :worm-checks worm-checks}))
+          (catch Throwable e (read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -456,8 +538,9 @@
     (admin/close-http-client! http)))
 
 (defn cross-pool-lock-and-dual-commit-workload
-  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, `If-Match` Multipart Complete,
-  and WORM + Rebalance chaos verifying zero orphan locks and zero duplicate versions."
+  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, GET, `If-Match` Multipart
+  Complete, and WORM + Rebalance chaos verifying zero orphan WRITE/READ locks
+  (including READ locks past TTL, `#9821`) and zero duplicate versions across pools."
   [opts]
   (let [key-count (:key-count opts 4)
         part1-size (max s3/s3-min-part-size (:multipart-part-bytes opts s3/s3-min-part-size))
@@ -468,14 +551,23 @@
                     {:type :invoke :f :xpool-put
                      :value {:key (str "xpool-k-" (mod i key-count))
                              :body (str "xpool-v-" i)}}))
+        get-gen (fn [_ _]
+                  (let [k (if (zero? (rand-int (inc key-count)))
+                            "xpool-mpu-hot"
+                            (str "xpool-k-" (rand-int key-count)))]
+                    {:type :invoke :f :xpool-get
+                     :value {:key k}}))
         mpu-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :xpool-ifmatch-mpu
                      :value {:key "xpool-mpu-hot" :seed i :part1-size part1-size}}))
         worm-gen (fn [_ _] {:type :invoke :f :xpool-worm-rebalance-probe})]
     {:client (CrossPoolLockClient. nil nil nil (:bucket opts) state)
-     :generator (gen/mix [put-gen put-gen put-gen mpu-gen worm-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :xpool-final-verify}))
+     :generator (gen/mix [put-gen put-gen get-gen get-gen mpu-gen worm-gen])
+     :final-generator (gen/phases
+                       (gen/each-node (gen/once {:type :invoke :f :xpool-final-verify}))
+                       ;; No foreground S3 queries while observing lease expiry.
+                       (gen/each-node (gen/once {:type :invoke :f :xpool-lock-verify})))
      :checker (acheck/cross-pool-lock-and-dual-commit-checker)}))
 
 ;; ---------------------------------------------------------------------------

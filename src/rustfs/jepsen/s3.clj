@@ -1128,13 +1128,24 @@
           (.uploads resp))))
 
 (defn list-parts!
-  "List uploaded parts for an in-progress multipart upload."
+  "List uploaded parts for an in-progress multipart upload, asserting a non-truncated response."
   [^S3Client client bucket key upload-id]
   (let [resp (.listParts client (-> (ListPartsRequest/builder)
                                     (.bucket bucket)
                                     (.key key)
                                     (.uploadId upload-id)
                                     (.build)))]
+    (when-not (= [bucket key upload-id] [(.bucket resp) (.key resp) (.uploadId resp)])
+      (throw (ex-info "ListParts returned an unexpected bucket, key or upload ID"
+                      {:expected [bucket key upload-id]
+                       :actual [(.bucket resp) (.key resp) (.uploadId resp)]})))
+    (when-not (false? (.isTruncated resp))
+      (throw (ex-info "ListParts returned a truncated or unspecified IsTruncated flag"
+                      {:bucket bucket
+                       :key key
+                       :upload-id upload-id
+                       :is-truncated (.isTruncated resp)
+                       :part-count (count (.parts resp))})))
     (mapv (fn [p]
             {:part-number (.partNumber p)
              :etag (normalize-etag (.eTag p))
