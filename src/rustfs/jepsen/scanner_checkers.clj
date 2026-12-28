@@ -893,9 +893,19 @@
 
           (seq quiet-errors)
           (into quiet-errors))
-        base-verdict (verdict :scanner-usage-verify final-op v errors
-                              (when append-only? #{:ilm-decrement-reflected? :certified-bucket-quota-503s}))
-        missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing
+        ;; Some releases expose pending work without a failure counter.
+        ;; A pending bucket is not proof of failed work or a failed save.
+        ;; Keep explicit debt (including legacy history) authoritative.
+        dirty? (contains? raw-v :dirty-pending-buckets)
+        pending (:dirty-pending-buckets raw-v)
+        counter-missing (when (and dirty? (not (and (number? pending) (zero? pending))))
+                          [:pending-bucket-convergence])
+        exempt (cond-> #{}
+                 append-only? (conj :ilm-decrement-reflected? :certified-bucket-quota-503s)
+                 (and dirty? (not (contains? raw-v :bucket-failure-debt)))
+                 (conj :bucket-failure-debt))
+        base-verdict (verdict :scanner-usage-verify final-op v errors exempt)
+        missing (into [] (concat (:missing-evidence base-verdict) counter-missing poll-missing quiet-missing
                                  (:missing-evidence inventory)))
         fence-mode (cond
                      legacy-mode? :legacy-usage-poll

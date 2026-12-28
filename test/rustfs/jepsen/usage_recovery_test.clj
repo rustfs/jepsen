@@ -76,12 +76,26 @@
         (invoke! "n1" :scanner-usage-poll nil))
       (doseq [node nodes :when (not (and (= node "n4") (#{:missing-final :missing-node} scenario)))]
         (select! (if (and (= :stale-cert scenario) (= node "n4")) :stale :certified) 3)
+        (when (= node "n4")
+          (let [path ["scanner/status" "metrics" "usage_freshness"]]
+            (case scenario
+              :pending (swap! resp assoc-in (conj path "dirty_pending_buckets") 1)
+              :no-counter (swap! resp update-in path dissoc "dirty_pending_buckets")
+              :bad-counter (swap! resp assoc-in (conj path "dirty_pending_buckets") -1)
+              :bad-debt (swap! resp assoc-in (conj path "bucket_failure_debt") -1)
+              :real-debt (swap! resp assoc-in (conj path "bucket_failure_debt") 1)
+              nil)))
         (invoke! node :scanner-usage-verify {:node node})))
     (mapv (fn [i op] (assoc op :index i :time (* i 1000000000))) (range) @events)))
 
 (deftest append-only-recovery-requires-both-checkers
   (doseq [[scenario expected]
           [[:complete [true true]]
+           [:pending [:unknown true]]
+           [:bad-counter [:unknown true]]
+           [:no-counter [:unknown true]]
+           [:bad-debt [:unknown true]]
+           [:real-debt [false true]]
            [:missing-node [:unknown :unknown]]
            [:missing-final [:unknown true]]
            [:missing-live [true :unknown]]
