@@ -316,6 +316,29 @@
       (is (false? (:valid? (checker/check chk nil unsupported {}))))
       (is (true? (:valid? (checker/check chk nil conflict {})))))))
 
+(deftest versioned-checker-orders-hard-deletes-against-version-reads
+  (let [chk (rcheck/versioned-checker)
+        version {:key "ver-0" :version-id "v1"}
+        write {:process 0 :type :ok :f :put-version :value (assoc version :sha256 "sha")}
+        read-start {:process 1 :type :invoke :f :get-version :value version}
+        absent (assoc read-start :type :ok :value (assoc version :found? false))
+        found (assoc absent :value (assoc version :found? true :sha256 "sha"))
+        delete-start {:process 2 :type :invoke :f :delete-version :value version}
+        delete-ack (assoc delete-start :type :ok)
+        listed {:process 3 :type :ok :f :final-list-versions :value {:versions [] :delete-markers []}}
+        check-events (fn [events] (checker/check chk nil (mk-history (into [write] (conj events listed))) {}))]
+    (testing "a later hard delete cannot excuse a completed read that missed the version"
+      (let [result (check-events [read-start absent delete-start delete-ack])]
+        (is (false? (:valid? result)))
+        (is (= :lost-acknowledged-version (get-in result [:errors 0 :type])))))
+    (testing "an overlapping hard delete may take effect before its acknowledgment"
+      (is (true? (:valid? (check-events [read-start delete-start absent delete-ack]))))
+      (is (true? (:valid? (check-events [delete-start read-start delete-ack found])))))
+    (testing "a read invoked after the delete acknowledgment must not find the version"
+      (is (true? (:valid? (check-events [delete-start delete-ack read-start absent]))))
+      (is (= :resurrected-deleted-version
+             (get-in (check-events [delete-start delete-ack read-start found]) [:errors 0 :type]))))))
+
 (deftest multipart-http10-etag-checker-requires-every-peer
   (let [chk (rcheck/multipart-http10-etag-checker [:n1 :n2])
         n1 {:type :ok :f :verify-http1-etag :value {:node :n1 :peer :n2}}
@@ -403,6 +426,41 @@
           result (checker/check chk nil hist {})]
       (is (false? (:valid? result)))
       (is (= [{:type :duplicate-listed-key :key "list-k-1" :count 2}] (:errors result))))))
+
+(deftest list-checker-requires-final-evidence-from-every-configured-node
+  (let [chk (rcheck/list-consistency-checker)
+        test {:nodes [:node-a "node-b"]}
+        put {:process 0 :type :ok :f :put :value {:key "list-k-1"}}
+        list-a {:process 1 :type :ok :f :final-list :node "node-a"
+                :value [{:key "list-k-1"}]}
+        list-b (assoc list-a :process 2 :node "node-b")
+        check-history (fn [lists] (checker/check chk test (mk-history (into [put] lists)) {}))]
+    (doseq [lists [[list-a]
+                   [list-a (assoc list-a :process 2)]
+                   [list-a (assoc list-b :node "unconfigured")]
+                   [list-a (dissoc list-b :node)]
+                   [list-a (assoc list-b :type :fail)]]]
+      (let [result (check-history lists)]
+        (is (= :unknown (:valid? result)) (pr-str lists))
+        (is (= #{"node-b"} (:missing-final-list-nodes result)))))
+    (is (true? (:valid? (check-history [list-a list-b]))))
+    (is (false? (:valid? (check-history [(assoc list-a :value [])]))))))
+
+(deftest list-client-tags-final-list-with-its-connection-node
+  (let [base (:client (workloads/list-workload {:bucket "bucket"}))
+        test {:s3-port 9100}
+        invoke {:type :invoke :f :final-list :process 0}
+        listed [{:key "list-d1/k-1"}]]
+    (with-redefs [s3/make-client :endpoint
+                  s3/list-objects! (fn [conn bucket & opts]
+                                     (is (= "http://node-b:9100" conn))
+                                     (is (= "bucket" bucket))
+                                     (is (= [:prefix "list-"] opts))
+                                     listed)]
+      (let [result (client/invoke! (client/open! base test :node-b) test invoke)]
+        (is (= :ok (:type result)))
+        (is (= "node-b" (:node result)))
+        (is (= listed (:value result)))))))
 
 (deftest audit-p0-silent-corruption-and-anti-vacuous-regression-tests
   (testing "[P0-1] HTTP 200 corrupt/empty payload on RegisterClient & AppendClient is NEVER swallowed as :fail or nil"
