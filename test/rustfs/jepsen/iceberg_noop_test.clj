@@ -8,14 +8,15 @@
 
 (def bucket "catalog-ffff0000-0000-0000-0000-000000000000")
 (def opts {:nodes ["n1" "n2" "n3" "n4"] :topology :4x1 :faults #{:kill}})
-(def files (#'ino/fixture bucket))
+(def table-root (str "s3://" bucket "/tables/77777777-7777-7777-7777-777777777777"))
+(def files (#'ino/fixture bucket table-root))
 (def hashes (update-vals files s3/sha256-hex))
 (defn snapshot [id]
   {:id id :seq (- id 100) :operation (if (= id 101) "append" "overwrite")
    :parent (when (= id 102) 101)
-   :list (str (#'ino/root bucket) "/metadata/snap-" id ".avro")})
+   :list (str table-root "/metadata/snap-" id ".avro")})
 (defn head [n ids]
-  {:uuid "uuid" :generation n :token (str "token-" n) :location (str "meta-" n)
+  {:root table-root :uuid "uuid" :generation n :token (str "token-" n) :location (str "meta-" n)
    :current (last ids) :main (last ids) :branch "branch" :snapshots (mapv snapshot ids)})
 (def initial (head 2 [101]))
 (def committed (head 3 [101 102]))
@@ -35,15 +36,18 @@
 
 (deftest real-iceberg-v2-data
   (is (= 4 (count files)))
+  (is (= "tables/77777777-7777-7777-7777-777777777777/metadata/append.avro"
+         (#'ino/key-for bucket table-root "metadata/append.avro")))
+  (is (thrown? Exception (#'ino/fixture bucket "s3://other/tables/bad")))
   (is (contains? workloads/explicitly-configured-workloads :s3-tables-merge))
   (doseq [[k raw] files]
     (let [s (String. ^bytes raw "ISO-8859-1")]
       (if (.endsWith k ".avro")
         (do (is (.startsWith s "Obj\u0001"))
-            (is (.contains s (#'ino/root bucket)))
+            (is (.contains s table-root))
             (is (not (.contains s "catalog-00000000-"))))
         (do (is (.startsWith s "PAR1")) (is (.endsWith s "PAR1"))))))
-  (let [body (#'ino/commit bucket "uuid" :overwrite)
+  (let [body (#'ino/commit table-root "uuid" :overwrite)
         snap (get-in body ["updates" 0 "snapshot"])]
     (is (= 101 (get-in body ["requirements" 1 "snapshot-id"])))
     (is (= 101 (get snap "parent-snapshot-id")))

@@ -1,7 +1,7 @@
 """Build the one-file Iceberg v2 fixture in the repository root.
 
 Run with Python 3.12, pyiceberg==0.10.0, pyarrow==20.0.0 and fastavro==1.12.0.
-Jepsen only substitutes the equal-width ASCII bucket in uncompressed Avro.
+Jepsen only substitutes the equal-width ASCII table path in uncompressed Avro.
 """
 import base64
 from datetime import date
@@ -26,7 +26,7 @@ from pyiceberg.typedef import Record
 from pyiceberg.types import DateType, LongType, NestedField
 
 BUCKET = "catalog-00000000-0000-0000-0000-000000000000"
-ROOT = f"s3://{BUCKET}/.rustfs-table/warehouses/default/namespaces/ns_a/tables/txn"
+ROOT = f"s3://{BUCKET}/tables/11111111-1111-1111-1111-111111111111"
 MANIFEST = "metadata/append.avro"
 DATA = "data/dt=2024-01-01/part-1.parquet"
 TARGET = Path("src/rustfs/jepsen/iceberg_fixture.edn")
@@ -82,11 +82,11 @@ def fixture(tmp: Path) -> dict[str, bytes]:
 
 def validate(files: dict[str, bytes]) -> None:
     for target in [BUCKET, BUCKET.replace("0", "f")]:
-        root = ROOT.replace(BUCKET, target)
+        root = ROOT.replace(BUCKET, target).replace("1", "a")
         def read(key):
             raw = files[key]
-            assert raw.count(BUCKET.encode()) == 1
-            return fastavro.reader(io.BytesIO(raw.replace(BUCKET.encode(), target.encode())))
+            assert raw.count(ROOT.encode()) == 1
+            return fastavro.reader(io.BytesIO(raw.replace(ROOT.encode(), root.encode())))
         manifest = read(MANIFEST)
         [entry] = list(manifest)
         assert entry["status"] == 1 and entry["snapshot_id"] == 101
