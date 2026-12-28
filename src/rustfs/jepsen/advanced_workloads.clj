@@ -26,8 +26,10 @@
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.rolling-upgrade-cas :as rucas]
             [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.table-recovery :as tables]
             [rustfs.jepsen.topology :as topo])
   (:import [java.io IOException]
+           [java.nio.charset StandardCharsets]
            [java.time Instant]
            [java.time.temporal ChronoUnit]
            [java.util.concurrent.locks ReentrantReadWriteLock]
@@ -332,12 +334,79 @@
 ;; 2. Cross-Pool Lock Hygiene & Dual-Commit Workload (`:cross-pool-lock-and-dual-commit`)
 ;; ---------------------------------------------------------------------------
 
+(defn- safe-path-segment? [s]
+  (boolean (and (string? s) (re-matches #"^[A-Za-z0-9._/@:-]+$" s)
+                (not (str/includes? s "..")))))
+
+(defn- version-hex-patterns [vid]
+  (let [s (str/trim (str vid))
+        stripped (str/replace (str/lower-case s) "-" "")
+        raw-uuid (when (re-matches #"[0-9a-f]{32}" stripped) stripped)
+        ascii-hex (apply str (map #(format "%02x" (bit-and % 0xff))
+                                  (.getBytes s StandardCharsets/UTF_8)))]
+    [raw-uuid ascii-hex]))
+
+(defn inspect-dual-pool-versions!
+  "Return the [key version] pairs witnessed in this node's xl.meta files.
+  A failed drive read is unknown. Every node is inspected once per final phase."
+  [test node bucket versions]
+  (let [drives (get-in topo/topologies [(:topology test) :drives-per-node])
+        keys (distinct (map :key versions))]
+    (when (and node drives (safe-path-segment? bucket) (every? safe-path-segment? keys))
+      (try
+        (let [script (str "set -eo pipefail; "
+                          "for drive in " (str/join " " (map topo/data-dir (range 1 (inc drives)))) "; do "
+                          "test -d \"$drive\"; for key in " (str/join " " (map #(str "'" % "'") keys)) "; do "
+                          "f=\"$drive/" bucket "/$key/xl.meta\"; if test -f \"$f\"; then "
+                          "printf '%s|' \"$key\"; od -An -v -tx1 \"$f\" | tr -d ' \\n'; echo; fi; done; done; echo DONE")
+              result (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+              lines (str/split-lines (str (get result node)))
+              files (group-by first (map #(str/split % #"\|" 2) (butlast lines)))]
+          (when (= "DONE" (last lines))
+            (vec (for [{:keys [key version-id]} versions
+                       :when (and (string? version-id) (not (str/blank? version-id)))
+                       :let [patterns (remove nil? (version-hex-patterns version-id))]
+                       :when (some (fn [[_ hex]] (some #(str/includes? hex %) patterns)) (files key))]
+                   [key version-id]))))
+        (catch Exception _ nil)))))
+
+(defn verify-cross-pool-locks!
+  "ttl_secs is the remaining lease, truncated to whole seconds (#9836).
+  Wait for the remainder plus rounding and a reaper tick. Never infer expiry
+  from elapsed_secs or from a single zero, which can still mean 999 ms left."
+  [request buckets sleep!]
+  (let [snapshot (fn []
+                   (let [doc (admin/response-json (request))
+                         rows (if (map? doc) (get doc "locks") doc)]
+                     (when (and (vector? rows)
+                                (every? #(string? (or (get % "resource") (get % "path"))) rows))
+                       (filterv (fn [r]
+                                  (let [resource (or (get r "resource") (get r "path"))]
+                                    (some #(or (= % (get r "bucket")) (= % resource)
+                                               (str/starts-with? resource (str % "/"))) buckets))) rows))))
+        before (snapshot)
+        ttls (map #(get % "ttl_secs") before)]
+    (cond
+      (or (nil? before) (not-every? #(and (number? %) (<= 0 % 60)) ttls)) {:top-locks-checked? false}
+      (empty? before) {:top-locks-checked? true :leaked-locks []}
+      :else
+      (let [wait-ms (+ 2250 (* 1000 (long (apply max ttls))))
+            _ (sleep! wait-ms)
+            after (snapshot)
+            seen (set (map admin/lock-identity before))
+            retained (filterv #(contains? seen (admin/lock-identity %)) after)
+            leaks (filterv #(and (some? (get % "since")) (some? (get % "owner"))
+                                 (number? (get % "ttl_secs")) (zero? (get % "ttl_secs"))) retained)]
+        {:top-locks-checked? (and (some? after) (empty? retained))
+         :wait-ms wait-ms :leaked-locks leaks}))))
+
 (defrecord CrossPoolLockClient [conn http endpoint base-bucket state]
   client/Client
   (open! [this test node]
     (assoc this
            :conn (node-client test node)
            :http (admin/make-http-client (:request-timeout-ms test 10000))
+           :node node
            :endpoint (topo/endpoint-url node (:s3-port test 9000))))
 
   (setup! [_ test]
@@ -380,7 +449,7 @@
               (s3/close-client! c)
               (admin/close-http-client! h)))))))
 
-  (invoke! [_ test op]
+  (invoke! [this test op]
     (let [ver-bkt (or (:ver-bucket @state) (str base-bucket "-xpool"))
           worm-bkt (or (:worm-bucket @state) (str base-bucket "-xpool-worm"))]
       (case (:f op)
@@ -390,6 +459,16 @@
             (let [{:keys [version-id sha256 etag]} (s3/put-object! conn ver-bkt key body)]
               (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256 :etag etag}))
             (catch Throwable e (write-err op e))))
+
+        :xpool-get
+        (let [{:keys [key]} (:value op)]
+          (try
+            (let [{:keys [version-id sha256 etag]} (s3/get-object! conn ver-bkt key)]
+              (assoc op :type :ok :value {:key key :found? true :version-id version-id :sha256 sha256 :etag etag}))
+            (catch Throwable e
+              (if (= :not-found (:class (s3/classify-exception e)))
+                (assoc op :type :ok :value {:key key :found? false})
+                (read-err op e)))))
 
         :xpool-ifmatch-mpu
         (let [{:keys [key seed part1-size]} (:value op)
@@ -425,29 +504,33 @@
                                           :worm-delete-succeeded? (:succeeded? del-res)
                                           :reject-status (:status del-res)}))))
 
+        :xpool-lock-verify
+        (try
+          (let [request #(admin/get-top-locks! {:http http :endpoint endpoint
+                                                 :access-key (:access-key test) :secret-key (:secret-key test)
+                                                 :timeout-ms (:request-timeout-ms test 5000)})
+                result (verify-cross-pool-locks! request #{ver-bkt worm-bkt} #(Thread/sleep %))]
+            (assoc op :type :ok :value (assoc result :endpoint endpoint)))
+          (catch Throwable e (read-err op e)))
+
         :xpool-final-verify
-        (locking state
-          (try
-            (let [vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
-                  worm-checks (vec
-                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
-                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
-                                   {:key k
-                                    :found? (boolean (:found? obs))
-                                    :sha-ok? (= sha256 (:sha256 obs))})))
-                  ;; Inspect locks only after all S3 reads finish (serialized across workers),
-                  ;; polling up to 5 attempts if any fresh (elapsed_secs < 2) lock appears.
-                  locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt]
-                                                {:max-attempts 5 :poll-ms 500})]
-              (assoc op :type :ok
-                     :value {:endpoint endpoint
-                             :top-locks-checked? (:checked? locks-res)
-                             :top-locks-status (:status locks-res)
-                             :leaked-locks (:leaked locks-res)
-                             :listed-versions (mapv #(select-keys % [:key :version-id :latest?]) vers)
-                             :dual-pool-versions []
-                             :worm-checks worm-checks}))
-            (catch Throwable e (read-err op e)))))))
+        (try
+          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
+                                                   :access-key (:access-key test) :secret-key (:secret-key test)})
+                            (catch Throwable _ nil))
+                pools (admin/pool-entries (admin/response-json p-resp))
+                vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
+                listed (when (sequential? vers) (mapv #(select-keys % [:key :version-id :latest?]) vers))
+                placement (when (seq listed)
+                            (inspect-dual-pool-versions! test (:node this) ver-bkt listed))
+                worm-checks (mapv (fn [[k {:keys [version-id sha256]}]]
+                                    (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                      {:key k :found? (:found? obs) :sha-ok? (= sha256 (:sha256 obs))}))
+                                  (:worm @state))]
+            (assoc op :type :ok :value {:endpoint endpoint :pool-count (when pools (count pools))
+                                        :listed-versions listed :placed-versions placement
+                                        :worm-checks worm-checks}))
+          (catch Throwable e (read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -455,8 +538,9 @@
     (admin/close-http-client! http)))
 
 (defn cross-pool-lock-and-dual-commit-workload
-  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, `If-Match` Multipart Complete,
-  and WORM + Rebalance chaos verifying zero orphan locks and zero duplicate versions."
+  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, GET, `If-Match` Multipart
+  Complete, and WORM + Rebalance chaos verifying zero orphan WRITE/READ locks
+  (including READ locks past TTL, `#9821`) and zero duplicate versions across pools."
   [opts]
   (let [key-count (:key-count opts 4)
         part1-size (max s3/s3-min-part-size (:multipart-part-bytes opts s3/s3-min-part-size))
@@ -467,14 +551,23 @@
                     {:type :invoke :f :xpool-put
                      :value {:key (str "xpool-k-" (mod i key-count))
                              :body (str "xpool-v-" i)}}))
+        get-gen (fn [_ _]
+                  (let [k (if (zero? (rand-int (inc key-count)))
+                            "xpool-mpu-hot"
+                            (str "xpool-k-" (rand-int key-count)))]
+                    {:type :invoke :f :xpool-get
+                     :value {:key k}}))
         mpu-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :xpool-ifmatch-mpu
                      :value {:key "xpool-mpu-hot" :seed i :part1-size part1-size}}))
         worm-gen (fn [_ _] {:type :invoke :f :xpool-worm-rebalance-probe})]
     {:client (CrossPoolLockClient. nil nil nil (:bucket opts) state)
-     :generator (gen/mix [put-gen put-gen put-gen mpu-gen worm-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :xpool-final-verify}))
+     :generator (gen/mix [put-gen put-gen get-gen get-gen mpu-gen worm-gen])
+     :final-generator (gen/phases
+                       (gen/each-node (gen/once {:type :invoke :f :xpool-final-verify}))
+                       ;; No foreground S3 queries while observing lease expiry.
+                       (gen/each-node (gen/once {:type :invoke :f :xpool-lock-verify})))
      :checker (acheck/cross-pool-lock-and-dual-commit-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -594,6 +687,48 @@
 ;; 4. Equal-Length Donor Shard Provenance Workload (`:donor-shard-provenance`)
 ;; ---------------------------------------------------------------------------
 
+(defn verify-swapped-shard-on-disk!
+  "Verify the physical on-disk swapped `part.1` shard on `(:node swap-res)` via
+  SSH using `sha256sum`, comparing it against the original target shard (backup
+  file or pre-swap digest) and the donor shard."
+  [test swap-res]
+  (let [{:keys [node target-part donor-part backup-part
+                target-shard-sha256 donor-shard-sha256]} swap-res]
+    (if-not (and node (seq target-part))
+      {:physical-shard-checked? false
+       :reason :missing-swap-target}
+      (try
+        (let [script (str "cur=$([ -f \"" target-part "\" ] && sha256sum \"" target-part "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "orig=$([ -n \"" (or backup-part "") "\" ] && [ -f \"" (or backup-part "") "\" ] && sha256sum \"" (or backup-part "") "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "don=$([ -n \"" (or donor-part "") "\" ] && [ -f \"" (or donor-part "") "\" ] && sha256sum \"" (or donor-part "") "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "printf '%s|%s|%s\\n' \"$cur\" \"$orig\" \"$don\"")
+              res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+              raw (str/trim (str (get res node "")))
+              [cur-raw orig-raw don-raw] (str/split raw #"\|" 3)
+              cur (when-not (str/blank? cur-raw) (str/trim cur-raw))
+              orig (or (when-not (str/blank? orig-raw) (str/trim orig-raw))
+                       (when-not (str/blank? target-shard-sha256) target-shard-sha256))
+              don (or (when-not (str/blank? don-raw) (str/trim don-raw))
+                      (when-not (str/blank? donor-shard-sha256) donor-shard-sha256))
+              checked? (boolean (and (seq cur) (seq orig) (seq don) (not= orig don)
+                                     (= target-shard-sha256 orig)
+                                     (= donor-shard-sha256 don)))
+              still-donor? (boolean (and (seq cur) (seq don) (= cur don)))
+              repaired? (boolean (and (seq cur) (seq orig) (= cur orig) (not still-donor?)))]
+          {:physical-shard-checked? checked?
+           :node node
+           :target-part target-part
+           :current-shard-sha256 cur
+           :original-target-shard-sha256 orig
+           :donor-shard-sha256 don
+           :physical-shard-still-donor? still-donor?
+           :physical-shard-repaired? (when checked? repaired?)})
+        (catch Throwable e
+          {:physical-shard-checked? false
+           :node node
+           :target-part target-part
+           :error (.getMessage e)})))))
+
 (defrecord DonorShardProvenanceClient [conn http endpoint bucket obj-size state backups]
   client/Client
   (open! [this test node]
@@ -650,41 +785,42 @@
 
       :provenance-deep-heal
       (try
-        (let [pairs (vals (:pairs @state))
-              target-node (first (:nodes test))
-              swap-res (when (and (seq pairs) target-node)
-                         (rnem/inject-donor-shard-swap! test target-node 1 bucket "target-" "donor-" backups))
-              swapped? (boolean (:swapped? swap-res))
-              heal-resp (admin/trigger-bucket-heal! {:http http
-                                                     :endpoint endpoint
-                                                     :bucket bucket
-                                                     :scan-mode 2
-                                                     :recursive? true
-                                                     :access-key (:access-key test)
-                                                     :secret-key (:secret-key test)
-                                                     :timeout-ms 30000})
-              body-lc (str/lower-case (str (:body heal-resp)))
-              checks (for [{:keys [target-key target-sha256 donor-sha256]} pairs]
-                       (let [obs (try (observe-object conn bucket target-key)
-                                      (catch Throwable _ {:found? false :fail-closed? true}))]
-                         {:key target-key
-                          :donor-returned? (and (:found? obs) (= donor-sha256 (:sha256 obs)))
-                          :repaired? (and (:found? obs) (= target-sha256 (:sha256 obs)))
-                          :fail-closed? (not (:found? obs))}))
-              donor-returned? (boolean (some :donor-returned? checks))
-              repaired-or-rejected? (boolean (every? #(or (:repaired? %) (:fail-closed? %)) checks))
-              false-healthy? (and swapped?
-                                  (str/includes? body-lc "verified_healthy")
-                                  (not repaired-or-rejected?))]
+        (let [{:keys [target-key donor-key]} (first (sort-by :target-key (vals (:pairs @state))))
+              node (first (:nodes test))
+              swap-res (when (and target-key donor-key node)
+                         (rnem/inject-donor-shard-swap! test node 1 bucket
+                                                        (str target-key "/") (str donor-key "/") backups))
+              swapped? (true? (:swapped? swap-res))
+              _ (swap! state assoc :probe-key target-key)
+              ;; A successful read may be reconstructed from parity. Capture
+              ;; the response during substitution, before triggering the heal.
+              during (when swapped?
+                       (try {:status 200 :sha256 (:sha256 (s3/get-object! conn bucket target-key))}
+                            (catch Throwable e (select-keys (s3/classify-exception e) [:status :code]))))
+              heal-resp (when swapped?
+                          (try (admin/wait-bucket-heal! {:http http :endpoint endpoint :bucket bucket
+                                                         :scan-mode 2 :recursive? true
+                                                         :access-key (:access-key test) :secret-key (:secret-key test)
+                                                         :timeout-ms 30000 :wait-timeout-ms 45000})
+                               (catch Exception _ nil)))
+              summary (get (admin/response-json heal-resp) "summary")
+              completed? (and (number? (:status heal-resp)) (<= 200 (:status heal-resp) 299)
+                              (or (true? (:heal-complete? heal-resp))
+                                  (contains? #{"verified_healthy" "healed" "finished"} summary)))
+              physical (when swapped? (verify-swapped-shard-on-disk! test swap-res))]
           (assoc op :type :ok
-                 :value {:swap-observed? swapped?
-                         :swap-details swap-res
-                         :heal-status (:status heal-resp)
-                         :marked-verified-healthy-unrepaired? false-healthy?
-                         :donor-bytes-returned? donor-returned?
-                         :repaired-or-rejected? repaired-or-rejected?
-                         :checks (vec checks)}))
-        (catch Throwable e (read-err op e)))))
+                 :value {:key target-key :swap-observed? swapped? :swap-details swap-res
+                         :during during :heal-status (:status heal-resp) :heal-summary summary
+                         :heal-complete? (boolean completed?) :physical-shard-check physical}))
+        (catch Throwable e (read-err op e)))
+
+      :provenance-final-get
+      (if-let [k (:probe-key @state)]
+        (try
+          (let [obs (retry-transient-read! #(observe-object conn bucket k))]
+            (assoc op :type :ok :value (assoc (select-keys obs [:found? :sha256]) :key k :endpoint endpoint)))
+          (catch Throwable e (read-err op e)))
+        (assoc op :type :fail :error :no-probe-key))))
 
   (teardown! [_ test]
     (when (seq @backups)
@@ -709,7 +845,9 @@
     {:client (DonorShardProvenanceClient. nil nil nil (:bucket opts) obj-size state backups)
      :warmup-generator (apply gen/phases seed-ops)
      :generator get-gen
-     :final-generator (gen/once {:type :invoke :f :provenance-deep-heal})
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :provenance-deep-heal})
+                       (gen/each-node (gen/once {:type :invoke :f :provenance-final-get})))
      :checker (acheck/donor-shard-provenance-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -997,135 +1135,7 @@
 ;; 7. S3 Tables Cross-Namespace Rename Chaos Workload (`:s3-tables-rename-chaos`)
 ;; ---------------------------------------------------------------------------
 
-(defrecord S3TablesRenameClient [http endpoint warehouse state]
-  client/Client
-  (open! [this test node]
-    (assoc this
-           :http (admin/make-http-client (:request-timeout-ms test 10000))
-           :endpoint (topo/endpoint-url node (:s3-port test 9000))))
-
-  (setup! [_ test]
-    (locking state
-      (when-not (:setup-done? @state)
-        (let [ep (topo/endpoint-url (first (:nodes test)) (:s3-port test 9000))
-              c (node-client test (first (:nodes test)))
-              h (admin/make-http-client 10000)
-              ak (:access-key test)
-              sk (:secret-key test)]
-          (try
-            (let [cfg (admin/admin-request! {:http h :endpoint ep :method "GET"
-                                             :path (:s3-tables-config admin/paths)
-                                             :access-key ak :secret-key sk})
-                  cfg-ok? (and (number? (:status cfg)) (<= 200 (:status cfg) 299))
-                  ready? (if cfg-ok?
-                           (do
-                             (s3/ensure-bucket! c warehouse :versioned? false)
-                             (let [en (admin/admin-request! {:http h :endpoint ep :method "PUT"
-                                                             :path (admin/table-bucket-path warehouse)
-                                                             :access-key ak :secret-key sk})
-                                   na (admin/s3-tables-create-namespace! {:http h :endpoint ep :prefix warehouse :namespace "ns_a"
-                                                                          :access-key ak :secret-key sk})
-                                   nb (admin/s3-tables-create-namespace! {:http h :endpoint ep :prefix warehouse :namespace "ns_b"
-                                                                          :access-key ak :secret-key sk})
-                                   tb (admin/s3-tables-create-table! {:http h :endpoint ep :prefix warehouse :namespace "ns_a"
-                                                                      :table "tbl_chaos" :access-key ak :secret-key sk})]
-                               (and (number? (:status en)) (<= 200 (:status en) 299)
-                                    (number? (:status na)) (<= 200 (:status na) 299)
-                                    (number? (:status nb)) (<= 200 (:status nb) 299)
-                                    (number? (:status tb)) (<= 200 (:status tb) 299))))
-                           false)]
-              (swap! state assoc :tables-configured? ready? :current-ns "ns_a" :setup-done? true))
-            (catch Throwable _
-              (swap! state assoc :tables-configured? false :setup-done? true))
-            (finally
-              (s3/close-client! c)
-              (admin/close-http-client! h)))))))
-
-  (invoke! [_ test op]
-    (let [ak (:access-key test)
-          sk (:secret-key test)]
-      (case (:f op)
-        :table-rename
-        (if-not (:tables-configured? @state)
-          (assoc op :type :fail :error :s3-tables-unconfigured)
-          (let [[src dst] (if (= "ns_a" (:current-ns @state)) ["ns_a" "ns_b"] ["ns_b" "ns_a"])]
-            (try
-              (let [resp (admin/s3-tables-rename-table! {:http http :endpoint endpoint :prefix warehouse
-                                                         :src-ns src :src-table "tbl_chaos"
-                                                         :dst-ns dst :dst-table "tbl_chaos"
-                                                         :access-key ak :secret-key sk})
-                    st (:status resp)
-                    body (str (:body resp))]
-                (if (<= 200 st 299)
-                  (do
-                    (swap! state assoc :current-ns dst)
-                    (assoc op :type :ok :value {:src-ns src :dst-ns dst :status st}))
-                  (assoc op :type (if (#{400 404 409 412} st) :fail :info)
-                         :value {:src-ns src :dst-ns dst :status st
-                                 :active-rename-503? (and (= 503 st) (str/includes? body "active_rename_id"))}
-                         :error [:rename-http-status st])))
-              (catch Throwable e (write-err op e)))))
-
-        :table-catalog-probe
-        (if-not (:tables-configured? @state)
-          (assoc op :type :fail :error :s3-tables-unconfigured)
-          (try
-            (let [ra (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_a"
-                                                    :access-key ak :secret-key sk})
-                  rb (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_b"
-                                                    :access-key ak :secret-key sk})]
-              (assoc op :type :ok :value {:endpoint endpoint
-                                          :ns-a-status (:status ra)
-                                          :ns-b-status (:status rb)}))
-            (catch Throwable e (read-err op e))))
-
-        :table-rename-final-verify
-        (if-not (:tables-configured? @state)
-          (assoc op :type :ok :value {:unconfigured? true :reason :s3-tables-unconfigured})
-          (try
-            (let [ra (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_a"
-                                                    :access-key ak :secret-key sk})
-                  rb (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_b"
-                                                    :access-key ak :secret-key sk})
-                  ids-a (set (map #(get % "name") (get (admin/response-json ra) "identifiers")))
-                  ids-b (set (map #(get % "name") (get (admin/response-json rb) "identifiers")))
-                  in-a? (contains? ids-a "tbl_chaos")
-                  in-b? (contains? ids-b "tbl_chaos")
-                  ;; Post-heal probe rename confirms warehouse is NOT stuck on active_rename_id 503
-                  [psrc pdst] (if in-a? ["ns_a" "ns_b"] ["ns_b" "ns_a"])
-                  probe (when (or in-a? in-b?)
-                          (admin/s3-tables-rename-table! {:http http :endpoint endpoint :prefix warehouse
-                                                          :src-ns psrc :src-table "tbl_chaos"
-                                                          :dst-ns pdst :dst-table "tbl_chaos"
-                                                          :access-key ak :secret-key sk}))
-                  stuck-503? (boolean (and probe
-                                           (= 503 (:status probe))
-                                           (str/includes? (str (:body probe)) "active_rename_id")))]
-              (assoc op :type :ok
-                     :value {:endpoint endpoint
-                             :catalog-tables {:ns-a (vec (sort ids-a)) :ns-b (vec (sort ids-b))}
-                             :active-rename-id-stuck? stuck-503?
-                             :post-heal-rename-503? (= 503 (:status probe))
-                             :table-lost? (and (not in-a?) (not in-b?))
-                             :table-duplicated? (and in-a? in-b?)
-                             :rename-attempts-observed? true}))
-            (catch Throwable e (read-err op e)))))))
-
-  (teardown! [_ _test])
-  (close! [_ _test] (admin/close-http-client! http)))
-
-(defn s3-tables-rename-chaos-workload
-  "Concurrent cross-namespace `RenameTable` + catalog visibility probes under
-  kills/disconnects verifying restart recovery without 503 `active_rename_id` wedge."
-  [opts]
-  (let [warehouse (str (:bucket opts "jepsen") "-tables")
-        state (atom {:tables-configured? false :current-ns "ns_a"})
-        rename-gen (fn [_ _] {:type :invoke :f :table-rename})
-        probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})]
-    {:client (S3TablesRenameClient. nil nil warehouse state)
-     :generator (gen/mix [rename-gen rename-gen probe-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify}))
-     :checker (acheck/s3-tables-rename-chaos-checker)}))
+(def s3-tables-rename-chaos-workload tables/workload)
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Versioned Site-Replication Bulk Purge Workload (`:versioned-site-repl-bulk-purge`)

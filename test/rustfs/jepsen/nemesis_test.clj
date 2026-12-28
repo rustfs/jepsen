@@ -172,9 +172,11 @@
                              :sha256sum (str @digest "  " rdb/binary-path)
                              :test nil
                              :chmod nil))]
-      (rdb/install-release! test)
-      (is (= [:mountpoint :sha256sum :test] @calls))
-      (reset! calls [])
+      (doseq [opts [test (-> test (dissoc :expansion-gate?) (assoc :workload :list))
+                    (assoc test :workload :scanner-usage-convergence :expansion-gate? false)]]
+        (rdb/install-release! opts)
+        (is (= [:mountpoint :sha256sum :test] @calls))
+        (reset! calls []))
       (reset! digest "changed")
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SHA-256" (rdb/install-release! test)))
       (is (= [:mountpoint :sha256sum] @calls))

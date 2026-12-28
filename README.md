@@ -8,11 +8,13 @@
 
 | Workload | Consistency Engine | Operations | Verified Properties |
 |---|---|---|---|
-| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, and conditional writes/conflicts |
+| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, conditional writes/conflicts, and cold-key reads during load and after recovery |
 | `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) with anti-vacuous append coverage & strict payload parsing |
 | `versioned` | Custom durability checker | Versioned `PutObject`, `GetObject(VersionId)`, delete marker, `DeleteObject(VersionId)`, `ListObjectVersions` | Unique non-empty `VersionId`, zero lost/resurrected versions, single `isLatest`, SHA-256 integrity, cross-node listing convergence, and stale `If-Match` returns `404 NoSuchKey` on every endpoint while preserving the original marker and version after recovery |
 | `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility, real-time freshness, exact cross-node post-heal SHA-256, and a setup probe for declared part checksum rejection and retry |
 | `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
+
+The register workload conditionally creates and replaces a separate key before the client load starts. It samples that key during the run and checks the first final GET from each node against the acknowledged replacement's value and SHA-256. With faults enabled, it requires the runner's successful readiness barrier before accepting final reads and reports sample errors during the fault phase separately. A stale value, changed payload, or failed first final read fails the check. Missing evidence produces an inconclusive result.
 
 For [RustFS #10166](https://github.com/rustfs/rustfs/issues/10166), add `--verify-http1-etag` to a `--workload multipart` run with a candidate binary and at least two nodes. After recovery, each coordinator receives a signed HTTP/1.0 `UploadPart`. The probe requires one literal `ETag` response header, uses its value to complete through a peer, and checks the recovered object's SHA-256. The default multipart workload does not require exact header spelling.
 
@@ -135,6 +137,27 @@ For [RustFS #10671](https://github.com/rustfs/rustfs/issues/10671), run `--topol
 For rustfs/rustfs#9933, use `--topology 4x4 --pools 1 --workload degraded-put-register --faults kill --request-timeout-ms 15000` with at least four clients. The workload stops a known node, drives ordinary concurrent writes to one unversioned key, and waits for a complete MRF observation with zero active responsibilities after the node returns. It reads all four endpoints, stops a different coordinator, and repeats the reads with the returning node required for quorum. Knossos checks the history. The outage checker requires successful writes through two surviving endpoints and flags failed or indeterminate writes from surviving coordinators. For rustfs/rustfs#10164, the same run also requires every surviving coordinator to read an intact canary while the first victim remains offline. This checks S3 availability at read quorum during degraded writes; the RustFS native tests separately exercise heal dispatch and MRF cooldown. The second cut must be witnessed in the history, and only reads that finish before the cut node restarts count toward recovered quorum. This case uses an actual node outage and does not inject MRF receipt delays.
 
 For rustfs/rustfs#10266 and #10267, run `--topology 4x4 --pools 1 --workload delete-marker-recovery --faults stale-disk-rejoin`. The workload repeats a suspended-bucket null delete while a node is isolated and once more after it rejoins. The checker requires a complete empty MRF checkpoint observation before the fault, a positive active count and tracked bytes during isolation, and a complete empty MRF observation after recovery. It also verifies the sole current null marker and the older version bytes through every S3 endpoint. Use a fresh test cluster so the MRF observations reflect this workload's writes.
+
+#### Scanner usage during continuous writes
+
+For [RustFS #10810](https://github.com/rustfs/rustfs/issues/10810), use a fresh unversioned bucket on a disposable cluster. This example assumes an AccountInfo schema that omits `bucket_incarnation`.
+
+```bash
+lein run test \
+  --topology 4x4 --workload scanner-usage-convergence --bucket usage-hot \
+  --local-binary /path/to/linux-rustfs --scanner-append-only \
+  --faults kill --concurrency 8 --rate 40 --time-limit 120 \
+  --scanner-usage-wait-sec 90 --allow-unincarnated-account-info
+```
+
+Run a baseline with `--faults none` and a full restart with `--faults crash-all`. The generator issues writes and polls before the first fault, continues through the timed workload, then polls after recovery before final verification. `--scanner-usage-wait-sec` sets separate time budgets for warmup, recovery sampling and waiting for a later scanner certificate. Each defaults to 30 seconds. Allow enough time for a full sweep.
+
+- `--scanner-append-only` uses distinct PUTs and skips deletes, lifecycle rules and the quota fixture. The default workload retains mixed writes, deletes, ILM and quota checks.
+- RustFS 1.1.0 exposes only scan progress on AccountInfo. Use `--scanner-account-progress-only` to replay that schema. The checker does not equate progress with a completed estimate. Missing cross-API evidence is `:unknown`, and a certified row regressing to initial scan still fails.
+- The append-only mode requires a matching completed estimate in DataUsageInfo and AccountInfo between acknowledged PUTs. A changing publication does not count toward `:poll-counts :live-observed`. A certified-only run returns `:unknown` when it misses the hot-bucket path. Increase the workload or rate to keep the first scan busy.
+- With `--scanner-append-only` and either `--faults kill` or `--faults crash-all`, the checker requires a successful stop and subsequent restart of the affected nodes. A full crash must cover every configured node. The recovery poll must start after the cluster reports all nodes ready. Missing evidence yields `:unknown`. Mixed fault schedules do not guarantee that each requested fault runs.
+- While a bucket has only an estimate, `initial_scan` can remain true, `scan_progress` can restart and `/info` can report snapshot unavailability. Once observed, a bucket must retain an estimate or a measurement. The checker compares non-overlapping polls and requires complete samples on both sides of a restart.
+- After writes stop, each Site A coordinator must independently return a complete final observation. Missing, failed or duplicated coordinator observations leave the run inconclusive. The checker compares object counts and bytes against paginated LIST, checks that the append-only inventory retains acknowledged keys and verifies the cluster totals in `/info`. Strict mode requires matching bucket incarnations on both DataUsageInfo and AccountInfo. `--allow-unincarnated-account-info` permits a missing AccountInfo incarnation and records `:account-info-unincarnated-compat`. It still checks the DataUsageInfo incarnation, certificate timestamp and any populated incarnation mismatch.
 
 ### 3. Testing a Locally Built RustFS Binary
 
