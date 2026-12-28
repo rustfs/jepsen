@@ -26,6 +26,11 @@ With the scanner convergence workload from [#73](https://github.com/rustfs/jepse
 `--workload scanner-usage-convergence --scanner-append-only` runs both
 checks. Inspect `:workload` for dual-API coverage and final certification,
 and `:temporal` for monotonicity of comparable samples. Both must pass.
+The integrated check requires two non-overlapping successful polls per Site A
+coordinator between acknowledged PUTs. It compares objects and bytes on each
+API separately. Missing pairs appear in `[:monotonic :missing-live-scopes]`.
+Use at least as many clients as nodes. Quiet recovery polls can still reveal
+regressions, but do not establish coverage under writes.
 The temporal checker alone cannot establish that AccountInfo returned an
 estimate when DataUsageInfo did.
 

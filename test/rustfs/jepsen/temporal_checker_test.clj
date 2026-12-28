@@ -480,14 +480,27 @@
                                      :nodes ["n1" "n2" "n3" "n4"]
                                      :faults #{} :rate 10 :time-limit 30})))
         test (build true)
-        check (fn [counts]
-                (let [ops (map (fn [n] {:type :ok :process 0 :f :scanner-usage-poll
-                                        :value {:node "n1" :bucket "hot"
-                                                :account-bucket {"observed_usage" {"objects" n}}}})
-                               counts)]
-                  (checker/check (get-in test [:checker :temporal]) test (mk-history ops) {})))]
+        ack {:type :ok :f :scanner-put :process 1}
+        poll (fn [node n]
+               (let [obs {"objects" n "size" (* n 10)}]
+                 [{:type :invoke :process 0 :f :scanner-usage-poll}
+                  {:type :ok :process 0 :f :scanner-usage-poll
+                   :value {:node node :bucket "hot"
+                           :data-usage {:observed-buckets {"hot" obs}}
+                           :account-bucket {"observed_usage" obs}}}]))
+        live (fn [nodes] (mapcat #(concat (poll % 12) (poll % 13)) nodes))
+        check (fn [ops]
+                (checker/check (get-in test [:checker :temporal]) test (mk-history ops) {}))
+        body (live (:nodes test))
+        under-load #(check (concat [ack] % [ack]))]
     (is (some? (get-in test [:checker :workload])))
     (is (nil? (get-in (build false) [:checker :temporal])))
-    (is (= :unknown (:valid? (check [12]))))
-    (is (true? (:valid? (check [12 13]))))
-    (is (= :observed-usage-regression (:reason (check [12 7 13]))))))
+    (is (true? (:valid? (under-load body))))
+    (is (= :unknown (:valid? (check (concat [ack ack] body)))) "recovery only")
+    (let [partial (under-load (concat (live ["n1" "n2" "n3"]) (poll "n1" 14)))]
+      (is (= :unknown (:valid? partial)))
+      (is (= ["n4" "n4" "n4" "n4"] (mapv first (get-in partial [:monotonic :missing-live-scopes])))))
+    (is (= :unknown (:valid? (under-load (map #(update % :value dissoc :account-bucket) body)))))
+    (is (= :unknown (:valid? (under-load (filter #(= :ok (:type %)) body)))))
+    (is (= :observed-usage-regression
+           (:reason (under-load (concat (poll "n1" 12) (poll "n1" 7) (poll "n1" 13))))))))

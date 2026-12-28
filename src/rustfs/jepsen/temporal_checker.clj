@@ -414,6 +414,7 @@
                           (or (not current) reset? (> value (:value current))))]
         (cond-> (update acc :samples-checked inc)
           comparable? (update :compared-at conj index)
+          comparable? (update :compared-scopes conj scope)
           (and comparable? (< value (:value prev)))
           (update :errors conj
                   (assoc (select-keys obs [:counter :node :scope :subscope :index :time])
@@ -435,7 +436,7 @@
   observation. Completion-only telemetry is treated as a point sample."
   ([history] (check-monotonic-counters history {}))
   ([history opts]
-   (let [{:keys [hwm errors samples-checked compared-at]}
+   (let [{:keys [hwm errors samples-checked compared-at compared-scopes]}
          (reduce
           (fn [acc {:keys [f process type index] :as op}]
             (let [id [process f]]
@@ -451,11 +452,12 @@
                           (update acc :open dissoc id)
                           (counter-observations op' opts))))))
           {:hwm {} :seen-buckets {} :open {} :errors [] :samples-checked 0
-           :compared-at #{} :allow-restart-reset? (:allow-restart-reset? opts)}
+           :compared-at #{} :compared-scopes #{} :allow-restart-reset? (:allow-restart-reset? opts)}
           (normalize-history history))]
      {:valid? (cond (seq errors) false (seq compared-at) true :else :unknown)
       :samples-checked samples-checked
       :compared-at compared-at
+      :compared-scopes compared-scopes
       :scopes (count hwm)
       :errors errors})))
 
@@ -677,6 +679,36 @@
     (or comparable? covered?) [true :temporal-invariants-held]
     :else [:unknown :insufficient-temporal-evidence]))
 
+(defn- missing-live-scanner-scopes
+  "Recovery polls can reveal a regression, but cannot establish that a
+  coordinator served comparable samples while writes were still arriving."
+  [ops {:keys [scanner-nodes bucket] :as opts}]
+  (when (seq scanner-nodes)
+    (let [acks (filter #(and (= :scanner-put (:f %)) (= :ok (:type %))) ops)
+          first-ack (:index (first acks))
+          last-ack (:index (last acks))
+          live (when (seq acks)
+                 (filter #(and (= :scanner-usage-poll (:f %))
+                               (< first-ack (:index %) last-ack)) ops))
+          ;; Exclude a reply whose invocation predates the first acknowledged PUT.
+          pairs (loop [remaining (seq live) pending {} included #{}]
+                  (if-let [{:keys [process type index]} (first remaining)]
+                    (if (= :invoke type)
+                      (recur (next remaining) (assoc pending process index) included)
+                      (recur (next remaining) (dissoc pending process)
+                             (if (and (= :ok type) (contains? pending process))
+                               (conj included (get pending process) index)
+                               included)))
+                    included))
+          compared (:compared-scopes (check-monotonic-counters
+                                      (filter #(pairs (:index %)) live) opts))]
+      (vec (for [node scanner-nodes
+                 api [:data-usage :account-info]
+                 metric [:bytes :objects]
+                 :let [scope [node :observed_usage [api [:bucket bucket metric]]]]
+                 :when (not (contains? compared scope))]
+             scope)))))
+
 (defn evaluate-sliding-windows
   "Evaluate over the entire history and attribute evidence to the window
   containing each completion. A partial window can be unknown even though
@@ -691,7 +723,10 @@
          errors (vec (concat (:errors monotonic) (:errors multipool)))
          compared (:compared-at monotonic)
          covered (:covered-at multipool)
-         [valid? reason] (verdict errors (seq compared) (seq covered) opts)
+         missing-scopes (missing-live-scanner-scopes ops opts)
+         [valid? reason] (if (and (empty? errors) (seq missing-scopes))
+                           [:unknown :missing-live-scanner-evidence]
+                           (verdict errors (seq compared) (seq covered) opts))
          reports
          (mapv
           (fn [{:keys [ops] :as window}]
@@ -717,7 +752,9 @@
       :quiescence-required? false
       :window-count (count reports)
       :windows reports
-      :monotonic (assoc (dissoc monotonic :compared-at) :compared-samples (count compared))
+      :monotonic (assoc (dissoc monotonic :compared-at :compared-scopes)
+                        :compared-samples (count compared)
+                        :missing-live-scopes (vec missing-scopes))
       :multipool-degraded-reads (dissoc multipool :checked-at :covered-at :unavailable-at)
       :errors errors})))
 
@@ -735,6 +772,7 @@
     - `:scanner-append-only?`              enable scanner poll comparisons (or explicitly set `:append-only-usage? true`)
     - `:allow-restart-reset?`              permit `healed_items` reset on explicit restart/epoch (default `false`)
     - `:require-monotonic-evidence?`       require a non-overlapping pair of samples for the same counter scope
+    - `:scanner-nodes` and `:bucket`        require both API observations under writes on every named coordinator
     - `:require-multipool-evidence?`       require a read of an overwritten/deleted object during a confirmed pool fault
     - `:target-pool`                       restrict strict evidence to this replacement/fault pool"
   ([] (non-quiescent-temporal-checker {}))
