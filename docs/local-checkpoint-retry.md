@@ -28,21 +28,49 @@ The source references below use RustFS
   unconfirmed primary revision. Only these last two dispositions can
   enter the local retry path.
 
+## Evidence required for a pass
+
 The test brackets acknowledged writes with per-node log observations
-inside one drive slowdown. It reads structured JSON for the exact bucket.
-It requires an eligible periodic save failure, the corresponding local
-`checkpoint_retry_requeued` event within the retry budget, a subsequent
-completed bucket scan and no hard failure. A matching hard failure after
-the eligible save error reproduces the original defect. The final pass
-checks a newer published certificate, LIST membership, object and byte
-totals, and dirty-bucket counts at every endpoint.
+inside one drive slowdown. It compares append-only sequences of structured
+events at the beginning and end of contention and again after recovery.
 
-A successful periodic save or a remote requeue alone leaves the issue
-unverified. The result stays `unknown` when the conflict is missing.
+1. On one node, a periodic save failure for the fixture bucket must be
+   followed by a local `checkpoint_retry_requeued` for the same cause
+   during the slowdown. Match every eligible failure and every local
+   requeue in both directions. The retry budget permits attempts 1–3.
+2. After each requeue, require a new [plan for the fixture bucket](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/io_cache.rs#L1374-L1388)
+   with the recorded cycle. Additional retries must keep the pool, set,
+   cycle and plan epoch consistent and advance the attempt number.
+3. Require one [bucket completion](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/io_cache.rs#L2465-L2474)
+   before the next [set completion](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/io_cache.rs#L2878-L2892).
+   The latter must match the retry's pool, set and cycle, report full
+   coverage and count every bucket as completed. Carried values alone
+   cannot satisfy the count.
+4. Check a newer published certificate, LIST membership, object and byte
+   totals, and zero pending dirty buckets at every endpoint.
+
+The bucket completion line omits the cycle and the attempt ID. The
+`:completed-retry?` diagnostic indicates this ordered chain of observations.
+It cannot independently identify the exact attempt that wrote the line.
+A later completion without the matching plan and set receipt leaves the
+result `unknown`. So do missing pairs, a missing conflict or a broken
+log sequence, even if another endpoint has a complete chain.
+
+Any observed hard scan failure or exhausted retry budget for the fixture
+bucket after opening the window fails the run, even if a subsequent log
+is missing. The narrower `:failed-retry?` flag identifies a hard failure
+immediately following an eligible save error with the same cause. Exhaustion
+is reported as a hard failure separately from the original lost requeue.
 Per-node `scan_checkpoints_persisted` and `scan_checkpoint_save_failures`
-are retained as diagnostics. These metrics alone cannot certify a retry.
+remain diagnostic. Neither a successful periodic save nor a remote retry
+certifies local recovery.
 
-The complementary RustFS tests in
-[`local_drive_recovery.rs`](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/tests/local_drive_recovery.rs#L246-L364)
-force one retry or exhaust the retry budget through a Rust unit-test-only
-hook. Their result is separate from the distributed run.
+## Related RustFS tests
+
+On an unmodified RustFS source checkout, run the checkpoint unit tests
+with `cargo test -p rustfs-scanner --lib checkpoint_ -- --test-threads=1`.
+The [persistence tests](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/tests.rs#L859-L892)
+exercise a stale cache revision. The [local worker tests](https://github.com/rustfs/rustfs/blob/8fcc17e7831b20cb0edd921eb5f75492bbe1aa43/crates/scanner/src/scanner_io/tests/local_drive_recovery.rs#L246-L378)
+force a retry or exhaust the budget. Their test-only hook returns before
+the save-failure log is emitted. These tests complement the distributed
+run and cannot supply its missing evidence.

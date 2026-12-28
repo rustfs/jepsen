@@ -14,7 +14,10 @@
 
 (def retry-failure {:kind :checkpoint-failed :cause :cas-conflict})
 (def requeued {:kind :requeued :cause :cas-conflict :position [0 0 4] :attempt 1 :limit 3})
+(def plan {:kind :plan :epoch 2 :cycle 4})
 (def completed {:kind :completed})
+(def set-end {:kind :set-completed :position [0 0 4] :coverage? true :completed 1 :total 1})
+(def recovery [plan completed set-end])
 
 (deftest local-checkpoint-events
   (is (= (str "\"" @#'retry/log-filter "\"") (c/escape @#'retry/log-filter)))
@@ -27,7 +30,7 @@
     (let [failed (assoc retry-failure :cause cause)
           queued (assoc requeued :cause cause)
           pair [failed queued]
-          all (conj pair completed)]
+          all (into pair recovery)]
       (is (:completed-retry? (retry/analyze [] pair all)))
       (is (:failed-retry? (retry/analyze [] [failed] [failed {:kind :hard-failure :cause cause}])))
       (doseq [[before during final] [[pair pair all]
@@ -39,6 +42,61 @@
                                      [[] [failed (assoc queued :attempt 4)]
                                       [failed (assoc queued :attempt 4) completed]]]]
         (is (not (:completed-retry? (retry/analyze before during final))))))))
+
+(deftest structured-local-checkpoint-chain
+  ;; Only the set completion carries the pool/set position. A disk
+  ;; completion is bucket-specific and does not include a cycle.
+  (let [line (fn [event fields]
+               (str "{\"fields\":{\"event\":\"" event "\"," fields "}}"))
+        disk (fn [state fields]
+               (line "scanner_disk_bucket_state"
+                     (str "\"state\":\"" state "\"" fields)))
+        bucket ",\"bucket\":\"fixture\""
+        position ",\"pool\":0,\"set\":0,\"cycle\":4"
+        save (line "scanner_cache_persist_state"
+                   (str "\"state\":\"periodic_checkpoint_save_failed\",\"error\":\"Precondition failed\"" bucket))
+        queue (disk "checkpoint_retry_requeued"
+                    (str bucket position ",\"attempt\":1,\"max_attempts\":3,\"error\":\"Precondition failed\""))
+        planned (disk "bucket_checkpoint_plan" (str bucket ",\"cycle\":4,\"leader_epoch\":2"))
+        done (disk "scan_completed" bucket)
+        end (disk "set_scan_completed"
+                  (str position ",\"completed_buckets\":1,\"total_buckets\":1,\"coverage_complete\":true"))
+        inside (retry/events "fixture" (str save "\n" queue))
+        final (into inside (retry/events "fixture" (str planned "\n" done "\n" end)))]
+    (is (= [retry-failure requeued plan completed set-end] (mapv #(dissoc % :time) final)))
+    (is (:completed-retry? (retry/analyze [] inside final)))
+    (is (empty? (retry/events "other" (str planned "\n" done))))))
+
+(deftest retry-requires-correlated-recovery
+  (let [pair [retry-failure requeued]
+        receipt (fn [suffix] (retry/analyze [] pair (into pair suffix)))
+        twice (into pair [plan retry-failure (assoc requeued :attempt 2)])]
+    (is (:completed-retry? (retry/analyze [] twice (into twice recovery))))
+    (doseq [unrelated [[completed]
+                       [completed set-end]
+                       [plan completed]
+                       [plan plan completed set-end]
+                       [(assoc plan :cycle 5) completed set-end]
+                       [plan completed (assoc set-end :position [0 0 5])]
+                       [plan completed (assoc set-end :position [0 1 4])]
+                       [plan completed (assoc set-end :coverage? false)]
+                       [plan completed (assoc set-end :completed 0)]
+                       [plan set-end plan completed set-end]
+                       [plan (assoc plan :epoch 3) completed set-end]
+                       [plan completed retry-failure set-end]
+                       [plan retry-failure (assoc requeued :attempt 3) plan completed set-end]
+                       [plan retry-failure (assoc requeued :cause :unconfirmed-revision) plan completed set-end]]]
+      (is (:unmatched-retry? (receipt unrelated)) (pr-str unrelated))
+      (is (not (:completed-retry? (receipt unrelated)))))
+    (doseq [orphan [retry-failure requeued]]
+      (let [inside (conj pair orphan)
+            result (retry/analyze [] inside (into inside recovery))]
+        (is (:unmatched-retry? result))
+        (is (not (:completed-retry? result)))))
+    (let [missing-first [retry-failure (assoc requeued :attempt 2)]]
+      (is (:unmatched-retry? (retry/analyze [] missing-first (into missing-first recovery)))))
+    (is (:unmatched-retry? (receipt (conj recovery retry-failure))))
+    (is (not (:completed-retry? (receipt (conj recovery {:kind :hard-failure})))))))
 
 (deftest checkpoint-evidence
   (let [check #(:valid? (checker/check (sc/scanner-local-checkpoint-retry-checker) cluster % {}))
@@ -60,8 +118,20 @@
                     {:f :scanner-usage-fence :type :ok :value {:node "n1" :epoch 2 :cycle 4}}]
                    (for [n (:nodes cluster)]
                      {:f :scanner-local-checkpoint-retry-verify :type :ok
-                      :value (assoc status :node n :events (conj (window n) completed))}))]
+                      :value (assoc status :node n :events (into (window n) recovery))}))]
     (is (true? (check rows)))
+    (testing "an unpaired conflict at another node cannot hide behind n2's complete chain"
+      (is (= :unknown (check (-> rows
+                                 (assoc-in [4 :value "n3"] [retry-failure])
+                                 (assoc-in [11 :value :events] [retry-failure completed]))))))
+    (testing "a lone hard failure or exhaustion forbids success, even without any retry"
+      (doseq [kind [:hard-failure :exhausted]]
+        (is (false? (check (-> rows (assoc-in [4 :value] empty-logs)
+                               (assoc-in [10 :value :events] [{:kind kind}])))))
+        (is (false? (check (update-in rows [10 :value :events] conj {:kind kind}))))
+        (let [fault-at-close (assoc-in rows [4 :value "n4"] [{:kind kind}])]
+          (is (false? (check (assoc-in fault-at-close [12 :value :events] []))))
+          (is (false? (check (pop fault-at-close)))))))
     (doseq [incomplete [(rest rows) (pop rows) (assoc-in rows [10 :value :events] [])
                         (assoc-in rows [1 :value] window)
                         (assoc-in rows [4 :value] empty-logs)

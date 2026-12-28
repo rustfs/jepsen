@@ -15,32 +15,38 @@
       (str/includes? error "precondition failed") :cas-conflict
       (str/includes? error "scanner checkpoint commit did not confirm a primary revision") :unconfirmed-revision)))
 
+(defn- parse-event [bucket line]
+  (let [doc (admin/parse-json-body line)
+        event (merge doc (get doc "fields"))
+        number (fn [k] (some-> (get event k) long))
+        kind (case [(get event "event") (get event "state")]
+               ["scanner_cache_persist_state" "periodic_checkpoint_save_failed"] :checkpoint-failed
+               ["scanner_disk_bucket_state" "checkpoint_retry_requeued"] :requeued
+               ["scanner_disk_bucket_state" "checkpoint_retry_exhausted"] :exhausted
+               ["scanner_disk_bucket_state" "scan_failed"] :hard-failure
+               ["scanner_disk_bucket_state" "bucket_checkpoint_plan"] :plan
+               ["scanner_disk_bucket_state" "scan_completed"] :completed
+               ["scanner_disk_bucket_state" "set_scan_completed"] :set-completed
+               nil)]
+    ;; The set receipt has no bucket name. It must match the requeue's
+    ;; pool, set and cycle before it can contribute to the verdict.
+    (when (and kind (or (= :set-completed kind) (= bucket (get event "bucket"))))
+      (cond-> {:kind kind :time (get event "timestamp")}
+        (get event "error") (assoc :cause (cause (get event "error")))
+        (#{:set-completed :requeued} kind) (assoc :position (mapv number ["pool" "set" "cycle"]))
+        (= :plan kind) (assoc :cycle (number "cycle") :epoch (number "leader_epoch"))
+        (= :requeued kind) (assoc :attempt (number "attempt") :limit (number "max_attempts"))
+        (= :set-completed kind) (assoc :coverage? (get event "coverage_complete")
+                                       :completed (number "completed_buckets")
+                                       :total (number "total_buckets"))))))
+
 (defn events [bucket lines]
-  (into []
-        (keep (fn [line]
-                (let [doc (admin/parse-json-body line)
-                      event (merge doc (get doc "fields"))
-                      state (get event "state")
-                      kind (case [(get event "event") state]
-                             ["scanner_cache_persist_state" "periodic_checkpoint_save_failed"] :checkpoint-failed
-                             ["scanner_disk_bucket_state" "checkpoint_retry_requeued"] :requeued
-                             ["scanner_disk_bucket_state" "checkpoint_retry_exhausted"] :exhausted
-                             ["scanner_disk_bucket_state" "scan_failed"] :hard-failure
-                             ["scanner_disk_bucket_state" "scan_completed"] :completed
-                             nil)]
-                  (when (and kind (= bucket (get event "bucket")))
-                    (cond-> {:kind kind :time (get event "timestamp")}
-                      (get event "error") (assoc :cause (cause (get event "error")))
-                      (= :requeued kind)
-                      (assoc :position (mapv #(some-> (get event %) long) ["pool" "set" "cycle"])
-                             :attempt (some-> (get event "attempt") long)
-                             :limit (some-> (get event "max_attempts") long)))))))
-        (str/split-lines lines)))
+  (into [] (keep #(parse-event bucket %)) (str/split-lines lines)))
 
 ;; Include an explicit AWK action. Jepsen 0.3.16 leaves a bare pipe
 ;; unquoted when the argument contains neither spaces nor braces.
 (def ^:private log-filter
-  "/periodic_checkpoint_save_failed|checkpoint_retry_requeued|checkpoint_retry_exhausted|scan_failed|scan_completed/ {print}")
+  "/periodic_checkpoint_save_failed|checkpoint_retry_requeued|checkpoint_retry_exhausted|scan_failed|bucket_checkpoint_plan|scan_completed/ {print}")
 
 (defn read-events! [test nodes bucket]
   (c/on-nodes test nodes
@@ -57,28 +63,57 @@
              (= before (subvec after 0 (count before))))
     (subvec after (count before))))
 
+(defn- eligible? [event]
+  (and (= :checkpoint-failed (:kind event))
+       (#{:cas-conflict :unconfirmed-revision} (:cause event))))
+
+(defn- retry-receipt? [events i]
+  ;; A scan_completed line carries no cycle. Require a new plan for the
+  ;; bucket and a full set receipt before accepting that line as evidence.
+  (let [{:keys [position attempt limit cause]} (get events i)
+        failed (get events (dec i))
+        prior (last (filter #(= :requeued (:kind %)) (take i events)))
+        [turn boundary] (split-with #(not= :set-completed (:kind %)) (drop (inc i) events))
+        end (first boundary)
+        plans (filter #(= :plan (:kind %)) turn)
+        retries (filter #(= :requeued (:kind %)) turn)]
+    (and (eligible? failed) (= cause (:cause failed))
+         (= 3 (count position)) (every? nat-int? position)
+         (pos-int? attempt) (= 3 limit) (<= attempt limit)
+         (= attempt (if (= position (:position prior)) (inc (:attempt prior)) 1))
+         (= :plan (:kind (first turn)))
+         (= (count plans) (inc (count retries)))
+         (every? #(and (= (last position) (:cycle %)) (nat-int? (:epoch %))) plans)
+         (= 1 (count (set (map :epoch plans))))
+         (every? #(= position (:position %)) retries)
+         (= 1 (count (filter #(= :completed (:kind %)) turn)))
+         (= :completed (:kind (last turn)))
+         (= position (:position end)) (true? (:coverage? end))
+         (pos-int? (:total end)) (= (:total end) (:completed end)))))
+
 (defn analyze [before during final]
   (let [inside (delta before during)
         all (delta before final)
         continuous? (and inside all (some? (delta during final)))
-        queue (filter #(= :requeued (:kind %)) inside)
-        hard (filter #(#{:hard-failure :exhausted} (:kind %)) all)
-        completed? (fn [i] (some #(= :completed (:kind %)) (drop (inc i) all)))
-        paired? (fn [i e]
-                  ;; Only the local worker emits checkpoint_retry_requeued.
-                  ;; Remote retries and ordinary save errors have different dispositions.
-                  (let [prior (get inside (dec i))]
-                    (and (= :requeued (:kind e))
-                         (= :checkpoint-failed (:kind prior))
-                         (some? (:cause e)) (= (:cause e) (:cause prior))
-                         (= 3 (count (:position e))) (every? nat-int? (:position e))
-                         (pos-int? (:attempt e)) (= 3 (:limit e))
-                         (<= (:attempt e) (:limit e)) (completed? i))))
-        exercised? (and continuous? (seq queue)
-                        (= (count queue) (count (filter true? (map-indexed paired? inside)))))
-        failed? (some (fn [[a b]] (and (= :checkpoint-failed (:kind a)) (:cause a)
-                                      (#{:hard-failure :exhausted} (:kind b))
-                                      (= (:cause a) (:cause b))))
-                      (partition 2 1 all))]
-    {:continuous? (boolean continuous?) :requeued (count queue) :completed-retry? (boolean exercised?)
-     :failed-retry? (boolean (and continuous? failed?)) :hard-failures (count hard)}))
+        ;; Keep hard failures already seen during contention if the final
+        ;; log is then truncated. Never join two broken log fragments.
+        snapshots (if continuous? [all] [inside all])
+        indexes (fn [events pred] (keep-indexed (fn [i event] (when (pred event) i)) events))
+        queue #(= :requeued (:kind %))
+        queued (indexes inside queue)
+        hard-count (fn [events] (count (filter #(#{:hard-failure :exhausted} (:kind %)) events)))
+        hard (apply max (map hard-count snapshots))
+        ;; Pair in both directions. One successful retry cannot excuse a
+        ;; second eligible save failure with no corresponding disposition.
+        paired? (and (= (indexes inside eligible?) (map dec queued))
+                     (= (indexes all eligible?) (map dec (indexes all queue)))
+                     (every? #(retry-receipt? all %) (indexes all queue)))
+        exercised? (and continuous? (seq queued) paired? (zero? hard))
+        failed? (some (fn [[a b]] (and (eligible? a)
+                                       (= :hard-failure (:kind b))
+                                       (= (:cause a) (:cause b))))
+                      (mapcat #(partition 2 1 %) snapshots))]
+    {:continuous? (boolean continuous?) :requeued (count queued)
+     :unmatched-retry? (boolean (and continuous? (not paired?)))
+     :completed-retry? (boolean exercised?) :failed-retry? (boolean failed?)
+     :hard-failures hard}))

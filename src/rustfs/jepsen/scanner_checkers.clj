@@ -98,12 +98,14 @@
             final (filter #(= :scanner-local-checkpoint-retry-verify (:f %)) done)
             nodes (set (:nodes test))
             {:keys [epoch cycle node before during]} (checkpoint-window history nodes)
-            rows (map (fn [{row :value}]
-                        (let [n (:node row)]
-                          (merge row (retry/analyze (get before n) (get during n) (:events row)))))
-                      final)
+            ;; Retain faults witnessed at close even if the endpoint's
+            ;; verification never returns. A placeholder cannot certify it.
+            absent (remove (set (map #(get-in % [:value :node]) final)) nodes)
+            rows (map (fn [{:keys [node events] :as row}]
+                        (merge row (retry/analyze (get before node) (get during node) events)))
+                      (concat (map :value final) (for [n absent] {:node n})))
             injected? (boolean (some :completed-retry? rows))
-            failed? (boolean (some :failed-retry? rows))
+            hard? (some #(pos? (:hard-failures %)) rows)
             complete (fn [row]
                        (and (true? (:snapshot-fresh? row))
                             (number? epoch) (number? cycle)
@@ -137,15 +139,16 @@
                       (or (< (count nodes) 3) (not= nodes (set (map :node rows)))
                           (not= (count nodes) (count final)) (not-every? complete rows)
                           (not-every? #(= :ok (:type %)) final)) (conj :all-endpoints)
-                      (not (or injected? failed?)) (conj :local-checkpoint-retry)
+                      (not (or injected? (some :failed-retry? rows))) (conj :local-checkpoint-retry)
+                      (some :unmatched-retry? rows) (conj :unmatched-checkpoint-retry)
                       (or (not (nodes node)) (not= nodes (set (keys before)) (set (keys during))))
                       (conj :drive-contention))]
         ;; Diagnostics survive an unexercised retry path without attributing
         ;; unrelated dirty state to a RetryBucket that never happened.
-        {:valid? (cond failed? false (not injected?) :unknown (seq errors) false (seq missing) :unknown :else true)
+        {:valid? (cond hard? false (not injected?) :unknown (seq errors) false (seq missing) :unknown :else true)
          :missing-evidence missing :errors errors
          :evidence (mapv #(select-keys % [:node :periodic-saves :save-failures :publication :requeued
-                                          :completed-retry? :failed-retry? :hard-failures]) rows)}))))
+                                          :completed-retry? :failed-retry? :unmatched-retry? :hard-failures]) rows)}))))
 
 ;; ---------------------------------------------------------------------------
 ;; S1. Scanner Checkpoint Failover & SATB Convergence Checker
