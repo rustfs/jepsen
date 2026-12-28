@@ -12,6 +12,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.availability :as availability]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -789,7 +790,7 @@
 (defrecord ListClient [conn bucket]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node (topo/node-name node)))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -797,7 +798,7 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [{:keys [node]} _test op]
     (case (:f op)
       :put
       (let [{:keys [key body]} (:value op)]
@@ -823,11 +824,12 @@
           (handle-read-err op e)))
 
       :final-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value items))
-        (catch Throwable e
-          (handle-read-err op e)))))
+      (let [op (assoc op :node node)]
+        (try
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value items))
+          (catch Throwable e
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -852,7 +854,11 @@
         mid-list-gen (fn [_ _] {:type :invoke :f :mid-list})]
     {:client (ListClient. nil (:bucket opts))
      :generator (gen/mix [put-gen put-gen put-gen del-gen mid-list-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :final-list}))
+     ;; One worker per reachable node. With fewer workers than nodes, finish
+     ;; and report missing coverage instead of waiting for an unbound node.
+     :final-generator (gen/on-threads
+                       #(and (integer? %) (< % (count (:nodes opts))))
+                       (gen/each-thread (gen/once {:type :invoke :f :final-list})))
      :checker (rcheck/list-consistency-checker)}))
 
 (def core-workloads
@@ -896,6 +902,7 @@
 
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
+   :availability availability/workload
    :expansion-gate expansion/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)

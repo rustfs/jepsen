@@ -1015,6 +1015,65 @@
           (some? top-pending) top-pending
           :else nil)))))
 
+(defn- unreadable-checkpoint? [row]
+  (some #(re-find #"(?i)checkpoint[_ -]*(?:is )?unreadable" (str (get row %)))
+        ["code" "error"]))
+
+(defn- node-readable [row]
+  (let [reply (get row "reply")
+        summary (or (get reply "summary") (get row "summary") reply row)
+        flags (map #(get summary %) ["checkpointReadable" "checkpoint_readable"])]
+    (cond
+      (or (unreadable-checkpoint? row) (unreadable-checkpoint? reply)
+          (some false? flags)) false
+      (and (or (nil? (get row "state")) (= "ok" (get row "state")))
+           (some true? flags)) true)))
+
+(defn extract-mrf-checkpoint-readable
+  "Explicit errors take priority over positive flags. Partial v4 observations
+  and nodes without a checkpoint flag cannot attest to cluster readability."
+  [resp-or-doc]
+  (let [doc (if (contains? resp-or-doc :status) (parse-json-body resp-or-doc) resp-or-doc)
+        rows (get doc "nodes")
+        flags (when (sequential? rows) (mapv node-readable (filter map? rows)))
+        expected (get doc "expectedNodes")
+        top (when (map? doc) (node-readable doc))]
+    (cond
+      (or (false? top) (some false? flags)) false
+      (or (false? (get doc "pageComplete")) (some? (get doc "nextCursor"))) nil
+      (some? rows) (when (and (seq flags) (= (count rows) (count flags))
+                              (or (nil? expected) (and (number? expected) (== expected (count rows))))
+                              (every? true? flags)) true)
+      :else top)))
+
+(defn extract-mrf-durable-admission-failures
+  "Extract cluster-wide durable MRF partial-write admission failure count from
+  `/v4/heal/mrf/cluster` summaries when reported (`nil` when absent)."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)
+         failure-keys ["durableAdmissionFailures" "durable_admission_failures"
+                       "durableAdmissionFailedTotal" "durable_admission_failed_total"]]
+    (when (map? doc)
+      (let [nodes (get doc "nodes")
+            node-vals (when (sequential? nodes)
+                        (vec (keep (fn [n]
+                                     (let [reply (get n "reply")
+                                           summary (or (when (map? reply) (get reply "summary"))
+                                                       (get n "summary")
+                                                       reply)]
+                                       (when (map? summary)
+                                         (first-opt-long summary failure-keys))))
+                                   nodes)))
+            top-val (first-opt-long doc failure-keys)]
+        (cond
+          (seq node-vals) (reduce + 0 node-vals)
+          (some? top-val) top-val
+          :else nil)))))
+
 (defn replication-mrf-path
   "Build `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>[&aggregate=true]`."
   ([bucket]

@@ -956,21 +956,35 @@
 (defn scanner-mrf-discharge-checker
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [final-op (last-verification history :scanner-mrf-verify)
+            raw (:value final-op)
+            nodes (set (topo/site-a-nodes test))
+            coverage (:mrf-coverage raw)
+            covered? (and (true? (:complete? coverage))
+                          (= nodes (set (:hosts coverage)))
+                          (= (count nodes) (count (set (:node-ids coverage)))))
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
+              (and (= :ok (:type final-op)) (false? (:checkpoint-readable? raw)))
+              (conj {:type :mrf-checkpoint-unreadable})
+
+              (let [n (:durable-admission-failures raw)]
+                (and (= :ok (:type final-op)) (number? n) (pos? n)))
+              (conj {:type :mrf-durable-admission-failed
+                     :count (:durable-admission-failures raw)})
+
               (and v (pos? (or (:pending-mrf v) 0)))
               (conj {:type :undischarged-mrf-loop :pending (:pending-mrf v)})
 
               (and v (pos? (or (:recreate-failed-loops v) 0)))
               (conj {:type :absent-object-recreate-failed-loop :count (:recreate-failed-loops v)})
 
-              (and v (some? (:scanner-heal-executed v)) (zero? (:scanner-heal-executed v)))
+              (and (or (empty? nodes) covered?) v (some? (:scanner-heal-executed v)) (zero? (:scanner-heal-executed v)))
               (conj {:type :scanner-heal-starved-by-mrf-burst})
 
-              (and v (some? (:read-repair-executed v)) (zero? (:read-repair-executed v)))
+              (and (or (empty? nodes) covered?) v (some? (:read-repair-executed v)) (zero? (:read-repair-executed v)))
               (conj {:type :read-repair-starved-by-mrf-burst})
 
               (and v (false? (:stranded-backup-converged? v)))
@@ -978,7 +992,12 @@
 
               (and v (false? (:valid-child-preserved? v)))
               (conj {:type :parent-heal-deleted-valid-child}))]
-        (verdict :scanner-mrf-verify final-op v errors)))))
+        (let [res (verdict :scanner-mrf-verify final-op v errors)]
+          (if (and (seq nodes) (or (not covered?) (not (true? (:checkpoint-readable? raw)))))
+            (-> res
+                (assoc :valid? (if (seq errors) false :unknown))
+                (update :missing-evidence conj :complete-mrf-checkpoints))
+            res))))))
 
 ;; ---------------------------------------------------------------------------
 ;; S4. Scanner Deep Bitrot, `xl.meta` Corruption & Tail-Truncation Checker
@@ -1102,6 +1121,7 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [final-op (last-verification history :scanner-pool-fence-verify)
+            raw (when (= :ok (:type final-op)) (:value final-op))
             v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
@@ -1130,5 +1150,33 @@
               (conj {:type :decommission-list-file-corrupt :count (:list-file-corrupt-errors v)})
 
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
-              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
+              (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)})
+
+              ;; Sibling startup & transition latch invariants (rustfs#10949 family):
+              ;; Bugs 1, 3, 4A/4B, 5, 6, 7A/7B, 8A/8B, 9A/9B (optional fields on raw value)
+              (and raw (false? (:cutover-write-fence-armed-on-read-error? raw)))
+              (conj {:type :cutover-write-fence-failed-open-on-startup-read-error})
+
+              (and raw (number? (:cross-generation-writes-accepted raw))
+                   (pos? (:cross-generation-writes-accepted raw)))
+              (conj {:type :cutover-cross-generation-split-brain-write
+                     :count (:cross-generation-writes-accepted raw)})
+
+              (and raw (false? (:cleanup-pending-resumed-on-enabled-start? raw)))
+              (conj {:type :scanner-stuck-cleanup-pending-on-enabled-start})
+
+              (and raw (true? (:dirty-journal-overwritten-null-on-read-error? raw)))
+              (conj {:type :scanner-dirty-journal-clobbered-null-on-startup-read-error})
+
+              (and raw (false? (:root-heal-startup-recovered? raw)))
+              (conj {:type :heal-root-recovery-permanently-deferred})
+
+              (and raw (false? (:guarded-mrf-unknown-recovered-and-fenced? raw)))
+              (conj {:type :heal-mrf-guarded-manifest-unknown-latched})
+
+              (and raw (false? (:replication-startup-resync-and-force-delete-recovered? raw)))
+              (conj {:type :replication-startup-resync-or-force-delete-abandoned})
+
+              (and raw (false? (:audit-and-kms-startup-recovered? raw)))
+              (conj {:type :audit-or-kms-startup-permanently-degraded}))]
         (verdict :scanner-pool-fence-verify final-op v errors)))))

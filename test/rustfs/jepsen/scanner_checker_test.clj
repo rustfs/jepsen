@@ -83,15 +83,30 @@
               :stranded-backup-converged? true
               :valid-child-preserved? true}]
     (testing "accepts clean MRF discharge and unstarved heal lanes"
-      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value base}]) {})))))
-    (testing "rejects undischarged MRF (#9629/#9370), recreate_failed (#7997), starvation (#7951), stranded bkp (#8608), deleted child (#9154)"
+      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value base}]) {}))))
+      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify
+                                                               :value (assoc base :checkpoint-readable? true :durable-admission-failures 0)}]) {})))))
+    (testing "rejects undischarged MRF (#9629/#9370), unreadable startup checkpoint (#10949), recreate_failed (#7997), starvation (#7951), stranded bkp (#8608), deleted child (#9154)"
       (doseq [bad [(assoc base :pending-mrf 4)
+                   (assoc base :checkpoint-readable? false)
+                   (assoc base :durable-admission-failures 1)
                    (assoc base :recreate-failed-loops 1)
                    (assoc base :scanner-heal-executed 0)
                    (assoc base :read-repair-executed 0)
                    (assoc base :stranded-backup-converged? false)
                    (assoc base :valid-child-preserved? false)]]
-        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value bad}]) {}))))))))
+        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-mrf-verify :value bad}]) {}))))))
+    (testing "extracts node-level MRF checkpointReadable and durableAdmissionFailures (#10949)"
+      (is (false? (admin/extract-mrf-checkpoint-readable
+                   {"nodes" [{"reply" {"summary" {"checkpointReadable" true "queued" 0}}}
+                             {"reply" {"summary" {"checkpointReadable" false "queued" 0}}}]})))
+      (is (false? (admin/extract-mrf-checkpoint-readable
+                   {"nodes" [{"reply" {"error" "CheckpointUnreadable: the MRF checkpoint is unreadable"}}]})))
+      (is (true? (admin/extract-mrf-checkpoint-readable
+                  {"nodes" [{"reply" {"summary" {"checkpointReadable" true "queued" 0}}}]})))
+      (is (= 3 (admin/extract-mrf-durable-admission-failures
+                {"nodes" [{"reply" {"summary" {"durableAdmissionFailures" 1}}}
+                          {"reply" {"summary" {"durable_admission_failures" 2}}}]}))))))
 
 (deftest scanner-deep-bitrot-checker-test
   (let [chk (sc/scanner-deep-bitrot-checker)
@@ -1506,3 +1521,42 @@
     (let [bad (assoc-in (usage-final) [:value :data-usage-total-objects] 1)]
       (is (some #(= :quiet-verify-data-usage-totals-mismatch (:type %))
                 (:errors (check-usage {} [cert bad])))))))
+
+(deftest startup-transient-latch-recovery-checker-invariants-test
+  (testing "S7 checker flags all 8 sibling startup/transition transient latch violations"
+    (let [chk (sc/scanner-pool-fence-checker)
+          base-ok {:peak-cache-entries 64
+                   :cache-cap 128
+                   :concurrency-recovered? true
+                   :drive-recovered-without-restart? true
+                   :status-read-lock-timeouts 0
+                   :over-64-parts-probed? true
+                   :source-orphans-after-cleanup 0
+                   :list-file-corrupt-errors 0
+                   :odm-resurrected-tombstones 0
+                   :cutover-write-fence-armed-on-read-error? true
+                   :cross-generation-writes-accepted 0
+                   :cleanup-pending-resumed-on-enabled-start? true
+                   :dirty-journal-overwritten-null-on-read-error? false
+                   :root-heal-startup-recovered? true
+                   :guarded-mrf-unknown-recovered-and-fenced? true
+                   :replication-startup-resync-and-force-delete-recovered? true
+                   :audit-and-kms-startup-recovered? true}]
+      (is (true? (:valid? (checker/check chk nil
+                                         (mk-history [{:process 0 :type :ok :f :scanner-pool-fence-verify :value base-ok}])
+                                         {}))))
+      (doseq [[patch expected-err]
+              [[{:cutover-write-fence-armed-on-read-error? false} :cutover-write-fence-failed-open-on-startup-read-error]
+               [{:cross-generation-writes-accepted 1} :cutover-cross-generation-split-brain-write]
+               [{:cleanup-pending-resumed-on-enabled-start? false} :scanner-stuck-cleanup-pending-on-enabled-start]
+               [{:dirty-journal-overwritten-null-on-read-error? true} :scanner-dirty-journal-clobbered-null-on-startup-read-error]
+               [{:root-heal-startup-recovered? false} :heal-root-recovery-permanently-deferred]
+               [{:guarded-mrf-unknown-recovered-and-fenced? false} :heal-mrf-guarded-manifest-unknown-latched]
+               [{:replication-startup-resync-and-force-delete-recovered? false} :replication-startup-resync-or-force-delete-abandoned]
+               [{:audit-and-kms-startup-recovered? false} :audit-or-kms-startup-permanently-degraded]]]
+        (let [res (checker/check chk nil
+                                 (mk-history [{:process 0 :type :ok :f :scanner-pool-fence-verify :value (merge base-ok patch)}])
+                                 {})]
+          (is (false? (:valid? res)) (str "expected failure for " expected-err))
+          (is (some #(= expected-err (:type %)) (:errors res))
+              (str "missing error " expected-err " in " (:errors res))))))))

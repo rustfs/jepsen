@@ -10,6 +10,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.metrics :as metrics]
+            [rustfs.jepsen.mrf-observation :as mrf]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-checkers :as scheck]
@@ -971,19 +972,8 @@
                    (number? quota-503-count) (assoc :certified-bucket-quota-503s quota-503-count))))
 
         :scanner-mrf-verify
-        (let [mrf-deadline (+ (System/currentTimeMillis) (:mrf-wait-ms test 45000))
-              [resp doc resp-doc pending]
-              (loop []
-                (let [r (probe-admin http test endpoint (:mrf-status admin/paths))
-                      d (admin/response-json r)
-                      rd (admin/response-json (probe-admin http test endpoint (:mrf-responsibilities admin/paths)))
-                      p (or (admin/extract-mrf-pending-count r)
-                            (admin/extract-mrf-pending-count rd))]
-                  (if (or (and (= 200 (:status r))
-                               (or (nil? p) (zero? (long p))))
-                          (>= (System/currentTimeMillis) mrf-deadline))
-                    [r d rd p]
-                    (do (Thread/sleep 1000) (recur)))))
+        (let [{:keys [doc pending readable? admission-failures coverage status]}
+              (mrf/await-discharge test #(probe-admin http test endpoint %))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
                                                              :endpoint endpoint
@@ -994,18 +984,7 @@
                                {:status 0 :body (or (.getMessage e) "") :headers {}}))
               bg-heal (admin/parse-background-heal-status bg-heal-resp)
               scan-snap (:scan-snap (leader-or-local-scanner-probe http test endpoint))
-              resp-entries (or (get-in doc ["snapshot" "responsibilities"])
-                               (get doc "responsibilities")
-                               (get-in resp-doc ["snapshot" "responsibilities"])
-                               (get resp-doc "responsibilities"))
-              recreate-loops (cond
-                               (number? (get doc "recreate_failed_loops")) (long (get doc "recreate_failed_loops"))
-                               (number? (get doc "recreate_failed_count")) (long (get doc "recreate_failed_count"))
-                               (sequential? resp-entries)
-                               (count (filter #(= "recreate_failed" (str/lower-case (str (get % "state"))))
-                                              resp-entries))
-                               (some? pending) 0
-                               :else nil)
+              recreate-loops (safe-num (get doc "recreate_failed_loops"))
               scan-heal-total (or (safe-num (get doc "scanner_heal_executed"))
                                   (when (and (number? (:heal-objects scan-snap))
                                              (pos? (:heal-objects scan-snap)))
@@ -1033,10 +1012,13 @@
                                      (:sha256 (s3/get-object! conn bucket (:key valid-child))))
                                   (catch Throwable _ nil)))]
           (assoc op :type :ok
-                 :value (cond-> {:admin-status (:status resp)
-                                 :admin-unavailable? (nil? doc)
+                 :value (cond-> {:admin-status status
+                                 :admin-unavailable? (not (:complete? coverage))
+                                 :mrf-coverage coverage
                                  :observed doc}
                           (some? bg-heal) (assoc :background-heal bg-heal)
+                          (boolean? readable?) (assoc :checkpoint-readable? readable?)
+                          (number? admission-failures) (assoc :durable-admission-failures admission-failures)
                           (number? pending) (assoc :pending-mrf pending)
                           (number? recreate-loops) (assoc :recreate-failed-loops recreate-loops)
                           (number? scanner-heal-exec) (assoc :scanner-heal-executed scanner-heal-exec)
