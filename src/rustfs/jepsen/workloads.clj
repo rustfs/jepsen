@@ -12,6 +12,7 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.api-compat :as api]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -907,4 +908,7 @@
    :replacement-delete-remnant replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-   :http1-expect-continue expansion/http1-expect-continue-workload})
+   :http1-expect-continue expansion/http1-expect-continue-workload
+   :conditional-get (partial api/workload :conditional-get)
+   :copy-object (partial api/workload :copy-object)
+   :create-bucket-compat (partial api/workload :create-bucket-compat)})
