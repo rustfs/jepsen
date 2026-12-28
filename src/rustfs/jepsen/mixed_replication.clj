@@ -36,28 +36,26 @@
   ;; RustFS extension DeleteReplication used by version-specific DELETE.
   (str "<ReplicationConfiguration><Role></Role>"
        (apply str
-              (for [[prefix priority marker deletion] [["wal/" 1 "Enabled" "Enabled"]
-                                                        ["keep/" 2 "Disabled" "Enabled"]
-                                                        ["soft/" 3 "Enabled" "Disabled"]]]
+              (for [[prefix priority marker deletion existing]
+                    [["wal/" 1 "Enabled" "Enabled" "Enabled"]
+                     ["keep/" 2 "Disabled" "Enabled" "Enabled"]
+                     ["soft/" 3 "Enabled" "Disabled" "Enabled"]
+                     ["mirror/" 4 "Enabled" "Enabled" "Disabled"]]]
                 (str "<Rule><ID>rule-" priority "</ID><Priority>" priority "</Priority>"
                      "<Status>Enabled</Status><Filter><Prefix>" prefix "</Prefix></Filter>"
                      "<DeleteMarkerReplication><Status>" marker "</Status></DeleteMarkerReplication>"
                      "<DeleteReplication><Status>" deletion "</Status></DeleteReplication>"
-                     "<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
+                     "<ExistingObjectReplication><Status>" existing "</Status></ExistingObjectReplication>"
                      "<Destination><Bucket>" arn "</Bucket></Destination></Rule>")))
        "</ReplicationConfiguration>"))
 
 (defn- configure! [test src dst]
   (let [a (first (topo/site-a-nodes test))
         b (first (topo/site-b-nodes test))
-        source (connect test a)
-        target (connect test b)
         http (admin/make-http-client (:request-timeout-ms test 5000))
         req (assoc (select-keys test [:access-key :secret-key])
                    :http http :endpoint (endpoint test a))]
     (try
-      (s3/ensure-bucket! source src :versioned? true)
-      (s3/ensure-bucket! target dst :versioned? true)
       (let [resp (admin/set-remote-replication-target!
                   (assoc req :source-bucket src :target-bucket dst :target-endpoint (endpoint test b)
                          :target-access-key (:access-key test) :target-secret-key (:secret-key test)))
@@ -75,14 +73,32 @@
                              :body xml))]
           (when-not (#{200 204} (:status result))
             (throw (ex-info "Could not configure delete rules" {:status (:status result)})))))
-      (finally (s3/close-client! source) (s3/close-client! target)
-               (admin/close-http-client! http)))))
+      (finally (admin/close-http-client! http)))))
 
 (defn- put! [conn bucket k payload]
   (let [{:keys [version-id sha256]} (s3/put-object! conn bucket k payload)]
     (when (or (str/blank? version-id) (= "null" version-id) (str/blank? sha256))
       (throw (ex-info "Expected an attributed version" {:key k})))
     {:key k :version-id version-id :sha256 sha256}))
+
+(defn- seed-mirror! [test src dst]
+  ;; The reporter corrected #9670. A copy through a client gives the replica
+  ;; its own version, which a purge of the original null version cannot remove.
+  (let [source (connect test (first (topo/site-a-nodes test)))
+        target (connect test (first (topo/site-b-nodes test)))
+        k "mirror/archive"]
+    (try
+      (s3/ensure-bucket! source src)
+      (s3/ensure-bucket! target dst :versioned? true)
+      (let [original (s3/put-object! source src k "pre-versioning")
+            replica (put! target dst k (:bytes (s3/get-object! source src k)))]
+        (when-not (and (contains? #{nil "null"} (:version-id original))
+                       (= (:sha256 original) (:sha256 replica)))
+          (throw (ex-info "Client mirror did not copy an unversioned object" {})))
+        (s3/set-bucket-versioning! source src :enabled)
+        {:original {:key k :version-id "null" :sha256 (:sha256 original)}
+         :mirror replica})
+      (finally (s3/close-client! source) (s3/close-client! target)))))
 
 (defn- seed! [test bucket]
   (let [conn (connect test (first (topo/site-a-nodes test)))]
@@ -108,19 +124,21 @@
       (when-not (every? seq (conj soft-ids victim))
         (throw (ex-info "Refusing an unattributed version DELETE" {})))
       (s3/delete-object! conn bucket "wal/archive" :version-id victim)
+      (s3/delete-object! conn bucket "mirror/archive" :version-id "null")
       (doseq [id soft-ids]
         (s3/delete-object! conn bucket "soft/archive" :version-id id))
       (let [enabled (mark! conn bucket "wal/marker")
             disabled (mark! conn bucket "keep/marker")]
-        {:removed victim :removed-soft soft-ids :on-marker enabled :off-marker disabled
+        {:removed victim :removed-mirror "null" :removed-soft soft-ids :on-marker enabled :off-marker disabled
          :wal-control (put! conn bucket "wal/later" "after deletion")
          :keep-control (put! conn bucket "keep/later" "after disabled marker")
-         :soft-control (put! conn bucket "soft/later" "after hard deletes")})
+         :soft-control (put! conn bucket "soft/later" "after hard deletes")
+         :mirror-control (put! conn bucket "mirror/later" "after null purge")})
       (finally (s3/close-client! conn)))))
 
 (defn- read! [conn bucket k id]
   (try (let [r (s3/get-object! conn bucket k :version-id id)]
-         [(:version-id r) (:sha256 r)])
+         [(or (:version-id r) (when (= k "mirror/archive") "null")) (:sha256 r)])
        (catch Exception e
          (let [{:keys [class status]} (s3/classify-exception e)]
            (if (and (= :not-found class) (= 404 status)) :absent (throw e))))))
@@ -132,31 +150,39 @@
             listed (fn [entries] (frequencies (map (juxt :key :version-id :latest?) entries)))]
         {:versions (listed versions)
          :markers (listed delete-markers)
-         :current (into {} (for [k ["wal/archive" "wal/marker" "keep/marker" "soft/archive"]]
+         :current (into {} (for [k ["wal/archive" "wal/marker" "keep/marker" "soft/archive" "mirror/archive"]]
                              [k (read! conn bucket k nil)]))
+         :original (read! conn bucket "mirror/archive" "null")
+         :mirror (read! conn bucket "mirror/archive" (get-in seed [:mirror :version-id]))
          :soft (read! conn bucket "soft/archive" (get-in seed [:soft :version-id]))
          :older (read! conn bucket "wal/archive" (get-in seed [:old :version-id]))})
       (finally (s3/close-client! conn)))))
 
 (defn- expected [seed deletion source?]
-  (let [{:keys [old new on off soft soft-marker]} seed
-        {:keys [on-marker off-marker wal-control keep-control soft-control]} deletion
+  (let [{:keys [old new on off soft soft-marker original mirror]} seed
+        {:keys [on-marker off-marker wal-control keep-control soft-control mirror-control]} deletion
+        mirror-current (if source? (when-not deletion original) mirror)
         keep-soft? (not (and deletion source?))
         version (fn [v latest?] [(:key v) (:version-id v) latest?])
         object (juxt :version-id :sha256)]
     {:versions (frequencies
                 (cond-> [(version new true) (version on (nil? deletion))
                          (version off (not (and deletion source?)))]
+                  mirror-current (conj (version mirror-current true))
                   keep-soft? (conj (version soft (nil? soft-marker)))
                   (nil? deletion) (conj (version old false))
-                  deletion (conj (version wal-control true) (version keep-control true) (version soft-control true))))
+                  deletion (conj (version wal-control true) (version keep-control true)
+                                 (version soft-control true) (version mirror-control true))))
      :markers (frequencies
                (cond-> []
                  (and soft-marker keep-soft?) (conj ["soft/archive" soft-marker true])
                  deletion (conj ["wal/marker" on-marker true])
                  (and deletion source?) (conj ["keep/marker" off-marker true])))
+     :original (if (and source? (nil? deletion)) (object original) :absent)
+     :mirror (if source? :absent (object mirror))
      :soft (if keep-soft? (object soft) :absent)
-     :current {"soft/archive" (if soft-marker :absent (object soft))
+     :current {"mirror/archive" (if mirror-current (object mirror-current) :absent)
+               "soft/archive" (if soft-marker :absent (object soft))
                "wal/archive" (object new)
                "wal/marker" (if deletion :absent (object on))
                "keep/marker" (if (and deletion source?) :absent (object off))}
@@ -175,9 +201,10 @@
           rows)))))
 
 (defn- witness-seed! [test source target seed]
-  (let [rows (observations! test source target seed nil true)]
+  (let [rows (observations! test source target seed nil true)
+        source-nodes (set (topo/site-a-nodes test))]
     (when-not (and (= (set (:nodes test)) (set (keys rows)))
-                   (every? #(= % (expected seed nil true)) (vals rows)))
+                   (every? (fn [[n row]] (= row (expected seed nil (source-nodes n)))) rows))
       (throw (ex-info "A version failed to arrive before deletion" {:rows rows})))
     rows))
 
@@ -202,8 +229,9 @@
         (let [result (case f
                        :mixed-prepare
                        (let [binaries (running-binaries! test)
+                             copied (seed-mirror! test source target)
                              _ (configure! test source target)
-                             written (seed! test source)
+                             written (merge copied (seed! test source))
                              baseline (witness-seed! test source target written)
                              conn (connect test (first (topo/site-a-nodes test)))
                              marker (try (mark! conn source "soft/archive")
@@ -268,9 +296,12 @@
                            (correct-binaries? test (:binaries final))
                            (every? #(= nodes (set (keys %))) rows)
                            (every? #(and (seq (:version-id %)) (seq (:sha256 %)))
-                                   (concat ((juxt :old :new :on :off :soft) seed)
-                                           ((juxt :wal-control :keep-control :soft-control) deletion)))
+                                   (concat ((juxt :old :new :on :off :soft :original :mirror) seed)
+                                           ((juxt :wal-control :keep-control :soft-control :mirror-control) deletion)))
                            (not= (get-in seed [:old :version-id]) (get-in seed [:new :version-id]))
+                           (= "null" (get-in seed [:original :version-id]) (:removed-mirror deletion))
+                           (not= "null" (get-in seed [:mirror :version-id]))
+                           (= (get-in seed [:original :sha256]) (get-in seed [:mirror :sha256]))
                            (= (:removed deletion) (get-in seed [:old :version-id]))
                            (seq (:soft-marker seed))
                            (not= (get-in seed [:soft :version-id]) (:soft-marker seed))

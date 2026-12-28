@@ -20,6 +20,7 @@ complete inventory must agree across all six endpoints before deletion.
 | Prefix | Marker replication | Version deletion | Required target evidence |
 | --- | --- | --- | --- |
 | `wal/` | Enabled | Enabled | The old version disappears after an explicit source DELETE. The new version stays readable and a separate key gains a marker. |
+| `mirror/` | Enabled | Enabled | An unversioned source object is client-copied before the rule exists. Purging its `null` version must leave the independent target UUID readable. |
 | `soft/` | Enabled | Disabled | The source marker arrives first. After the source removes the data version and the marker, the target retains both. A version-specific GET still returns the original payload. |
 | `keep/` | Disabled | Enabled | The target keeps the current object after an unversioned source DELETE. |
 
@@ -31,8 +32,8 @@ second complete observation five seconds after convergence catches delayed
 changes. Failed operations, missing endpoints and absent outage evidence
 cannot produce a pass.
 
-The `wal/` sequence follows [RustFS #9670](https://github.com/rustfs/rustfs/issues/9670).
-It exercises replication behavior under a multi-node outage. It does not
-recreate the report's single-node NFS volumes or ingress.
+The `wal/` and `mirror/` sequences follow [RustFS #9670](https://github.com/rustfs/rustfs/issues/9670).
+They distinguish server-replicated IDs from the client-seeded versions in the
+reporter’s follow-up. The multi-node test does not recreate the report's single-node NFS volumes or ingress.
 The `soft/` sequence follows [RustFS #5442](https://github.com/rustfs/rustfs/issues/5442).
 The `keep/` sequence is an independent control.

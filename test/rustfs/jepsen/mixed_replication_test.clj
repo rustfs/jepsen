@@ -16,17 +16,22 @@
 (defn version [k id] {:key k :version-id id :sha256 (str "sha" id)})
 (def seed {:old (version "wal/archive" "old") :new (version "wal/archive" "new")
            :on (version "wal/marker" "m") :off (version "keep/marker" "n")
-           :soft (version "soft/archive" "s") :soft-marker "sm"})
-(def deletion {:outage [{"b3" :down} {"b3" :down}] :removed "old" :removed-soft ["s" "sm"] :on-marker "on" :off-marker "off"
+           :soft (version "soft/archive" "s") :soft-marker "sm"
+           :original (version "mirror/archive" "null")
+           :mirror (assoc (version "mirror/archive" "uuid") :sha256 "shanull")})
+(def deletion {:outage [{"b3" :down} {"b3" :down}] :removed "old" :removed-mirror "null" :removed-soft ["s" "sm"] :on-marker "on" :off-marker "off"
                :wal-control (version "wal/later" "wc") :keep-control (version "keep/later" "kc")
-               :soft-control (version "soft/later" "sc")})
+               :soft-control (version "soft/later" "sc")
+               :mirror-control (version "mirror/later" "mc")})
 (defn inventory [deleted]
   (into {} (for [n nodes] [n (#'mixed/expected seed deleted (.startsWith n "a"))])))
 (defn done [f v] {:process 0 :f f :type :ok :value v})
 (defn nem [f v] {:process :nemesis :f f :type :info :value v})
 (def complete
   [(done :mixed-prepare {:binaries binaries :seed seed :rows (inventory nil)
-                          :baseline (zipmap nodes (repeat (#'mixed/expected (dissoc seed :soft-marker) nil true)))})
+                          :baseline (into {} (for [n nodes]
+                                               [n (#'mixed/expected (dissoc seed :soft-marker)
+                                                                   nil (.startsWith n "a"))]))})
    (nem :kill {"b3" :killed})
    (done :mixed-delete deletion)
    (nem :start {"b3" :started})
@@ -43,9 +48,10 @@
   (is (thrown? Exception (mixed/workload (assoc opts :source-sha256 "candidate-sha"))))
   (is (thrown? Exception (mixed/workload (assoc opts :faults #{}))))
   (let [xml (#'mixed/config-xml "arn:rustfs:replication::test:target")]
-    (is (= 2 (count (re-seq #"<DeleteReplication><Status>Enabled" xml))))
+    (is (= 3 (count (re-seq #"<DeleteReplication><Status>Enabled" xml))))
     (is (= 1 (count (re-seq #"<DeleteMarkerReplication><Status>Disabled" xml))))
-    (is (= 2 (count (re-seq #"<DeleteMarkerReplication><Status>Enabled" xml))))
+    (is (= 3 (count (re-seq #"<DeleteMarkerReplication><Status>Enabled" xml))))
+    (is (= 1 (count (re-seq #"<ExistingObjectReplication><Status>Disabled" xml))))
     (is (= 1 (count (re-seq #"<DeleteReplication><Status>Disabled" xml))))))
 
 (deftest cross-version-evidence
@@ -57,6 +63,8 @@
     (is (= ["s" "shas"] (get-in complete [6 :value :rows "b2" :soft])))
     (is (= :absent (get-in complete [6 :value :rows "a2" :soft])))
     (is (= :absent (get-in complete [6 :value :rows "b2" :current "soft/archive"])))
+    (is (= ["uuid" "shanull"] (get-in complete [6 :value :rows "b3" :mirror])))
+    (is (= :absent (get-in complete [6 :value :rows "a3" :original])))
     (testing "no proof of version skew, active outage or complete verification"
       (doseq [h [(pop complete)
                  (assoc-in complete [0 :value :binaries "a1" :version] "rustfs 1.0.30")
@@ -64,6 +72,9 @@
                  (assoc-in complete [6 :value :binaries] binaries)
                  (assoc-in complete [2 :value :outage] [{"b3" :down}])
                  (assoc-in complete [2 :value :removed] "new")
+                 (assoc-in complete [2 :value :removed-mirror] "uuid")
+                 (assoc-in complete [0 :value :seed :mirror :version-id] "null")
+                 (assoc-in complete [0 :value :seed :mirror :sha256] "different")
                  (assoc-in complete [2 :value :removed-soft] ["s"])
                  (update-in complete [0 :value :baseline] dissoc "b2")
                  (assoc-in complete [1 :value] {"a1" :killed})
@@ -73,6 +84,8 @@
     (testing "hanging old-version DELETE, disabled marker leak, later resurrection and failed final"
       (doseq [h [(assoc-in complete [5 :value "b2" :older] ["old" "shaold"])
                  (assoc-in complete [6 :value :rows "b3" :soft] :absent)
+                 (assoc-in complete [6 :value :rows "b3" :mirror] :absent)
+                 (assoc-in complete [6 :value :rows "a3" :original] ["null" "shanull"])
                  (assoc-in complete [6 :value :rows "a3" :soft] ["s" "shas"])
                  (update-in complete [6 :value :rows "b1" :markers] dissoc ["soft/archive" "sm" true])
                  (update-in complete [0 :value :rows "b1" :markers] dissoc ["soft/archive" "sm" true])
