@@ -945,8 +945,8 @@
                                               (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
                                           (or (and (number? durable-ts) (pos? durable-ts))
-                                              (#{"saved" "already_durable" "no_update" "current" "prior_cycle_durable"}
-                                               (str/lower-case (str save-res)))
+                                              (contains? #{"saved" "already_durable" "no_update" "current" "prior_cycle_durable"}
+                                                         (str/lower-case (str save-res)))
                                               (and (nil? save-res) (some? measured)))))
               legacy-floor-ok? (when (and measured (map? freshness))
                                  (and (true? (get doc "usage_snapshot_complete"))
