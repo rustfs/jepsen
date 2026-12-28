@@ -84,7 +84,13 @@
                                (filter #(and (= :ok (:type %))
                                              (#{:source-put :source-delete-marker} (:f %)))
                                        history))
-            final-target (last (ok-ops history :target-snapshot))]
+            final-target (last (ok-ops history :target-snapshot))
+            reload-ops (ok-ops history :reload-replication-config)
+            in-flight (when final-target
+                        (let [direct (:in-flight final-target)
+                              nested (when (map? (:value final-target))
+                                       (get (:value final-target) :in-flight))]
+                          (if (number? direct) direct nested)))]
         (cond
           (or (empty? src-latest)
               (not-any? :matches-rule? (vals src-latest))
@@ -92,35 +98,43 @@
               (unconfigured-ops? [final-target]))
           {:valid? :unknown :reason :bucket-replication-unconfigured-or-no-snapshot}
 
+          (and (seq reload-ops) (not (number? in-flight)))
+          {:valid? :unknown :reason :replication-in-flight-unobserved
+           :config-reloads (count reload-ops)}
+
           :else
           (let [target-map (or (:value final-target) {})
-                errors
-                (vec
-                 (for [[k {:keys [generation sha256 matches-rule? delete-marker?]}] src-latest
-                       :let [t (get target-map k)]
-                       :let [err (cond
-                                   (and matches-rule? (nil? t))
-                                   {:type :missing-replica :key k :expected-gen generation}
+                in-flight-errors (when (and (number? in-flight) (pos? in-flight))
+                                   [{:type :replication-in-flight-nonzero :in-flight in-flight}])
+                key-errors
+                (for [[k {:keys [generation sha256 matches-rule? delete-marker?]}] src-latest
+                      :let [t (get target-map k)]
+                      :let [err (cond
+                                  (and matches-rule? (nil? t))
+                                  {:type :missing-replica :key k :expected-gen generation}
 
-                                   (and (not matches-rule?) (some? t))
-                                   {:type :unfiltered-replica :key k}
+                                  (and (not matches-rule?) (some? t))
+                                  {:type :unfiltered-replica :key k}
 
-                                   (and matches-rule? (number? (:generation t)) (number? generation)
-                                        (< (:generation t) generation))
-                                   {:type :stale-target-generation :key k :expected generation :actual (:generation t)}
+                                  (and matches-rule? (number? (:generation t)) (number? generation)
+                                       (< (:generation t) generation))
+                                  {:type :stale-target-generation :key k :expected generation :actual (:generation t)}
 
-                                   (and matches-rule? (not delete-marker?) (not= (:sha256 t) sha256))
-                                   {:type :replica-sha256-mismatch :key k :expected sha256 :actual (:sha256 t)}
+                                  (and matches-rule? (not delete-marker?) (not= (:sha256 t) sha256))
+                                  {:type :replica-sha256-mismatch :key k :expected sha256 :actual (:sha256 t)}
 
-                                   (and matches-rule? delete-marker? (not (:delete-marker? t)))
-                                   {:type :missing-delete-marker :key k}
+                                  (and matches-rule? delete-marker? (not (:delete-marker? t)))
+                                  {:type :missing-delete-marker :key k}
 
-                                   (and matches-rule? (not= :replica (:status t)))
-                                   {:type :missing-replica-status :key k :status (:status t)})]
-                       :when err]
-                   err))]
+                                  (and matches-rule? (not= :replica (:status t)))
+                                  {:type :missing-replica-status :key k :status (:status t)})]
+                      :when err]
+                  err)
+                errors (vec (concat in-flight-errors key-errors))]
             {:valid? (empty? errors)
              :source-keys (count src-latest)
+             :config-reloads (count reload-ops)
+             :in-flight in-flight
              :errors errors}))))))
 
 ;; ---------------------------------------------------------------------------
@@ -711,7 +725,8 @@
             (vec
              (for [op checks
                    :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?]} (:value op)
+                   :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?
+                                 extract-error-code extract-partial-stored?]} (:value op)
                          err (cond
                                (and (number? used-bytes) (number? limit-bytes) (> used-bytes limit-bytes))
                                {:type :quota-limit-exceeded :bucket bucket :mode mode :used used-bytes :limit limit-bytes}
@@ -720,7 +735,13 @@
                                {:type :quota-byte-leak :bucket bucket :leaked leaked-bytes}
 
                                (true? worm-evicted?)
-                               {:type :fifo-evicted-worm-object :bucket bucket})]
+                               {:type :fifo-evicted-worm-object :bucket bucket}
+
+                               (= "IncompleteBody" extract-error-code)
+                               {:type :quota-extract-misclassified-incomplete-body :bucket bucket :code extract-error-code}
+
+                               (true? extract-partial-stored?)
+                               {:type :quota-extract-partial-entry-stored :bucket bucket})]
                    :when err]
                err))]
         {:valid? (cond

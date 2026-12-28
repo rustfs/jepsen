@@ -46,7 +46,7 @@ cleanup() {
       remaining=1
       continue
     fi
-    if ! sudo -n losetup --detach -- "${loops[index]}"; then
+    if ! sudo -n losetup --detach "${loops[index]}"; then
       code=1
       remaining=1
     fi
@@ -58,6 +58,11 @@ cleanup() {
   exit "$code"
 }
 trap cleanup EXIT
+
+# Stage one immutable executable per fixture. Re-uploading the full binary
+# into every container during every lane contends with the loop devices.
+install -m 0555 -- "$candidate" "$fixture/rustfs"
+printf '%s  %s\n' "$digest" "$fixture/rustfs" | sha256sum --check --status
 
 [[ "$(docker info --format '{{.OSType}}')" == linux ]]
 docker build --tag "$node_image" --file "$repository/docker/Dockerfile" "$repository/docker"
@@ -89,6 +94,7 @@ for number in {1..6}; do
     --network "$network" --network-alias "$hostname" \
     --cap-add NET_ADMIN --cap-add SYS_PTRACE \
     --env JEPSEN_SSH_PUBKEY --env RUSTFS_DRIVES_PER_NODE=4 \
+    --mount "type=bind,source=$fixture/rustfs,target=/usr/local/bin/rustfs,readonly" \
     --mount "type=bind,source=$directory,target=/var/lib/rustfs" \
     "$node_image" > /dev/null
   nodes+=("$target")
@@ -98,7 +104,7 @@ done
 
 # The launcher needs a fresh directory. It writes only inside the evidence mount.
 docker run --rm --name "$control" --network "$network" \
-  --mount "type=bind,source=$candidate,target=/fixture/rustfs,readonly" \
+  --mount "type=bind,source=$fixture/rustfs,target=/fixture/rustfs,readonly" \
   --mount "type=bind,source=$fixture/fixture-key,target=/fixture/fixture-key,readonly" \
   --mount "type=bind,source=$output,target=/evidence" \
   --env JEPSEN_SSH_USER=jepsen --env JEPSEN_SSH_KEY=/fixture/fixture-key \

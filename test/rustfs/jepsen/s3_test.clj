@@ -1,7 +1,9 @@
 (ns rustfs.jepsen.s3-test
   (:require [clojure.test :refer [deftest is testing]]
             [rustfs.jepsen.s3 :as s3])
-  (:import [java.net ConnectException SocketTimeoutException UnknownHostException]
+  (:import [java.io BufferedInputStream ByteArrayInputStream]
+           [java.net ConnectException SocketTimeoutException UnknownHostException]
+           [java.nio.charset StandardCharsets]
            [software.amazon.awssdk.core.exception SdkClientException]))
 
 (deftest only-pre-connection-sdk-errors-are-definite
@@ -43,6 +45,30 @@
       (is (= 1024 (alength tail)))
       (is (= (s3/sha256-hex-chunks [part tail])
              (s3/sha256-hex (byte-array (concat (seq part) (seq tail)))))))))
+
+(deftest exact-http10-upload-part-etag-test
+  (let [read-block (fn [head & args]
+                     (let [bytes (.getBytes ^String head StandardCharsets/US_ASCII)]
+                       (with-open [in (BufferedInputStream. (ByteArrayInputStream. bytes))]
+                         (apply #'s3/read-http-block! in args))))
+        read-etag (fn [head] (#'s3/exact-upload-part-etag! (read-block head true)))
+        ok "HTTP/1.0 200 OK\r\n"]
+    (is (= "\"abc\"" (read-etag (str ok "ETag: \"abc\"\r\nContent-Length: 0\r\n\r\n"))))
+    (is (= {:status 200 :reason "OK" :headers {"etag" "\"abc\""}}
+           (read-block (str ok "ETag: \"abc\"\r\n\r\n"))))
+    (doseq [head [(str ok "etag: \"abc\"\r\n\r\n")
+                  (str ok "Etag: \"abc\"\r\n\r\n")
+                  (str ok "ETag: \r\n\r\n")
+                  (str ok "ETag: \"abc\"\r\n")
+                  (str ok "ETag: \"abc\"\r\netag: \"abc\"\r\n\r\n")
+                  (str ok "ETag: \"abc\"\r\nETag: \"abc\"\r\n\r\n")
+                  "HTTP/1.1 200 OK\r\nETag: \"abc\"\r\n\r\n"
+                  "HTTP/1.0 400 Bad Request\r\nETag: \"abc\"\r\n\r\n"]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"one non-empty ETag" (read-etag head))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"probe limit"
+                          (read-etag (str ok "ETag: " (apply str (repeat 16384 "a")) "\r\n\r\n"))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"probe header count limit"
+                          (read-etag (str ok (apply str (repeat 129 "X-Probe: a\r\n")) "\r\n"))))))
 
 (deftest strict-edn-and-deterministic-payload-test
   (testing "parse-strict-edn distinguishes valid values from empty 200 bodies and malformed EDN"
