@@ -17,6 +17,7 @@
             [clojure.tools.logging :refer [info warn]]
             [jepsen.client :as client]
             [jepsen.control :as c]
+            [jepsen.db :as db]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as acheck]
@@ -24,6 +25,7 @@
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.repl-delete-marker :as rdm]
+            [rustfs.jepsen.replacement-timeout :as replacement]
             [rustfs.jepsen.rolling-upgrade-cas :as rucas]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.table-recovery :as tables]
@@ -2407,3 +2409,129 @@
    :worm-adversarial-chaos           worm-adversarial-chaos-workload
    :fresh-cluster-mrf-no-legacy-storm fresh-cluster-mrf-no-legacy-storm-workload
    :bulk-delete-windowed-s3c1307     bulk-delete-windowed-s3c1307-workload})
+
+;; rustfs/rustfs#9918. Overlay the stopped fixture drive with a fresh volume.
+;; Keep the original filesystem mounted and restore it in DB teardown.
+(def ^:private rhd-drive (topo/data-dir 1))
+(def ^:private rhd-source "jepsen-delete-during-heal")
+
+(defn- rhd-mounted? []
+  ;; findmnt returns both the original mount and the overlay on Linux.
+  ;; Match the visible filesystem by device number, not by line order.
+  (let [visible (str/trim (c/exec :stat :-c "%Hd:%Ld" rhd-drive))
+        mounts (str/split-lines (c/exec :findmnt :-nro "MAJ:MIN,SOURCE" :--target rhd-drive))]
+    (boolean (some #{(str visible " " rhd-source)} mounts))))
+
+(defn- rhd-fixture []
+  (reify db/DB
+    (setup! [_ _ _])
+    (teardown! [_ test node]
+      (when (= node (last (:nodes test)))
+        (c/su
+         (rdb/stop-node! test node)
+         (when (rhd-mounted?) (c/exec :umount rhd-drive)))))))
+
+(defn- rhd-trigger! [test conn target]
+  (let [bucket (:bucket test)
+        _ (s3/ensure-bucket! conn bucket :versioned? false)
+        hashes (into (sorted-map)
+                     (for [i (range (max 128 (:key-count test 128)))
+                           :let [k (format "heal/key-%06d" i)
+                                 size (if (zero? (mod i 8)) (topo/non-inline-object-bytes :4x1) 8192)
+                                 body (s3/deterministic-payload-bytes (+ 100 i) size)]]
+                       [k (:sha256 (s3/put-object! conn bucket k body))]))]
+    (c/on-nodes test [target]
+      (fn [t n]
+        (c/su
+         (rdb/stop-node! t n)
+         (c/exec :mount :-t :tmpfs :-o "size=256m" rhd-source rhd-drive)
+         (when-not (and (rhd-mounted?)
+                        (str/blank? (c/exec :find rhd-drive :-mindepth 1 :-print :-quit)))
+           (throw (ex-info "Expected a blank replacement drive" {:node n})))
+         (c/exec :chown rdb/daemon-user rhd-drive)
+         (rdb/start-node! t n))))
+    {:replaced? true :node target :hashes hashes}))
+
+(defn- rhd-healing? [test target]
+  (get (c/on-nodes test [target]
+         (fn [_ _]
+           (c/su
+            (and (rhd-mounted?)
+                 (= "yes" (str/trim (c/exec :sh :-c
+                                             "if test -f \"$1\"; then echo yes; else echo no; fi"
+                                             :sh (str rhd-drive "/.rustfs.sys/healing.bin"))))))))
+       target))
+
+(defn- rhd-delete! [test conn target hashes]
+  ;; Keep only distinct seeded keys. A second DELETE of an already missing key
+  ;; cannot satisfy the overlap condition.
+  (let [deadline (+ (System/nanoTime) (* 1000000000 (:time-limit test)))]
+    (loop [targets (seq (take-nth 2 (rest (keys hashes)))) removed #{} overlap #{}]
+      (cond
+        (or (empty? targets) (> (System/nanoTime) deadline)) {:removed removed :overlap overlap}
+        (rhd-healing? test target)
+        (let [k (first targets)]
+          (s3/delete-object! conn (:bucket test) k)
+          (recur (next targets) (conj removed k)
+                 (cond-> overlap (rhd-healing? test target) (conj k))))
+        (seq removed) {:removed removed :overlap overlap}
+        :else (do (Thread/sleep 100) (recur targets removed overlap))))))
+
+(defn- rhd-final! [test node conn hashes removed]
+  (let [http (admin/make-http-client (:request-timeout-ms test 5000))
+        bucket (:bucket test)]
+    (try
+      (let [info (admin/get-storage-info!
+                  (assoc (select-keys test [:access-key :secret-key])
+                         :http http :endpoint (topo/endpoint-url node (:s3-port test))))
+            storage (acheck/analyze-storage-info-healing (admin/response-json info))
+            survivors (into {} (for [k (remove removed (keys hashes))]
+                                 [k (:sha256 (s3/get-object! conn bucket k))]))
+            absent (set (filter (fn [k]
+                                  (try (s3/get-object! conn bucket k) false
+                                       (catch Exception e
+                                         (let [{:keys [class status]} (s3/classify-exception e)]
+                                           (and (= :not-found class) (= 404 status))))))
+                                removed))]
+        {:node node :storage storage :survivors survivors :absent absent})
+      (finally (admin/close-http-client! http)))))
+
+(defrecord ReplacementHealDeleteClient [state]
+  client/Client
+  (open! [this _ _] this)
+  (setup! [_ _])
+  (invoke! [_ test {:keys [f node] :as op}]
+    (let [target (last (:nodes test))
+          conn (node-client test node)]
+      (try
+        (let [{:keys [hashes removed]} @state
+              result (case f
+                       :rhd-trigger-replacement (rhd-trigger! test conn target)
+                       :rhd-delete (rhd-delete! test conn target hashes)
+                       :rhd-proof (replacement/wait-for-record! test node target false)
+                       :rhd-final-verify (rhd-final! test node conn hashes removed))]
+          (when (#{:rhd-trigger-replacement :rhd-delete} f) (swap! state merge result))
+          (assoc op :type (if (or (:error result) (and (= :rhd-proof f) (nil? (:proof result))))
+                            :fail :ok)
+                 :value result))
+        (catch Exception e (read-err op e))
+        (finally (s3/close-client! conn)))))
+  (teardown! [_ _])
+  (close! [_ _]))
+
+(defn replacement-heal-delete-workload [{:keys [nodes topology pools faults]}]
+  (when-not (and (= :4x1 topology) (= 1 pools) (= 4 (count nodes) (count (set nodes))) (empty? faults))
+    (throw (ex-info "Use --topology 4x1 --pools 1 --faults none. The fixture replaces one drive." {})))
+  (let [one (fn [f] (gen/once {:f f :node (first nodes)}))]
+    {:client (->ReplacementHealDeleteClient (atom {}))
+     :db-fixture (rhd-fixture)
+     :db-env {:RUSTFS_HEAL_ENABLED "true" :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"
+              :RUSTFS_HEAL_PAGE_PARALLEL_ENABLE "false"
+              :RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS rhd-drive
+              :RUSTFS_STORAGE_CLASS_STANDARD "EC:2"}
+     :phased-generator-fn
+     (fn [_ _ _]
+       (gen/clients
+        (gen/phases (one :rhd-trigger-replacement) (one :rhd-delete) (one :rhd-proof)
+                    (map (fn [n] {:f :rhd-final-verify :node n}) nodes))))
+     :checker (acheck/replacement-heal-delete-checker)}))
