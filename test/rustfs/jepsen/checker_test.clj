@@ -8,7 +8,9 @@
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
-            [rustfs.jepsen.workloads :as workloads]))
+            [rustfs.jepsen.workloads :as workloads])
+  (:import [java.util Arrays]
+           [software.amazon.awssdk.services.s3.model NoSuchKeyException]))
 
 (defn- mk-history
   [ops]
@@ -16,6 +18,89 @@
    (map-indexed (fn [idx op]
                   (merge {:index idx :time (* idx 1000000)} op))
                 ops)))
+
+(deftest stale-if-match-marker-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        request {:f :verify-if-match-marker}
+        chk (rcheck/if-match-marker-checker)
+        test {:nodes ["n1" "n2"]}
+        no-such-key (-> (NoSuchKeyException/builder) (.statusCode 404) (.build))
+        check (fn [& ops] (:valid? (checker/check chk test (mk-history ops) {})))]
+    (with-redefs [s3/delete-object! (constantly {:delete-marker? true :version-id "marker"})
+                  s3/put-object! (fn [_ _ _ _ & {:keys [if-match]}]
+                                   (if if-match
+                                     (do
+                                       (is (= "\"old-etag\"" if-match))
+                                       (throw no-such-key))
+                                     {:etag "old-etag" :version-id "v1" :sha256 "old-hash"}))
+                  s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                 :delete-markers [{:version-id "marker" :latest? true}]})
+                  s3/get-object! (fn [_ _ _ & {:keys [version-id]}]
+                                   (is (= "v1" version-id))
+                                   {:sha256 "old-hash"})]
+      (let [seed (assoc (client/invoke! base test {:f :seed-if-match-marker}) :process 0)
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test request) :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)]
+        (is (= :ok (:type seed)))
+        (is (= :ok (:type n1)))
+        (is (= :ok (:type n2)))
+        (is (true? (check seed n1 n2)))
+        (is (= :unknown (check seed n1)))
+        (with-redefs [s3/put-object! (constantly {:version-id "accepted"})]
+          (let [unexpected-success (probe "n2" 2)]
+            (is (= 200 (get-in unexpected-success [:error :reply :status])))
+            (is (false? (check seed n1 unexpected-success)))))
+        (with-redefs [s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                   :delete-markers [{:version-id "different" :latest? true}]})]
+          (is (false? (check seed n1 (probe "n2" 2)))))
+        (with-redefs [s3/get-object! (constantly {:sha256 "corrupt"})]
+          (is (false? (check seed n1 (probe "n2" 2)))))))))
+
+(deftest large-range-versions-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        chk (rcheck/large-range-versions-checker)
+        test {:nodes ["n1" "n2"] :faults #{:kill}}
+        versions (atom {})
+        calls (atom [])
+        corrupt (atom {})
+        check (fn [ops] (:valid? (checker/check chk test (mk-history ops) {})))
+        read-range (fn [_ _ _ start end & {:keys [version-id]}]
+                     (swap! calls conj version-id)
+                     (is (= [1048575 5242878] [start end]))
+                     (let [payload (get @versions version-id)
+                           slice (Arrays/copyOfRange ^bytes payload (int start) (int (inc end)))]
+                       (merge {:version-id version-id :status 206 :length (alength slice) :content-length 4194304
+                               :content-range "bytes 1048575-5242878/6291456" :sha256 (s3/sha256-hex slice)}
+                              @corrupt)))]
+    (with-redefs [s3/put-object! (fn [_ _ _ payload]
+                                   (let [version-id (str "v" (inc (count @versions)))]
+                                     (swap! versions assoc version-id payload)
+                                     {:version-id version-id}))
+                  s3/get-object-range! read-range]
+      (let [seed (assoc (client/invoke! base test {:f :seed-large-range-versions}) :process 0)
+            ready {:process :nemesis :f :wait-cluster-ready :type :info :value :all-nodes-ready}
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test {:f :verify-large-range-versions})
+                           :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)
+            invocation (assoc n2 :type :invoke)]
+        (is (= :ok (:type seed)))
+        (is (= ["v1" "v2" "v1" "v2" "v1" "v2" "v1" "v2"] @calls))
+        (is (not= (get-in seed [:value 0 :sha256]) (get-in seed [:value 1 :sha256])))
+        (is (true? (check [seed ready n1 n2])))
+        (is (= :unknown (check [seed n1 n2])))
+        (is (= :unknown (check [seed ready n1])))
+        (is (= :unknown (check [seed invocation ready n1 n2])))
+        (doseq [unexpected [{:status 200} {:content-range "bytes 0-4194303/6291456"}
+                            {:content-length 6291456} {:length 4194303} {:sha256 "wrong"}
+                            {:version-id "different-version"}]]
+          (reset! corrupt unexpected)
+          (let [failure (probe "n2" 2)]
+            (is (= :fail (:type failure)))
+            (is (false? (check [seed ready n1 failure])))))))))
 
 (deftest nemesis-exception-makes-the-fault-campaign-inconclusive
   (let [chk (rcheck/nemesis-exceptions-checker)
@@ -231,6 +316,38 @@
       (is (false? (:valid? (checker/check chk nil unsupported {}))))
       (is (true? (:valid? (checker/check chk nil conflict {})))))))
 
+(deftest versioned-checker-orders-hard-deletes-against-version-reads
+  (let [chk (rcheck/versioned-checker)
+        version {:key "ver-0" :version-id "v1"}
+        write {:process 0 :type :ok :f :put-version :value (assoc version :sha256 "sha")}
+        read-start {:process 1 :type :invoke :f :get-version :value version}
+        absent (assoc read-start :type :ok :value (assoc version :found? false))
+        found (assoc absent :value (assoc version :found? true :sha256 "sha"))
+        delete-start {:process 2 :type :invoke :f :delete-version :value version}
+        delete-ack (assoc delete-start :type :ok)
+        listed {:process 3 :type :ok :f :final-list-versions :value {:versions [] :delete-markers []}}
+        check-events (fn [events] (checker/check chk nil (mk-history (into [write] (conj events listed))) {}))]
+    (testing "a later hard delete cannot excuse a completed read that missed the version"
+      (let [result (check-events [read-start absent delete-start delete-ack])]
+        (is (false? (:valid? result)))
+        (is (= :lost-acknowledged-version (get-in result [:errors 0 :type])))))
+    (testing "an overlapping hard delete may take effect before its acknowledgment"
+      (is (true? (:valid? (check-events [read-start delete-start absent delete-ack]))))
+      (is (true? (:valid? (check-events [delete-start read-start delete-ack found])))))
+    (testing "a read invoked after the delete acknowledgment must not find the version"
+      (is (true? (:valid? (check-events [delete-start delete-ack read-start absent]))))
+      (is (= :resurrected-deleted-version
+             (get-in (check-events [delete-start delete-ack read-start found]) [:errors 0 :type]))))))
+
+(deftest multipart-http10-etag-checker-requires-every-peer
+  (let [chk (rcheck/multipart-http10-etag-checker [:n1 :n2])
+        n1 {:type :ok :f :verify-http1-etag :value {:node :n1 :peer :n2}}
+        n2 {:type :ok :f :verify-http1-etag :value {:node :n2 :peer :n1}}]
+    (is (:valid? (checker/check chk nil [n1 n2] {})))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1] {}))))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1 (assoc-in n2 [:value :peer] :n2)] {}))))
+    (is (false? (:valid? (checker/check chk nil [n1 n2 (assoc n2 :type :fail)] {}))))))
+
 (deftest multipart-checker-attaches-assemblies-to-their-key-and-invocation
   (let [chk (rcheck/multipart-checker)
         complete {:process 0 :f :complete-multipart
@@ -309,6 +426,41 @@
           result (checker/check chk nil hist {})]
       (is (false? (:valid? result)))
       (is (= [{:type :duplicate-listed-key :key "list-k-1" :count 2}] (:errors result))))))
+
+(deftest list-checker-requires-final-evidence-from-every-configured-node
+  (let [chk (rcheck/list-consistency-checker)
+        test {:nodes [:node-a "node-b"]}
+        put {:process 0 :type :ok :f :put :value {:key "list-k-1"}}
+        list-a {:process 1 :type :ok :f :final-list :node "node-a"
+                :value [{:key "list-k-1"}]}
+        list-b (assoc list-a :process 2 :node "node-b")
+        check-history (fn [lists] (checker/check chk test (mk-history (into [put] lists)) {}))]
+    (doseq [lists [[list-a]
+                   [list-a (assoc list-a :process 2)]
+                   [list-a (assoc list-b :node "unconfigured")]
+                   [list-a (dissoc list-b :node)]
+                   [list-a (assoc list-b :type :fail)]]]
+      (let [result (check-history lists)]
+        (is (= :unknown (:valid? result)) (pr-str lists))
+        (is (= #{"node-b"} (:missing-final-list-nodes result)))))
+    (is (true? (:valid? (check-history [list-a list-b]))))
+    (is (false? (:valid? (check-history [(assoc list-a :value [])]))))))
+
+(deftest list-client-tags-final-list-with-its-connection-node
+  (let [base (:client (workloads/list-workload {:bucket "bucket"}))
+        test {:s3-port 9100}
+        invoke {:type :invoke :f :final-list :process 0}
+        listed [{:key "list-d1/k-1"}]]
+    (with-redefs [s3/make-client :endpoint
+                  s3/list-objects! (fn [conn bucket & opts]
+                                     (is (= "http://node-b:9100" conn))
+                                     (is (= "bucket" bucket))
+                                     (is (= [:prefix "list-"] opts))
+                                     listed)]
+      (let [result (client/invoke! (client/open! base test :node-b) test invoke)]
+        (is (= :ok (:type result)))
+        (is (= "node-b" (:node result)))
+        (is (= listed (:value result)))))))
 
 (deftest audit-p0-silent-corruption-and-anti-vacuous-regression-tests
   (testing "[P0-1] HTTP 200 corrupt/empty payload on RegisterClient & AppendClient is NEVER swallowed as :fail or nil"
@@ -430,15 +582,23 @@
                           started ready drained]
                          (map #(assoc read :coordinator %) ["n1" "n2" "n3" "n4"]))
         after-cut (mapv #(assoc reduced :coordinator %) ["n2" "n3" "n4"])
-        history (into (conj before-cut cut) (conj after-cut restore))]
+        raw-history (into (conj before-cut cut) (conj after-cut restore))
+        canaries (mapv (fn [node] {:type :ok :f :read :admission-phase :outage-canary
+                                   :coordinator node :value :intact}) ["n1" "n2" "n3"])
+        with-canaries (fn [events]
+                        (vec (concat (take 1 events) canaries (drop 1 events))))
+        history (with-canaries raw-history)]
     (is (true? (check history)))
+    (is (= :unknown (check raw-history)) "the outage needs a GET witness from every survivor")
+    (is (false? (check (assoc-in history [1 :value] nil))) "the pre-existing key must be readable at quorum")
+    (is (false? (check (assoc-in history [1 :type] :fail))) "a survivor read error fails the run")
     (is (= :unknown (check before-cut)) "reads with twelve original shards do not prove rejoin")
     (is (= :unknown (check (subvec history 1))))
-    (is (= :unknown (check (assoc-in history [3 :value "n4"] :inactive-pool-node))))
-    (is (= :unknown (check (assoc-in history [2 :coordinator] "n4"))))
-    (is (false? (check (assoc-in history [13 :type] :fail))) "returned node must read with one survivor stopped")
-    (is (false? (check (assoc-in history [13 :value] 1))))
-    (is (false? (check (into (conj before-cut cut restore) after-cut))) "reads after restore do not count")
+    (is (= :unknown (check (assoc-in history [6 :value "n4"] :inactive-pool-node))))
+    (is (= :unknown (check (assoc-in history [5 :coordinator] "n4"))))
+    (is (false? (check (assoc-in history [16 :type] :fail))) "returned node must read with one survivor stopped")
+    (is (false? (check (assoc-in history [16 :value] 1))))
+    (is (false? (check (with-canaries (into (conj before-cut cut restore) after-cut)))) "reads after restore do not count")
     (is (false? (check (vec (concat [outage (assoc put :type :info :coordinator "n2"
                                                      :error [:unavailable 503 "SlowDown"])]
                                   (subvec history 1))))))))

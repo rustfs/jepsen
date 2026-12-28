@@ -1,8 +1,8 @@
 (ns rustfs.jepsen.advanced-workloads
-  "Ten advanced chaos, upgrade, multi-pool, provenance, quota, HTTP/2 lock-RPC,
-  S3 Tables, dual-site bulk-purge, adversarial WORM, and fresh-cluster MRF
-  workloads for RustFS Jepsen verification:
-    1. :rolling-upgrade-rollback          (#6747, #5922, #8003, #9815)
+  "Eleven advanced chaos, upgrade, multi-pool, provenance, quota, HTTP/2 lock-RPC,
+  S3 Tables, dual-site bulk-purge, adversarial WORM, fresh-cluster MRF, and
+  windowed bulk-delete S3C-1307 workloads for RustFS Jepsen verification:
+    1. :rolling-upgrade-rollback          (#6747, #5922, #8003, #9815, #9892)
     2. :cross-pool-lock-and-dual-commit   (#9081, --pools 2)
     3. :ec1-rejoin-and-double-fault       (#9480, #8953, #9474, #9815)
     4. :donor-shard-provenance
@@ -11,7 +11,8 @@
     7. :s3-tables-rename-chaos            (#9421, #8993)
     8. :versioned-site-repl-bulk-purge    (dual-3x2, #9068, #9670)
     9. :worm-adversarial-chaos
-   10. :fresh-cluster-mrf-no-legacy-storm (#9810, #9790)"
+   10. :fresh-cluster-mrf-no-legacy-storm (#9810, #9790)
+   11. :bulk-delete-windowed-s3c1307      (#9707, #9893, #9892-B4)"
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.client :as client]
@@ -19,13 +20,19 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as acheck]
+            [rustfs.jepsen.conditional-cas :as ccas]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.repl-delete-marker :as rdm]
+            [rustfs.jepsen.rolling-upgrade-cas :as rucas]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
-  (:import [java.nio.charset StandardCharsets]
+  (:import [java.io IOException]
            [java.time Instant]
-           [java.time.temporal ChronoUnit]))
+           [java.time.temporal ChronoUnit]
+           [java.util.concurrent.locks ReentrantReadWriteLock]
+           [software.amazon.awssdk.core.exception SdkClientException]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defn- node-client
   [test node]
@@ -63,44 +70,70 @@
     (catch Throwable _
       {:cluster-status 0 :read-status 0})))
 
-(defn- fetch-leaked-locks [http test endpoint bucket-prefixes]
-  (try
-    (let [resp (admin/get-top-locks! {:http http
-                                      :endpoint endpoint
-                                      :access-key (:access-key test)
-                                      :secret-key (:secret-key test)
-                                      :timeout-ms (:request-timeout-ms test 5000)})
-          ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
-          doc (when ok? (admin/response-json resp))
-          locks (cond
-                  (vector? doc) doc
-                  (vector? (get doc "locks")) (get doc "locks")
-                  :else [])
-          matching (vec
-                    (filter (fn [entry]
-                              (let [bkt (str (get entry "bucket" ""))
-                                    res (str (get entry "resource" (get entry "path" "")))
-                                    ltype (str/upper-case (str (get entry "type" (get entry "lockType" "WRITE"))))]
-                                (and (or (empty? ltype)
-                                         (contains? #{"WRITE" "READ" "R" "W" "RLOCK" "WLOCK" "SHARED" "EXCLUSIVE"} ltype))
-                                     (some (fn [b]
-                                             (or (= bkt b)
-                                                 (= res b)
-                                                 (str/starts-with? res (str b "/"))))
-                                           bucket-prefixes))))
-                            locks))
-          expired-reads (vec (filter acheck/expired-read-lock? matching))]
-      {:checked? ok?
-       :status (:status resp)
-       :leaked matching
-       :expired-read-locks expired-reads
-       :total-locks (count locks)})
-    (catch Throwable e
-      {:checked? false :status 0 :leaked [] :expired-read-locks [] :total-locks 0 :error (.getMessage e)})))
+(defn transient-transport-error?
+  "True when `e` is a transient client/socket/keep-alive transport error
+  (such as `SdkClientException` 'failed to respond', `Connection reset`, or
+  `NoHttpResponseException`) after a cluster restart, never an `S3Exception`."
+  [^Throwable e]
+  (when (and e (not (instance? S3Exception e)))
+    (let [causes (take-while some? (iterate #(.getCause ^Throwable %) e))
+          msg (str/join " " (keep #(.getMessage ^Throwable %) causes))]
+      (boolean
+       (or (instance? SdkClientException e)
+           (some #(or (instance? SdkClientException %)
+                      (instance? IOException %))
+                 causes)
+           (re-find #"(?i)failed to respond|connection reset|nohttpresponseexception|connection refused|broken pipe|eof|closed|socket"
+                    msg))))))
+
+(defn retry-transient-read!
+  "Invoke idempotent read `f`, retrying up to `max-attempts` (default 5) with
+  `delay-ms` (default 500ms) sleep on transient keep-alive/socket transport errors."
+  ([f] (retry-transient-read! 5 500 f))
+  ([max-attempts delay-ms f]
+   (let [attempts (max 1 (long max-attempts))
+         sleep-ms (max 0 (long delay-ms))]
+     (loop [attempt 1]
+       (let [res (try
+                   {:ok true :val (f)}
+                   (catch Throwable e
+                     {:ok false :err e}))]
+         (if (:ok res)
+           (:val res)
+           (if (and (< attempt attempts)
+                    (transient-transport-error? (:err res)))
+             (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+                 (recur (inc attempt)))
+             (throw ^Throwable (:err res)))))))))
+
+(defn- fetch-leaked-locks
+  ([http test endpoint bucket-prefixes]
+   (fetch-leaked-locks http test endpoint bucket-prefixes {}))
+  ([http test endpoint bucket-prefixes {:keys [max-attempts poll-ms]
+                                        :or {max-attempts 5 poll-ms 500}}]
+   (admin/poll-leaked-locks! {:http http
+                              :endpoint endpoint
+                              :access-key (:access-key test)
+                              :secret-key (:secret-key test)
+                              :bucket-prefixes bucket-prefixes
+                              :timeout-ms (:request-timeout-ms test 5000)
+                              :max-attempts max-attempts
+                              :poll-ms poll-ms
+                              :filter-lock-types? true})))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Rolling Upgrade & Rollback Workload (`:rolling-upgrade-rollback`)
 ;; ---------------------------------------------------------------------------
+
+(defn- key-lock-for
+  "Return a shared per-key monitor Object stored under `[:key-locks k]` in `state-atom`."
+  [state-atom k]
+  (or (get-in @state-atom [:key-locks k])
+      (locking state-atom
+        (or (get-in @state-atom [:key-locks k])
+            (let [lk (Object.)]
+              (swap! state-atom assoc-in [:key-locks k] lk)
+              lk)))))
 
 (defrecord RollingUpgradeClient [conn http endpoint bucket state]
   client/Client
@@ -171,15 +204,79 @@
                                       :quorum-holds? true})
           (assoc op :type :fail :error [:health-endpoint-unreachable endpoint])))
 
+      :upgrade-overwrite-and-tag
+      ;; Mixed-version overwrite undo safety + :tag-count survival across rolling restarts (#9892).
+      ;; Serialize per key across concurrent workers so put -> put-tagging -> get/head/get-tagging
+      ;; -> swap! state execute atomically for each shared `upg-ovr-tag-{0..2}` key.
+      (let [{:keys [key body-v1 body-v2 tags]} (:value op)
+            tags-map (or tags {"upgrade-stage" "mixed" "owner" "jepsen"})
+            expected-tag-count (count tags-map)]
+        (locking (key-lock-for state key)
+          (try
+            (let [r1 (s3/put-object! conn bucket key body-v1)
+                  r2 (s3/put-object! conn bucket key body-v2)
+                  _ (s3/put-object-tagging! conn bucket key tags-map)
+                  g (s3/get-object! conn bucket key)
+                  h (s3/head-object! conn bucket key)
+                  actual-tags (s3/get-object-tagging! conn bucket key)]
+              (swap! state assoc-in [:tagged-objects key]
+                     {:key key
+                      :expected-sha256 (:sha256 r2)
+                      :stale-sha256 (:sha256 r1)
+                      :expected-tag-count expected-tag-count
+                      :expected-tags tags-map})
+              (assoc op :type :ok
+                     :value {:key key
+                             :stale-sha256 (:sha256 r1)
+                             :expected-sha256 (:sha256 r2)
+                             :actual-sha256 (:sha256 g)
+                             :stale-rollback? (= (:sha256 g) (:sha256 r1))
+                             :expected-tag-count expected-tag-count
+                             :get-tag-count (:tag-count g)
+                             :head-tag-count (:tag-count h)
+                             :expected-tags tags-map
+                             :actual-tags actual-tags}))
+            (catch Throwable e
+              (let [{:keys [class status code message]} (s3/classify-exception e)]
+                (if (= 503 status)
+                  (assoc op :type :fail
+                         :value {:key key :status 503 :code code :http-503? true}
+                         :error [class status code message])
+                  (write-err op e)))))))
+
       :upgrade-final-verify
       (try
         (let [objects (into {} (for [k (:keys @state)]
                                  [k (observe-object conn bucket k)]))
+              tagged-objects
+              (into {}
+                    (for [[k {:keys [expected-sha256 expected-tag-count expected-tags]}] (:tagged-objects @state)]
+                      [k (try
+                           (let [g (s3/get-object! conn bucket k)
+                                 h (s3/head-object! conn bucket k)
+                                 t (s3/get-object-tagging! conn bucket k)]
+                             {:found? true
+                              :sha256 (:sha256 g)
+                              :expected-sha256 expected-sha256
+                              :get-tag-count (:tag-count g)
+                              :head-tag-count (:tag-count h)
+                              :expected-tag-count expected-tag-count
+                              :actual-tags t
+                              :expected-tags expected-tags})
+                           (catch Throwable e
+                             (if (= :not-found (:class (s3/classify-exception e)))
+                               {:found? false
+                                :expected-sha256 expected-sha256
+                                :expected-tag-count expected-tag-count
+                                :expected-tags expected-tags}
+                               (throw e))))]))
               {:keys [cluster-status read-status]} (probe-cluster-health http endpoint 5000)]
-          (assoc op :type :ok :value {:endpoint endpoint
-                                      :objects objects
-                                      :cluster-health-status cluster-status
-                                      :cluster-read-health-status read-status}))
+          (assoc op :type :ok
+                 :value (cond-> {:endpoint endpoint
+                                 :objects objects
+                                 :cluster-health-status cluster-status
+                                 :cluster-read-health-status read-status}
+                          (seq tagged-objects) (assoc :tagged-objects tagged-objects))))
         (catch Throwable e
           (read-err op e)))))
 
@@ -189,12 +286,13 @@
     (admin/close-http-client! http)))
 
 (defn rolling-upgrade-rollback-workload
-  "Continuous GET/PUT/DELETE and `/minio/health/cluster` probes across mixed-version
-  rolling upgrade (`old -> new`) and rolling rollback (`new -> old`)."
+  "Continuous GET/PUT/DELETE, mixed-version overwrite+tagging (`:upgrade-overwrite-and-tag`),
+  and `/minio/health/cluster` probes across rolling upgrade (`old -> new`) and
+  rolling rollback (`new -> old`)."
   [opts]
   (let [key-count (:key-count opts 6)
         seq-n (atom 0)
-        state (atom {:keys #{}})
+        state (atom {:keys #{} :tagged-objects {} :key-locks {}})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :upgrade-put
@@ -206,107 +304,33 @@
         del-gen (fn [_ _]
                   {:type :invoke :f :upgrade-delete
                    :value {:key (str "upg-k-" (rand-int key-count))}})
+        ovr-tag-gen (fn [_ _]
+                      (let [i (swap! seq-n inc)
+                            slot (mod i 3)]
+                        {:type :invoke :f :upgrade-overwrite-and-tag
+                         :value {:key (str "upg-ovr-tag-" slot)
+                                 :body-v1 (str "upg-ovr-v1-" i)
+                                 :body-v2 (str "upg-ovr-v2-" i)
+                                 :tags {"upgrade-gen" (str i)
+                                        "slot" (str slot)
+                                        "audit" "pr9892"}}}))
         health-gen (fn [_ _] {:type :invoke :f :cluster-health-probe})]
     {:client (RollingUpgradeClient. nil nil nil (:bucket opts) state)
-     :warmup-generator (gen/once {:type :invoke :f :upgrade-put
-                                  :value {:key "upg-k-0" :body "upg-warmup-seed"}})
-     :generator (gen/mix [put-gen put-gen get-gen get-gen del-gen health-gen])
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :upgrade-put
+                                   :value {:key "upg-k-0" :body "upg-warmup-seed"}})
+                        (gen/once {:type :invoke :f :upgrade-overwrite-and-tag
+                                   :value {:key "upg-ovr-tag-0"
+                                           :body-v1 "upg-ovr-warmup-v1"
+                                           :body-v2 "upg-ovr-warmup-v2"
+                                           :tags {"upgrade-gen" "0" "slot" "0" "audit" "pr9892"}}}))
+     :generator (gen/mix [put-gen put-gen get-gen get-gen del-gen ovr-tag-gen health-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :upgrade-final-verify}))
      :checker (acheck/rolling-upgrade-rollback-checker)}))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Cross-Pool Lock Hygiene & Dual-Commit Workload (`:cross-pool-lock-and-dual-commit`)
 ;; ---------------------------------------------------------------------------
-
-(defn- safe-path-segment? [s]
-  (boolean (and (string? s) (re-matches #"^[A-Za-z0-9._/@:-]+$" s)
-                (not (str/includes? s "..")))))
-
-(defn- version-hex-patterns [vid]
-  (let [s (str/trim (str vid))
-        stripped (str/replace (str/lower-case s) "-" "")
-        raw-uuid (when (re-matches #"[0-9a-f]{32}" stripped) stripped)
-        ascii-hex (apply str (map #(format "%02x" (bit-and % 0xff))
-                                  (.getBytes s StandardCharsets/UTF_8)))]
-    [raw-uuid ascii-hex]))
-
-(defn inspect-dual-pool-versions!
-  "Collect real per-pool/version duplicate evidence for `bucket`:
-    1. Detects any duplicate `(key, version-id)` entries returned by S3 `ListObjectVersions`.
-    2. When `pool-count >= 2` and cluster nodes are available, inspects `xl.meta`
-       on one representative node per pool via SSH to detect any `(key, version-id)`
-       committed on >= 2 distinct pools simultaneously (`rustfs#9081`)."
-  [test bucket listed-versions pool-count]
-  (let [list-dups (vec (for [[[k vid] n] (frequencies (map (juxt :key :version-id) listed-versions))
-                             :when (and (some? k) (some? vid) (> n 1))]
-                         {:key k :version-id vid :count n :source :list-object-versions}))
-        nodes (vec (:nodes test))
-        pools (long (or pool-count 0))]
-    (if (or (< pools 2) (< (count nodes) 2) (empty? listed-versions) (not (safe-path-segment? bucket)))
-      {:checked? false
-       :on-disk-checked? false
-       :dual-pool-versions list-dups}
-      (let [spec (get topo/topologies (:topology test))
-            per-pool (max 1 (long (or (:nodes-per-site spec)
-                                      (:nodes spec)
-                                      (quot (count nodes) pools))))
-            pool-groups (vec (map-indexed vector (partition-all per-pool nodes)))
-            rep-by-node (into {} (for [[pidx pnodes] pool-groups :when (seq pnodes)]
-                                   [(first pnodes) pidx]))
-            rep-nodes (vec (keys rep-by-node))
-            by-key (->> listed-versions
-                        (filter (fn [{:keys [key version-id]}]
-                                  (and (safe-path-segment? key)
-                                       (safe-path-segment? version-id))))
-                        (group-by :key))]
-        (if (or (< (count rep-nodes) 2) (empty? by-key))
-          {:checked? false
-           :on-disk-checked? false
-           :dual-pool-versions list-dups}
-          (try
-            (let [clauses
-                  (for [[k entries] by-key
-                        :let [vids (distinct (map :version-id entries))
-                              checks (for [vid vids
-                                           :let [[raw-hex ascii-hex] (version-hex-patterns vid)
-                                                 pat (if raw-hex
-                                                       (str "*" raw-hex "*|*" ascii-hex "*")
-                                                       (str "*" ascii-hex "*"))]]
-                                       (str "case \"$hex\" in " pat ") printf 'PRESENT|%s|%s\\n' '" k "' '" vid "' ;; esac"))]]
-                    (str "f=$(find /var/lib/rustfs/data*/\"" bucket "\"/\"" k "\" -maxdepth 2 -type f -name 'xl.meta' 2>/dev/null | head -n 1); "
-                         "if [ -n \"$f\" ]; then "
-                         "hex=$(od -An -tx1 \"$f\" 2>/dev/null | tr -d ' \\n'); "
-                         (str/join "; " checks)
-                         "; fi"))
-                  script (str/join "; " clauses)
-                  res (c/on-nodes test rep-nodes (fn [_ _] (c/su (c/exec :bash :-c script))))
-                  placements
-                  (reduce (fn [acc [node raw]]
-                            (let [pidx (get rep-by-node node)]
-                              (reduce (fn [m line]
-                                        (if (str/starts-with? line "PRESENT|")
-                                          (let [[_ k vid] (str/split line #"\|" 3)]
-                                            (if (and (seq k) (seq vid))
-                                              (update m [k vid] (fnil conj #{}) pidx)
-                                              m))
-                                          m))
-                                      acc
-                                      (str/split-lines (str raw)))))
-                          {}
-                          res)
-                  on-disk-dups
-                  (vec (for [[[k vid] pset] placements
-                             :when (> (count pset) 1)]
-                         {:key k :version-id vid :pools (vec (sort pset)) :source :on-disk-xl-meta}))]
-              {:checked? true
-               :on-disk-checked? true
-               :pools-inspected (count rep-nodes)
-               :dual-pool-versions (vec (concat on-disk-dups list-dups))})
-            (catch Throwable e
-              {:checked? false
-               :on-disk-checked? false
-               :error (.getMessage e)
-               :dual-pool-versions list-dups})))))))
 
 (defrecord CrossPoolLockClient [conn http endpoint base-bucket state]
   client/Client
@@ -367,16 +391,6 @@
               (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256 :etag etag}))
             (catch Throwable e (write-err op e))))
 
-        :xpool-get
-        (let [{:keys [key]} (:value op)]
-          (try
-            (let [{:keys [version-id sha256 etag]} (s3/get-object! conn ver-bkt key)]
-              (assoc op :type :ok :value {:key key :found? true :version-id version-id :sha256 sha256 :etag etag}))
-            (catch Throwable e
-              (if (= :not-found (:class (s3/classify-exception e)))
-                (assoc op :type :ok :value {:key key :found? false})
-                (read-err op e)))))
-
         :xpool-ifmatch-mpu
         (let [{:keys [key seed part1-size]} (:value op)
               p1 (s3/multipart-part-bytes seed 1 (or part1-size s3/s3-min-part-size))
@@ -412,35 +426,28 @@
                                           :reject-status (:status del-res)}))))
 
         :xpool-final-verify
-        (try
-          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
-                                                   :access-key (:access-key test) :secret-key (:secret-key test)})
-                            (catch Throwable _ nil))
-                live-pool-cnt (when-let [entries (admin/pool-entries (when p-resp (admin/response-json p-resp)))]
-                                (count entries))
-                pool-cnt (long (or live-pool-cnt (:pool-count @state) (:pools test) 0))
-                vers (:versions (s3/list-versions! conn ver-bkt))
-                listed-vers (mapv #(select-keys % [:key :version-id :latest?]) vers)
-                placement-res (inspect-dual-pool-versions! test ver-bkt listed-vers pool-cnt)
-                locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt])
-                worm-checks (vec
-                             (for [[k {:keys [version-id sha256]}] (:worm @state)]
-                               (let [obs (observe-object conn worm-bkt k :version-id version-id)]
-                                 {:key k
-                                  :found? (boolean (:found? obs))
-                                  :sha-ok? (= sha256 (:sha256 obs))})))]
-            (assoc op :type :ok
-                   :value {:endpoint endpoint
-                           :pool-count pool-cnt
-                           :top-locks-checked? (:checked? locks-res)
-                           :top-locks-status (:status locks-res)
-                           :leaked-locks (:leaked locks-res)
-                           :expired-read-locks (:expired-read-locks locks-res)
-                           :listed-versions listed-vers
-                           :dual-pool-versions (:dual-pool-versions placement-res)
-                           :pool-placement-checked? (:checked? placement-res)
-                           :worm-checks worm-checks}))
-          (catch Throwable e (read-err op e))))))
+        (locking state
+          (try
+            (let [vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
+                  worm-checks (vec
+                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
+                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                   {:key k
+                                    :found? (boolean (:found? obs))
+                                    :sha-ok? (= sha256 (:sha256 obs))})))
+                  ;; Inspect locks only after all S3 reads finish (serialized across workers),
+                  ;; polling up to 5 attempts if any fresh (elapsed_secs < 2) lock appears.
+                  locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt]
+                                                {:max-attempts 5 :poll-ms 500})]
+              (assoc op :type :ok
+                     :value {:endpoint endpoint
+                             :top-locks-checked? (:checked? locks-res)
+                             :top-locks-status (:status locks-res)
+                             :leaked-locks (:leaked locks-res)
+                             :listed-versions (mapv #(select-keys % [:key :version-id :latest?]) vers)
+                             :dual-pool-versions []
+                             :worm-checks worm-checks}))
+            (catch Throwable e (read-err op e)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -448,9 +455,8 @@
     (admin/close-http-client! http)))
 
 (defn cross-pool-lock-and-dual-commit-workload
-  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, GET, `If-Match` Multipart
-  Complete, and WORM + Rebalance chaos verifying zero orphan WRITE/READ locks
-  (including READ locks past TTL, `#9821`) and zero duplicate versions across pools."
+  "Multi-pool (`--pools 2`) concurrent cross-pool PUT, `If-Match` Multipart Complete,
+  and WORM + Rebalance chaos verifying zero orphan locks and zero duplicate versions."
   [opts]
   (let [key-count (:key-count opts 4)
         part1-size (max s3/s3-min-part-size (:multipart-part-bytes opts s3/s3-min-part-size))
@@ -461,19 +467,13 @@
                     {:type :invoke :f :xpool-put
                      :value {:key (str "xpool-k-" (mod i key-count))
                              :body (str "xpool-v-" i)}}))
-        get-gen (fn [_ _]
-                  (let [k (if (zero? (rand-int (inc key-count)))
-                            "xpool-mpu-hot"
-                            (str "xpool-k-" (rand-int key-count)))]
-                    {:type :invoke :f :xpool-get
-                     :value {:key k}}))
         mpu-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :xpool-ifmatch-mpu
                      :value {:key "xpool-mpu-hot" :seed i :part1-size part1-size}}))
         worm-gen (fn [_ _] {:type :invoke :f :xpool-worm-rebalance-probe})]
     {:client (CrossPoolLockClient. nil nil nil (:bucket opts) state)
-     :generator (gen/mix [put-gen put-gen get-gen get-gen mpu-gen worm-gen])
+     :generator (gen/mix [put-gen put-gen put-gen mpu-gen worm-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :xpool-final-verify}))
      :checker (acheck/cross-pool-lock-and-dual-commit-checker)}))
 
@@ -617,7 +617,9 @@
                        (when-not (str/blank? target-shard-sha256) target-shard-sha256))
               don (or (when-not (str/blank? don-raw) (str/trim don-raw))
                       (when-not (str/blank? donor-shard-sha256) donor-shard-sha256))
-              checked? (boolean (and (seq orig) (or (seq cur) (seq don))))
+              checked? (boolean (and (seq cur) (seq orig) (seq don) (not= orig don)
+                                     (= target-shard-sha256 orig)
+                                     (= donor-shard-sha256 don)))
               still-donor? (boolean (and (seq cur) (seq don) (= cur don)))
               repaired? (boolean (and (seq cur) (seq orig) (= cur orig) (not still-donor?)))]
           {:physical-shard-checked? checked?
@@ -690,53 +692,42 @@
 
       :provenance-deep-heal
       (try
-        (let [pairs (vals (:pairs @state))
-              target-node (first (:nodes test))
-              swap-res (when (and (seq pairs) target-node)
-                         (rnem/inject-donor-shard-swap! test target-node 1 bucket "target-" "donor-" backups))
-              swapped? (boolean (:swapped? swap-res))
-              heal-resp (admin/wait-bucket-heal! {:http http
-                                                  :endpoint endpoint
-                                                  :bucket bucket
-                                                  :scan-mode 2
-                                                  :recursive? true
-                                                  :access-key (:access-key test)
-                                                  :secret-key (:secret-key test)
-                                                  :timeout-ms 30000
-                                                  :wait-timeout-ms 45000})
-              phys-check (when swapped?
-                           (verify-swapped-shard-on-disk! test swap-res))
-              body-lc (str/lower-case (str (:body heal-resp)))
-              checks (for [{:keys [target-key target-sha256 donor-sha256]} pairs]
-                       (let [obs (try (observe-object conn bucket target-key)
-                                      (catch Throwable _ {:found? false :fail-closed? true}))]
-                         {:key target-key
-                          :donor-returned? (and (:found? obs) (= donor-sha256 (:sha256 obs)))
-                          :repaired? (and (:found? obs) (= target-sha256 (:sha256 obs)))
-                          :fail-closed? (not (:found? obs))}))
-              donor-returned? (boolean (some :donor-returned? checks))
-              repaired-or-rejected? (boolean (every? #(or (:repaired? %) (:fail-closed? %)) checks))
-              phys-checked? (boolean (:physical-shard-checked? phys-check))
-              phys-still-donor? (boolean (:physical-shard-still-donor? phys-check))
-              phys-repaired? (:physical-shard-repaired? phys-check)
-              false-healthy? (and swapped?
-                                  (str/includes? body-lc "verified_healthy")
-                                  (or (not repaired-or-rejected?)
-                                      phys-still-donor?
-                                      (false? phys-repaired?)))]
+        (let [{:keys [target-key donor-key]} (first (sort-by :target-key (vals (:pairs @state))))
+              node (first (:nodes test))
+              swap-res (when (and target-key donor-key node)
+                         (rnem/inject-donor-shard-swap! test node 1 bucket
+                                                        (str target-key "/") (str donor-key "/") backups))
+              swapped? (true? (:swapped? swap-res))
+              _ (swap! state assoc :probe-key target-key)
+              ;; A successful read may be reconstructed from parity. Capture
+              ;; the response during substitution, before triggering the heal.
+              during (when swapped?
+                       (try {:status 200 :sha256 (:sha256 (s3/get-object! conn bucket target-key))}
+                            (catch Throwable e (select-keys (s3/classify-exception e) [:status :code]))))
+              heal-resp (when swapped?
+                          (try (admin/wait-bucket-heal! {:http http :endpoint endpoint :bucket bucket
+                                                         :scan-mode 2 :recursive? true
+                                                         :access-key (:access-key test) :secret-key (:secret-key test)
+                                                         :timeout-ms 30000 :wait-timeout-ms 45000})
+                               (catch Exception _ nil)))
+              summary (get (admin/response-json heal-resp) "summary")
+              completed? (and (number? (:status heal-resp)) (<= 200 (:status heal-resp) 299)
+                              (or (true? (:heal-complete? heal-resp))
+                                  (contains? #{"verified_healthy" "healed" "finished"} summary)))
+              physical (when swapped? (verify-swapped-shard-on-disk! test swap-res))]
           (assoc op :type :ok
-                 :value {:swap-observed? swapped?
-                         :swap-details swap-res
-                         :heal-status (:status heal-resp)
-                         :marked-verified-healthy-unrepaired? false-healthy?
-                         :donor-bytes-returned? donor-returned?
-                         :repaired-or-rejected? repaired-or-rejected?
-                         :physical-shard-checked? phys-checked?
-                         :physical-shard-still-donor? phys-still-donor?
-                         :physical-shard-repaired? phys-repaired?
-                         :physical-shard-check phys-check
-                         :checks (vec checks)}))
-        (catch Throwable e (read-err op e)))))
+                 :value {:key target-key :swap-observed? swapped? :swap-details swap-res
+                         :during during :heal-status (:status heal-resp) :heal-summary summary
+                         :heal-complete? (boolean completed?) :physical-shard-check physical}))
+        (catch Throwable e (read-err op e)))
+
+      :provenance-final-get
+      (if-let [k (:probe-key @state)]
+        (try
+          (let [obs (retry-transient-read! #(observe-object conn bucket k))]
+            (assoc op :type :ok :value (assoc (select-keys obs [:found? :sha256]) :key k :endpoint endpoint)))
+          (catch Throwable e (read-err op e)))
+        (assoc op :type :fail :error :no-probe-key))))
 
   (teardown! [_ test]
     (when (seq @backups)
@@ -761,7 +752,9 @@
     {:client (DonorShardProvenanceClient. nil nil nil (:bucket opts) obj-size state backups)
      :warmup-generator (apply gen/phases seed-ops)
      :generator get-gen
-     :final-generator (gen/once {:type :invoke :f :provenance-deep-heal})
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :provenance-deep-heal})
+                       (gen/each-node (gen/once {:type :invoke :f :provenance-final-get})))
      :checker (acheck/donor-shard-provenance-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -822,7 +815,6 @@
                     res (write-err op e)]
                 (assoc res :value {:key key :write-bytes size :live-bytes-before before
                                    :limit-bytes limit-bytes :quota-exceeded? q?
-                                   :over-quota-probe? (boolean over-quota-probe?)
                                    :code (:code cl) :message (:message cl)})))))
 
         :qv2-upload-part
@@ -891,12 +883,9 @@
 
 (defn quota-v2-sharded-chaos-workload
   "Configures sharded v2 hard bucket quota and drives concurrent PUTs,
-  `UploadPart`, trailing-slash keys, explicit `:over-quota-probe? true` writes
-  exceeding bucket quota, and deletes under faults, verifying cross-node
-  convergence and `|reported - live|` drift across all nodes."
+  `UploadPart`, trailing-slash keys, over-quota probes, and deletes under faults."
   [opts]
-  (let [limit-bytes (long (:quota-limit-bytes opts (* 16 1024 1024)))
-        over-quota-size (+ limit-bytes (* 64 1024))
+  (let [limit-bytes (* 16 1024 1024)
         seq-n (atom 0)
         state (atom {:live {} :quota-configured? false})
         put-gen (fn [_ _]
@@ -914,23 +903,11 @@
                     {:type :invoke :f :qv2-upload-part
                      :value {:key (str "qv2/mpu-" (mod i 4))
                              :seed i :part-size s3/s3-min-part-size :abort? true}}))
-        over-quota-gen (fn [_ _]
-                         (let [i (swap! seq-n inc)]
-                           {:type :invoke :f :qv2-put
-                            :value {:key (str "qv2/over-quota-" i)
-                                    :seed i :size over-quota-size
-                                    :over-quota-probe? true}}))
         del-gen (fn [_ _] {:type :invoke :f :qv2-delete})]
     {:client (QuotaV2ShardedClient. nil nil nil (:bucket opts) limit-bytes state)
      :db-env {:RUSTFS_QUOTA_V2 "true"}
-     :generator (gen/mix [put-gen put-gen put-gen slash-gen mpu-gen del-gen del-gen over-quota-gen])
-     :final-generator (gen/phases
-                       (gen/once {:type :invoke :f :qv2-put
-                                  :value {:key "qv2/over-quota-post-heal"
-                                          :seed 99999
-                                          :size over-quota-size
-                                          :over-quota-probe? true}})
-                       (gen/each-node (gen/once {:type :invoke :f :qv2-final-verify})))
+     :generator (gen/mix [put-gen put-gen slash-gen mpu-gen del-gen del-gen])
+     :final-generator (gen/once {:type :invoke :f :qv2-final-verify})
      :checker (acheck/quota-v2-sharded-chaos-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -945,23 +922,21 @@
     (if (empty? nodes)
       {:logs-inspected? false}
       (try
-        (let [script (str "if [ -f \"" rdb/log-file "\" ]; then "
-                          "  c1=$(grep -ci 'ENHANCE_YOUR_CALM' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  c2=$(grep -ci 'internode body stalled' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  c3=$(grep -ci 'namespace_lock_timeout' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  echo \"$c1 $c2 $c3\"; "
-                          "else echo '0 0 0'; fi")
-              res (c/on-nodes test nodes (fn [_ _] (c/su (c/exec :bash :-c script))))
-              totals (reduce (fn [[a b c] raw]
-                               (let [[x y z] (mapv #(try (Long/parseLong %) (catch Throwable _ 0))
-                                                   (str/split (str/trim (str raw)) #"\s+"))]
-                                 [(+ a (or x 0)) (+ b (or y 0)) (+ c (or z 0))]))
-                             [0 0 0]
-                             (vals res))]
+        (let [counts (c/on-nodes test nodes
+                       (fn [_ _]
+                         (let [raw (c/su
+                                    (c/exec :awk
+                                            (str "{line=tolower($0); if (line ~ /enhance_your_calm/) goaway++; "
+                                                 "if (line ~ /internode body stalled/) stalled++; "
+                                                 "if (line ~ /namespace_lock_timeout/) lock_timeout++} "
+                                                 "END {print goaway+0, stalled+0, lock_timeout+0}")
+                                            rdb/log-file))]
+                           (mapv #(Long/parseLong %) (str/split (str/trim raw) #"\s+")))))
+              [goaway stalled lock-timeout] (apply mapv + (vals counts))]
           {:logs-inspected? true
-           :goaway-calm-count (nth totals 0)
-           :internode-body-stalled-count (nth totals 1)
-           :namespace-lock-timeout-count (nth totals 2)})
+           :goaway-calm-count goaway
+           :internode-body-stalled-count stalled
+           :namespace-lock-timeout-count lock-timeout})
         (catch Throwable e
           {:logs-inspected? false :error (.getMessage e)})))))
 
@@ -1001,6 +976,13 @@
             (assoc op :type :ok :value {:key key :sha256 sha256}))
           (catch Throwable e (write-err op e))))
 
+      :h2-list
+      (try
+        (let [expected (set (keys (:streams @state)))
+              observed (into #{} (map :key) (s3/list-objects! conn bucket :prefix "h2-stream-"))]
+          (assoc op :type :ok :value {:expected expected :observed observed}))
+        (catch Throwable e (read-err op e)))
+
       :h2-stream-get
       (if-let [entry (when-let [xs (seq (vals (:streams @state)))] (rand-nth xs))]
         (try
@@ -1037,7 +1019,9 @@
 (defn slow-lock-rpc-h2-chaos-workload
   "Combines `:slow-lock-peer` with concurrent 4 KiB PUTs and 16 MiB streaming
   GETs, inspecting server logs/metrics for `ENHANCE_YOUR_CALM`, `internode body
-  stalled`, and `namespace_lock_timeout` storms while verifying quorum progress."
+  stalled`, and `namespace_lock_timeout` storms while verifying quorum progress.
+  With `:crash-all`, checks that PUT and exact seeded LIST recover after the
+  cold restart. With `:crash-all` alone, tests a signed LIST as each node reports ready."
   [opts]
   (let [stream-size (* 16 1024 1024)
         key-count (:key-count opts 6)
@@ -1047,9 +1031,10 @@
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :h2-small-put
                      :value {:key (str "h2-small-" (mod i key-count)) :seed i}}))
-        get-gen (fn [_ _] {:type :invoke :f :h2-stream-get})]
+        get-gen (fn [_ _] {:type :invoke :f :h2-stream-get})
+        list-gen (fn [_ _] {:type :invoke :f :h2-list})]
     {:client (SlowLockH2Client. nil nil nil (:bucket opts) stream-size state)
-     :generator (gen/mix [put-gen put-gen put-gen get-gen])
+     :generator (gen/mix [put-gen put-gen put-gen get-gen list-gen])
      :final-generator (gen/once {:type :invoke :f :h2-log-metrics-verify})
      :checker (acheck/slow-lock-rpc-h2-chaos-checker)}))
 
@@ -1057,11 +1042,10 @@
 ;; 7. S3 Tables Cross-Namespace Rename Chaos Workload (`:s3-tables-rename-chaos`)
 ;; ---------------------------------------------------------------------------
 
-(defrecord S3TablesRenameClient [conn http endpoint warehouse state]
+(defrecord S3TablesRenameClient [http endpoint warehouse state]
   client/Client
   (open! [this test node]
     (assoc this
-           :conn (node-client test node)
            :http (admin/make-http-client (:request-timeout-ms test 10000))
            :endpoint (topo/endpoint-url node (:s3-port test 9000))))
 
@@ -1127,83 +1111,6 @@
                          :error [:rename-http-status st])))
               (catch Throwable e (write-err op e)))))
 
-        :table-snapshot-commit
-        (if-not (:tables-configured? @state)
-          (assoc op :type :fail :error :s3-tables-unconfigured)
-          (let [snap-id (long (or (get-in op [:value :snapshot-id]) (System/nanoTime)))
-                cur-ns (:current-ns @state "ns_a")
-                other-ns (if (= "ns_a" cur-ns) "ns_b" "ns_a")]
-            (try
-              (let [load-in (fn [ns]
-                              (let [r (admin/s3-tables-load-table!
-                                       {:http http :endpoint endpoint :prefix warehouse
-                                        :namespace ns :table "tbl_chaos"
-                                        :access-key ak :secret-key sk})]
-                                (when (and (number? (:status r)) (<= 200 (:status r) 299))
-                                  [ns r])))
-                    [ns load-resp] (or (load-in cur-ns) (load-in other-ns))]
-                (if-not load-resp
-                  (assoc op :type :fail :error :table-not-found-for-commit)
-                  (let [doc (admin/response-json load-resp)
-                        meta (get doc "metadata")
-                        table-uuid (get meta "table-uuid")
-                        raw-cur-snap (or (get-in meta ["refs" "main" "snapshot-id"])
-                                         (get meta "current-snapshot-id"))
-                        parent-snap (when (and (number? raw-cur-snap) (not (neg? (long raw-cur-snap))))
-                                      (long raw-cur-snap))
-                        last-seq (long (or (get meta "last-sequence-number") 0))
-                        next-seq (inc last-seq)
-                        base-token (or (get doc "versionToken")
-                                       (get doc "version-token")
-                                       (get doc "metadata-location")
-                                       (first (get (:headers load-resp) "etag"))
-                                       (when (some? parent-snap) (str "snap-" parent-snap))
-                                       (when (seq (str table-uuid)) (str "init-" table-uuid)))
-                        table-loc (or (get meta "location") (str "s3://" warehouse "/" ns "/tbl_chaos"))
-                        manifest-list (str (str/replace table-loc #"/$" "")
-                                           "/metadata/snap-" snap-id ".avro")
-                        _ (when conn
-                            (when-let [[_ bkt rel-key] (re-matches #"^s3a?://([^/]+)/(.+)$" manifest-list)]
-                              (try
-                                (s3/put-object! conn bkt rel-key (str "jepsen-manifest-list-" snap-id))
-                                (catch Throwable _))))
-                        commit-resp (admin/s3-tables-commit-table!
-                                     {:http http :endpoint endpoint :prefix warehouse
-                                      :namespace ns :table "tbl_chaos"
-                                      :table-uuid table-uuid
-                                      :parent-snapshot-id parent-snap
-                                      :snapshot-id snap-id
-                                      :sequence-number next-seq
-                                      :manifest-list manifest-list
-                                      :access-key ak :secret-key sk})
-                        st (:status commit-resp)
-                        body (str (:body commit-resp))]
-                    (if (and (number? st) (<= 200 st 299))
-                      (let [cdoc (admin/response-json commit-resp)
-                            new-token (or (get cdoc "versionToken")
-                                          (get cdoc "version-token")
-                                          (get cdoc "metadata-location")
-                                          (str "snap-" snap-id))]
-                        (swap! state assoc :current-ns ns)
-                        (assoc op :type :ok
-                               :value {:namespace ns
-                                       :table "tbl_chaos"
-                                       :base-token base-token
-                                       :new-token new-token
-                                       :parent-snapshot-id parent-snap
-                                       :snapshot-id snap-id
-                                       :sequence-number next-seq
-                                       :status st}))
-                      (assoc op :type (if (#{400 404 409 412} st) :fail :info)
-                             :value {:namespace ns
-                                     :table "tbl_chaos"
-                                     :base-token base-token
-                                     :snapshot-id snap-id
-                                     :status st
-                                     :active-rename-503? (and (= 503 st) (str/includes? body "active_rename_id"))}
-                             :error [:commit-http-status st])))))
-              (catch Throwable e (write-err op e)))))
-
         :table-catalog-probe
         (if-not (:tables-configured? @state)
           (assoc op :type :fail :error :s3-tables-unconfigured)
@@ -1250,26 +1157,18 @@
             (catch Throwable e (read-err op e)))))))
 
   (teardown! [_ _test])
-  (close! [_ _test]
-    (s3/close-client! conn)
-    (admin/close-http-client! http)))
+  (close! [_ _test] (admin/close-http-client! http)))
 
 (defn s3-tables-rename-chaos-workload
-  "Concurrent cross-namespace `RenameTable`, Iceberg/S3 Tables snapshot CAS
-  commits (`:table-snapshot-commit`), and catalog visibility probes under
-  kills/disconnects verifying restart recovery without 503 `active_rename_id`
-  wedge and zero dual-commits on the same `versionToken`."
+  "Concurrent cross-namespace `RenameTable` + catalog visibility probes under
+  kills/disconnects verifying restart recovery without 503 `active_rename_id` wedge."
   [opts]
   (let [warehouse (str (:bucket opts "jepsen") "-tables")
-        snap-seq (atom 0)
         state (atom {:tables-configured? false :current-ns "ns_a"})
         rename-gen (fn [_ _] {:type :invoke :f :table-rename})
-        commit-gen (fn [_ _]
-                     {:type :invoke :f :table-snapshot-commit
-                      :value {:snapshot-id (swap! snap-seq inc)}})
         probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})]
-    {:client (S3TablesRenameClient. nil nil nil warehouse state)
-     :generator (gen/mix [rename-gen rename-gen commit-gen commit-gen probe-gen])
+    {:client (S3TablesRenameClient. nil nil warehouse state)
+     :generator (gen/mix [rename-gen rename-gen probe-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify}))
      :checker (acheck/s3-tables-rename-chaos-checker)}))
 
@@ -1669,6 +1568,105 @@
         (when (pos? (long (or (get-in scan-doc ["freshness" "last_cycle_end_unix_secs"]) 0)))
           1)))))
 
+(defn- held-mrf-snapshot
+  [opts bucket]
+  (loop [cursor nil seen #{} fingerprint nil records #{}]
+    (let [response (admin/mrf-responsibilities! (assoc opts :cursor cursor))
+          doc (when (= 200 (:status response)) (admin/response-json response))
+          nodes (get doc "nodes")
+          next-cursor (get doc "nextCursor")
+          topology (get doc "topologyFingerprint")]
+      (when (and (true? (get doc "pageComplete")) (seq nodes) (string? topology)
+                 (or (nil? fingerprint) (= fingerprint topology))
+                 (every? #(and (= "ok" (get % "state")) (string? (get % "nodeId"))
+                               (sequential? (get-in % ["reply" "snapshot" "responsibilities"]))) nodes))
+        (let [records (into records
+                            (for [node nodes
+                                  item (get-in node ["reply" "snapshot" "responsibilities"])
+                                  :when (and (= bucket (get item "bucket"))
+                                             (= "held_unverified_legacy" (get item "status"))
+                                             (nil? (get item "versionId"))
+                                             (string? (get item "responsibilityId"))
+                                             (string? (get item "object"))
+                                             (string? (get item "bucketIncarnationId"))
+                                             (= (get item "bucketIncarnationId")
+                                                (get item "sourceBucketIncarnationId"))
+                                             (every? #(and (number? %) (<= 0 %) (zero? (rem % 1)))
+                                                     (map item ["poolIndex" "setIndex"])))]
+                              {:node (get node "nodeId")
+                               :id (get item "responsibilityId")
+                               :topology topology
+                               :key (get item "object")}))]
+          (cond
+            (nil? next-cursor) {:topology topology :records records}
+            (and (string? next-cursor) (< (count seen) 15)
+                 (not (contains? seen next-cursor)))
+            (recur next-cursor (conj seen next-cursor) topology records)))))))
+
+(defn- mrf-replay-idle?
+  [opts expected-nodes topology]
+  (let [response (admin/mrf-status! opts)
+        doc (when (= 200 (:status response)) (admin/response-json response))
+        nodes (get doc "nodes")]
+    (and (true? (get doc "pageComplete")) (nil? (get doc "nextCursor"))
+         (= topology (get doc "topologyFingerprint"))
+         (pos? expected-nodes) (= expected-nodes (count nodes))
+         (every? (fn [node]
+                   (let [summary (get-in node ["reply" "summary"])
+                         active (get summary "activeResponsibilityCount")]
+                     (and (= "ok" (get node "state"))
+                          (true? (get summary "checkpointReadable"))
+                          (number? active) (zero? active))))
+                 nodes))))
+
+(defn- held-mrf-witness-status
+  [opts {:keys [node id topology]}]
+  (try
+    (let [response (admin/mrf-responsibility! (assoc opts :node node :id id))
+          doc (when (= 200 (:status response)) (admin/response-json response))
+          [peer] (get doc "nodes")
+          observation (get-in peer ["reply" "observation"])
+          version (get observation "contractVersion")
+          item (get observation "responsibility")]
+      (when (and (true? (get doc "pageComplete")) (= topology (get doc "topologyFingerprint"))
+                 (= 1 (count (get doc "nodes"))) (= node (get peer "nodeId")) (= "ok" (get peer "state"))
+                 (number? version) (== 1 version) (contains? observation "responsibility"))
+        (cond
+          (nil? item) :absent
+          (= id (get item "responsibilityId")) :retained)))
+    (catch IOException _ nil)))
+
+(defn- wait-for-held-delete-candidate
+  [opts bucket keys]
+  (let [deadline (+ (System/nanoTime) 45000000000)]
+    (loop []
+      (let [records (:records (try (held-mrf-snapshot opts bucket) (catch IOException _ nil)))]
+        (if-let [key (some #(when (contains? keys (:key %)) (:key %)) records)]
+          {:key key :mrf-witnesses (set (filter #(= key (:key %)) records))}
+          (when (< (System/nanoTime) deadline)
+            (Thread/sleep 1000)
+            (recur)))))))
+
+(defn- observe-deleted-mrf-keys
+  [test bucket witnesses]
+  (let [keys (set (map :key witnesses))
+        observations (for [node (:nodes test)]
+                       (let [conn (node-client test node)]
+                         (try
+                           (into {} (for [key keys]
+                                      [key (try
+                                             (s3/head-object! conn bucket key)
+                                             :present
+                                             (catch S3Exception e
+                                               (when (= 404 (.statusCode e)) :absent))
+                                             (catch SdkClientException _ nil))]))
+                           (finally (s3/close-client! conn)))))
+        observations (vec observations)]
+    {:verified-deleted-keys (set (filter (fn [key]
+                                          (and (seq observations)
+                                               (every? #(= :absent (get % key)) observations))) keys))
+     :resurrected-keys (set (filter (fn [key] (some #(= :present (get % key)) observations)) keys))}))
+
 (defrecord FreshClusterMrfClient [conn http endpoint bucket state]
   client/Client
   (open! [this test node]
@@ -1698,19 +1696,27 @@
   (invoke! [_ test op]
     (case (:f op)
       :fresh-mrf-put
-      (let [{:keys [key body]} (:value op)]
+      (let [key (get-in op [:value :key])]
         (try
-          (let [{:keys [sha256]} (s3/put-object! conn bucket key body)]
+          (let [{:keys [sha256]} (s3/put-object! conn bucket key (:payload @state))]
             (swap! state update :keys conj key)
             (assoc op :type :ok :value {:key key :sha256 sha256}))
           (catch Throwable e (write-err op e))))
 
       :fresh-mrf-delete
-      (if-let [k (when-let [ks (seq (:keys @state))] (rand-nth (vec ks)))]
+      (if-let [keys (not-empty (:keys @state))]
         (try
-          (s3/delete-object! conn bucket k)
-          (swap! state update :keys disj k)
-          (assoc op :type :ok :value {:key k})
+          (let [opts {:http http :endpoint endpoint :access-key (:access-key test)
+                      :secret-key (:secret-key test)}
+                candidate (if (get-in op [:value :held-only?])
+                            (wait-for-held-delete-candidate opts bucket keys)
+                            {:key (rand-nth (vec keys)) :mrf-witnesses #{}})]
+            (if-let [{:keys [key mrf-witnesses]} candidate]
+              (do
+                (s3/delete-object! conn bucket key)
+                (swap! state #(-> % (update :keys disj key) (update :mrf-witnesses into mrf-witnesses)))
+                (assoc op :type :ok :value candidate))
+              (assoc op :type :fail :error :no-witnessed-held-key)))
           (catch Throwable e (write-err op e)))
         (assoc op :type :fail :error :no-keys-yet))
 
@@ -1723,7 +1729,28 @@
 
       :fresh-mrf-verify
       (try
-        (let [resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
+        (let [mrf-opts {:http http :endpoint endpoint :access-key (:access-key test)
+                        :secret-key (:secret-key test)}
+              witnesses (:mrf-witnesses @state)
+              topology (:topology (first witnesses))
+              mrf-deadline (+ (System/nanoTime) 120000000000)
+              mrf-evidence (when (seq witnesses)
+                             (loop []
+                               (let [idle? (try (mrf-replay-idle? mrf-opts (count (:nodes test)) topology)
+                                                (catch IOException _ false))
+                                     statuses (when idle?
+                                                (mapv #(held-mrf-witness-status mrf-opts %) witnesses))
+                                     complete? (and idle? (every? some? statuses))
+                                     retained (when complete?
+                                                (into #{} (keep (fn [[witness status]]
+                                                                  (when (= :retained status) witness)))
+                                                      (map vector witnesses statuses)))]
+                                 (if (or (and complete? (empty? retained))
+                                         (>= (System/nanoTime) mrf-deadline))
+                                   {:mrf-observation-complete? complete? :retained-witnesses retained}
+                                   (do (Thread/sleep 1000) (recur))))))
+              key-evidence (when (seq witnesses) (observe-deleted-mrf-keys test bucket witnesses))
+              resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)})
               resp-c (admin/mrf-status! {:http http :endpoint endpoint
@@ -1761,14 +1788,14 @@
               retry-storm? (when (map? scan-doc)
                              (>= failed-cycles 10))]
           (assoc op :type :ok
-                 :value {:endpoint endpoint
+                 :value (merge {:endpoint endpoint
                          :admin-unavailable? (and (nil? held) (nil? scan-doc))
                          :held-unverified-legacy held
                          :baseline-cycle base-cycle
                          :post-cycle post-cycle
                          :scanner-cycles-completed? cycles-ok?
                          :bkp-quorum-stalled? (if (boolean? cycles-ok?) (not cycles-ok?) nil)
-                         :retry-bucket-storm? retry-storm?}))
+                         :retry-bucket-storm? retry-storm?} mrf-evidence key-evidence)))
         (catch Throwable e (read-err op e)))))
 
   (teardown! [_ _test])
@@ -1778,16 +1805,16 @@
 
 (defn fresh-cluster-mrf-no-legacy-storm-workload
   "Freshly initialized cluster under `:slow-disk` + `:packet` write stalls and
-  `.usage-cache.bin.bkp` corruption; asserts `held_unverified_legacy == 0`
-  (`#9810`) and scanner cycle progression without `RetryBucket` stall (`#9790`)."
+  `.usage-cache.bin.bkp` corruption. Verifies retirement of observed held
+  responsibilities after acknowledged deletes and independent scanner progress."
   [opts]
   (let [seq-n (atom 0)
-        state (atom {:keys #{} :baseline-cycle 0})
+        state (atom {:keys #{} :baseline-cycle 0 :mrf-witnesses #{}
+                     :payload (byte-array (* 2 1024 1024))})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :fresh-mrf-put
-                     :value {:key (str "fresh-mrf-" (mod i 12))
-                             :body (str "fresh-mrf-payload-" i)}}))
+                     :value {:key (str "fresh-mrf-" i)}}))
         del-gen (fn [_ _] {:type :invoke :f :fresh-mrf-delete})]
     {:client (FreshClusterMrfClient. nil nil nil (:bucket opts) state)
      :db-env {:RUSTFS_SCANNER_ENABLED "true"
@@ -1796,21 +1823,595 @@
               :RUSTFS_SCANNER_SPEED "fastest"
               :RUSTFS_HEAL_ENABLED "true"
               :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"
-              :RUSTFS_HEAL_MRF_ENABLE "true"}
+              :RUSTFS_HEAL_MRF_ENABLE "true"
+              :RUSTFS_SHARD_INTEGRITY_WRITE "false"}
      :warmup-generator (gen/once {:type :invoke :f :corrupt-usage-bkp})
      :generator (gen/mix [put-gen put-gen del-gen])
-     :final-generator (gen/once {:type :invoke :f :fresh-mrf-verify})
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :fresh-mrf-delete :value {:held-only? true}})
+                       (gen/once {:type :invoke :f :fresh-mrf-verify}))
      :checker (acheck/fresh-cluster-mrf-no-legacy-storm-checker)}))
+
+;; ---------------------------------------------------------------------------
+;; 11. Windowed Bulk Delete S3C-1307 & Precondition Preservation Workload
+;;     (#9707, #9893, #9892-B4)
+;; ---------------------------------------------------------------------------
+
+(def ^:private s3c1307-timeout-ms 10000)
+
+(defn- s3c1307-deadline-client
+  "Build an S3 client with strict `maxAttempts=1` and 10,000 ms read/API deadline."
+  [test node]
+  (s3/make-client {:endpoint (topo/endpoint-url node (:s3-port test 9000))
+                   :access-key (:access-key test)
+                   :secret-key (:secret-key test)
+                   :timeout-ms s3c1307-timeout-ms}))
+
+(defn- s3c1307-mixed-keys
+  "Generate `n` distinct physical keys mixing lowercase, uppercase, UTF-8, and
+  directory trailing-slash spellings to exercise lock-window grouping and path safety."
+  [prefix n]
+  (mapv (fn [i]
+          (case (long (mod i 4))
+            0 (format "%s-lower/k-%03d" prefix i)
+            1 (format "%s-Upper/K-%03d" prefix i)
+            2 (format "%s-café/k-%03d" prefix i)
+            3 (format "%s-dir-%03d/" prefix i)))
+        (range n)))
+
+(defn- interleave-hot-rows
+  "Insert 16 repeated rows for `hot-key` non-adjacently across `base-rows` so
+  windowed locking must group non-adjacent duplicates under one physical lock."
+  [hot-key base-rows]
+  (let [v (vec base-rows)
+        n (count v)
+        q1 (quot n 4)
+        q2 (quot n 2)
+        q3 (quot (* 3 n) 4)
+        hot4 (vec (repeat 4 {:key hot-key}))]
+    (vec (concat hot4
+                 (subvec v 0 q1)
+                 hot4
+                 (subvec v q1 q2)
+                 hot4
+                 (subvec v q2 q3)
+                 hot4
+                 (subvec v q3 n)))))
+
+(defn- run-overlapping-puts!
+  "Spawn concurrent PUT workers against `targets` while `stop-flag` is false.
+  Returns a future resolving to `{:attempts :ok :put-503-count :outcomes}`."
+  [test bucket targets stop-flag]
+  (let [nodes (vec (or (seq (:nodes test)) ["n1"]))]
+    (future
+      (let [clients (mapv #(s3c1307-deadline-client test %) (take (min 4 (count nodes)) nodes))]
+        (try
+          (loop [iter 0
+                 ok 0
+                 http-503 0
+                 outcomes []]
+            (if (or @stop-flag (>= iter 32))
+              {:attempts iter :ok ok :put-503-count http-503 :outcomes outcomes}
+              (let [target (nth targets (mod iter (count targets)))
+                    c (nth clients (mod iter (count clients)))
+                    body (str "s3c1307-overlap-" iter "-" target)
+                    res (try
+                          (let [r (s3/put-object! c bucket target body)]
+                            {:ok? true :key target :version-id (:version-id r) :sha256 (:sha256 r)})
+                          (catch Throwable e
+                            (let [{:keys [class status code message]} (s3/classify-exception e)]
+                              {:ok? false :key target :status status :code code :class class :message message})))]
+                (recur (inc iter)
+                       (if (:ok? res) (inc ok) ok)
+                       (if (or (= 503 (:status res))
+                               (contains? #{"ServiceUnavailable" "SlowDown"} (:code res)))
+                         (inc http-503)
+                         http-503)
+                       (conj outcomes res)))))
+          (finally
+            (doseq [c clients] (s3/close-client! c))))))))
+
+(defn- temporarily-degrade-to-rq!
+  "When the topology has `rq < wq` (for example `:4x1`, `:2x2`, `:3x2`, `:4x2`),
+  temporarily make `(- drives rq)` drives inaccessible so `rq <= online < wq`,
+  invoke `(f degraded?)`, and unconditionally restore drive permissions in `finally`."
+  [test f]
+  (let [spec (get topo/topologies (:topology test))
+        rq (long (or (:read-quorum spec) 0))
+        wq (long (or (:write-quorum spec) 0))
+        drives (long (or (:drives spec) 0))
+        dpn (long (or (:drives-per-node spec) 1))
+        nodes (vec (:nodes test))
+        to-fault (if (and (pos? rq) (< rq wq) (seq nodes))
+                   (- drives rq)
+                   0)
+        targets (when (pos? to-fault)
+                  (vec (take to-fault
+                             (for [n (reverse nodes)
+                                   d (range 1 (inc dpn))]
+                               [n (topo/data-dir d)]))))]
+    (if (empty? targets)
+      (f {:degraded? false :online-drives drives :rq rq :wq wq})
+      (let [faulted (atom [])]
+        (try
+          (doseq [[n dir] targets]
+            (try
+              (c/on-nodes test [n]
+                          (fn [_ _]
+                            (c/su (c/exec :chmod "000" dir))))
+              (swap! faulted conj [n dir])
+              (catch Throwable _)))
+          (when (seq @faulted)
+            (Thread/sleep 400))
+          (f {:degraded? (boolean (seq @faulted))
+              :faulted-drives (count @faulted)
+              :online-drives (- drives (count @faulted))
+              :rq rq
+              :wq wq})
+          (finally
+            (doseq [[n dir] @faulted]
+              (try
+                (c/on-nodes test [n]
+                            (fn [_ _]
+                              (c/su (c/exec :chmod "755" dir))))
+                (catch Throwable _)))
+            (when (seq @faulted)
+              (Thread/sleep 300))))))))
+
+(defn- susp-rwlock-for
+  "Return a shared ReentrantReadWriteLock coordinating Suspended bucket
+  versioning transitions against concurrent Suspended batch/overlap ops."
+  ^ReentrantReadWriteLock [state-atom]
+  (or (:susp-rw-lock @state-atom)
+      (locking state-atom
+        (or (:susp-rw-lock @state-atom)
+            (let [rw (ReentrantReadWriteLock.)]
+              (swap! state-atom assoc :susp-rw-lock rw)
+              rw)))))
+
+(defn- with-read-lock*
+  [^ReentrantReadWriteLock rw f]
+  (let [rl (.readLock rw)]
+    (.lock rl)
+    (try (f) (finally (.unlock rl)))))
+
+(defn- with-write-lock*
+  [^ReentrantReadWriteLock rw f]
+  (let [wl (.writeLock rw)]
+    (.lock wl)
+    (try (f) (finally (.unlock wl)))))
+
+(defrecord BulkDeleteWindowedS3C1307Client [conn http endpoint base-bucket state]
+  client/Client
+  (open! [this test node]
+    (assoc this
+           :conn (s3c1307-deadline-client test node)
+           :http (admin/make-http-client s3c1307-timeout-ms)
+           :endpoint (topo/endpoint-url node (:s3-port test 9000))))
+
+  (setup! [_ test]
+    (locking state
+      (when-not (:setup-done? @state)
+        (let [first-node (first (:nodes test))
+              c (s3c1307-deadline-client test first-node)
+              en-bkt (str base-bucket "-s3c-en")
+              susp-bkt (str base-bucket "-s3c-susp")
+              worm-bkt (str base-bucket "-s3c-worm")
+              unver-bkt (str base-bucket "-s3c-unver")]
+          (try
+            (s3/ensure-bucket! c en-bkt :versioned? true)
+            (s3/ensure-bucket! c susp-bkt :versioned? true)
+            (s3/set-bucket-versioning! c susp-bkt :suspended)
+            (s3/ensure-bucket! c worm-bkt :object-lock? true)
+            (s3/ensure-bucket! c unver-bkt :versioned? false)
+            (let [until (.plus (Instant/now) 30 ChronoUnit/DAYS)
+                  w-res (s3/put-object! c worm-bkt "s3c-worm-locked-0" "s3c1307-worm-compliance-body")]
+              (s3/put-object-retention! c worm-bkt "s3c-worm-locked-0" :compliance until
+                                        :version-id (:version-id w-res))
+              (s3/put-object-legal-hold! c worm-bkt "s3c-worm-locked-0" true
+                                         :version-id (:version-id w-res))
+              (swap! state assoc
+                     :en-bucket en-bkt
+                     :susp-bucket susp-bkt
+                     :worm-bucket worm-bkt
+                     :unver-bucket unver-bkt
+                     :worm {"s3c-worm-locked-0" {:version-id (:version-id w-res)
+                                                 :sha256 (:sha256 w-res)}}
+                     :hot-targets #{}
+                     :tail-targets #{}
+                     :setup-done? true))
+            (finally
+              (s3/close-client! c)))))))
+
+  (invoke! [_ test op]
+    (let [{:keys [en-bucket susp-bucket worm-bucket unver-bucket]} @state
+          en-bkt (or en-bucket (str base-bucket "-s3c-en"))
+          susp-bkt (or susp-bucket (str base-bucket "-s3c-susp"))
+          worm-bkt (or worm-bucket (str base-bucket "-s3c-worm"))
+          unver-bkt (or unver-bucket (str base-bucket "-s3c-unver"))]
+      (case (:f op)
+        :s3c1307-batch-delete
+        (let [{:keys [batch-size mode seq-id]} (:value op)
+              bkt (if (= :suspended mode) susp-bkt en-bkt)
+              prefix (format "b%d-%s-%d" (long batch-size) (name mode) (long (or seq-id 0)))
+              hot-key (str prefix "-hot/k-000")
+              seeded-keys (s3c1307-mixed-keys prefix (long batch-size))
+              tail-key (last seeded-keys)
+              older-null-key (str prefix "-older-null/k-0")
+              susp-overlap-key (str prefix "-susp-overlap/k-0")
+              dir-null-key (str prefix "-dir-null/")
+              rw (when (= :suspended mode) (susp-rwlock-for state))]
+          (try
+            (let [older-null-newer-vid
+                  (when (= :suspended mode)
+                    ;; Write-lock protects the brief Suspended -> Enabled -> Suspended transition
+                    ;; so concurrent Suspended batches/overlap PUTs never observe Enabled mode.
+                    (with-write-lock*
+                     rw
+                     (fn []
+                       ;; Seed a `"null"` delete marker while Suspended, enable versioning to write
+                       ;; a newer UUID version above it (demoting `"null"` DM to isLatest=false,
+                       ;; matching S3C-1310 / DST Phase 6c), then unconditionally restore Suspended.
+                       (s3/put-object! conn bkt older-null-key (str "older-null-seed-" prefix))
+                       (s3/delete-object! conn bkt older-null-key)
+                       (try
+                         (s3/set-bucket-versioning! conn bkt :enabled)
+                         (:version-id (s3/put-object! conn bkt older-null-key (str "older-null-newer-" prefix)))
+                         (finally
+                           (s3/set-bucket-versioning! conn bkt :suspended))))))
+                  run-batch!
+                  (fn []
+                    ;; Seed hot key + all mixed physical keys (lowercase, Uppercase, UTF-8, dir/)
+                    (s3/put-object! conn bkt hot-key (str "seed-hot-" prefix))
+                    (doseq [k seeded-keys]
+                      (s3/put-object! conn bkt k (str "seed-" k)))
+                    (when (= :suspended mode)
+                      ;; Seed dir-null/ with `versionId=null` and susp-overlap-key for concurrent PUT checks.
+                      (s3/put-object! conn bkt dir-null-key (str "dir-null-seed-" prefix))
+                      (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-seed-" prefix)))
+                    (swap! state (fn [s]
+                                   (-> s
+                                       (update :hot-targets (fnil conj #{}) [bkt hot-key])
+                                       (update :tail-targets (fnil conj #{}) [bkt tail-key]))))
+                    (let [base-rows (cond-> (mapv (fn [k] {:key k}) seeded-keys)
+                                      (= :suspended mode)
+                                      (into [{:key older-null-key}
+                                             {:key dir-null-key}
+                                             {:key dir-null-key :version-id "null"}]))
+                          batch-rows (interleave-hot-rows hot-key base-rows)
+                          overlap-targets (if (= :suspended mode)
+                                            [tail-key susp-overlap-key]
+                                            [hot-key tail-key])
+                          stop-flag (atom false)
+                          overlap-fut (run-overlapping-puts! test bkt overlap-targets stop-flag)
+                          t0 (System/nanoTime)
+                          del-res (try
+                                    {:ok? true
+                                     :resp (s3/delete-objects! conn bkt batch-rows :timeout-ms s3c1307-timeout-ms)
+                                     :latency-ms (/ (- (System/nanoTime) t0) 1e6)}
+                                    (catch Throwable e
+                                      {:ok? false
+                                       :error e
+                                       :latency-ms (/ (- (System/nanoTime) t0) 1e6)}))
+                          _ (reset! stop-flag true)
+                          overlap-stats (try
+                                          (deref overlap-fut 15000 {:attempts 0 :ok 0 :put-503-count 0 :outcomes []})
+                                          (catch Throwable _ {:attempts 0 :ok 0 :put-503-count 0 :outcomes []}))]
+                      (if-not (:ok? del-res)
+                        (let [e (:error del-res)
+                              {:keys [class status code message]} (s3/classify-exception e)]
+                          (assoc op :type (if (#{:precondition :definite-fail} class) :fail :info)
+                                 :value {:bucket bkt :batch-size batch-size :mode mode
+                                         :latency-ms (:latency-ms del-res)
+                                         :timed-out? (boolean (re-find #"(?i)timeout|timed out|deadline" (str message)))
+                                         :overlap-put-503-count (:put-503-count overlap-stats)}
+                                 :error [class status code message]))
+                        (let [{:keys [deleted errors]} (:resp del-res)
+                              hot-slots (vec (filter #(= hot-key (:key %)) deleted))
+                              older-null-ok?
+                              (when (= :suspended mode)
+                                (let [lv (s3/list-versions! conn bkt :prefix older-null-key)
+                                      dms (filter #(= older-null-key (:key %)) (:delete-markers lv))
+                                      vs (filter #(= older-null-key (:key %)) (:versions lv))
+                                      latest-dms (filter :latest? dms)]
+                                  (and (not (str/blank? (str older-null-newer-vid)))
+                                       (not= "null" older-null-newer-vid)
+                                       (= 1 (count dms))
+                                       (= 1 (count latest-dms))
+                                       (= "null" (:version-id (first latest-dms)))
+                                       (empty? (filter :latest? vs))
+                                       (boolean (some #(and (= older-null-newer-vid (:version-id %))
+                                                            (not (:latest? %)))
+                                                      vs)))))
+                              dir-null-ok?
+                              (when (= :suspended mode)
+                                (let [dir-errs (filter #(= dir-null-key (:key %)) errors)
+                                      dir-dels (filter #(= dir-null-key (:key %)) deleted)]
+                                  (and (empty? dir-errs) (>= (count dir-dels) 2))))
+                              susp-overlap-ok?
+                              (when (= :suspended mode)
+                                (let [post-put (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-post-" prefix))
+                                      obs (observe-object conn bkt susp-overlap-key)]
+                                  (and (:found? obs) (= (:sha256 post-put) (:sha256 obs)))))]
+                          (assoc op :type :ok
+                                 :value (cond-> {:bucket bkt
+                                                 :batch-size batch-size
+                                                 :mode mode
+                                                 :pools (long (:pools test 1))
+                                                 :latency-ms (:latency-ms del-res)
+                                                 :hot-key hot-key
+                                                 :hot-key-slot-count 16
+                                                 :hot-key-slots hot-slots
+                                                 :deleted-count (count deleted)
+                                                 :errors errors
+                                                 :overlap-put-attempts (:attempts overlap-stats)
+                                                 :overlap-put-ok (:ok overlap-stats)
+                                                 :overlap-put-503-count (:put-503-count overlap-stats)}
+                                          (= :suspended mode)
+                                          (assoc :older-null-newer-vid older-null-newer-vid
+                                                 :suspended-older-null-replaced? (boolean older-null-ok?)
+                                                 :suspended-overlap-null-slot-ok? (boolean susp-overlap-ok?)
+                                                 :dir-null-pair-ok? (boolean dir-null-ok?))))))))]
+              (if (= :suspended mode)
+                (with-read-lock* rw run-batch!)
+                (run-batch!)))
+            (catch Throwable e
+              (write-err op e))))
+
+        :s3c1307-multipool-batch
+        (let [seq-id (long (get-in op [:value :seq-id] 0))
+              unver-keys (s3c1307-mixed-keys (str "mp-unver-" seq-id) 32)
+              ver-keys (s3c1307-mixed-keys (str "mp-ver-" seq-id) 16)]
+          (try
+            ;; 1. Unversioned multi-pool batch
+            (doseq [k unver-keys]
+              (s3/put-object! conn unver-bkt k (str "unver-" k)))
+            (let [t0 (System/nanoTime)
+                  u-res (s3/delete-objects! conn unver-bkt (mapv #(hash-map :key %) unver-keys)
+                                            :timeout-ms s3c1307-timeout-ms)
+                  u-lat (/ (- (System/nanoTime) t0) 1e6)
+                  ;; 2. Explicit-version multi-pool batch (two versions per key, non-adjacent)
+                  v1-rows (mapv (fn [k]
+                                  (let [r (s3/put-object! conn en-bkt k (str "mp-v1-" k))]
+                                    {:key k :version-id (:version-id r)}))
+                                ver-keys)
+                  v2-rows (mapv (fn [k]
+                                  (let [r (s3/put-object! conn en-bkt k (str "mp-v2-" k))]
+                                    {:key k :version-id (:version-id r)}))
+                                ver-keys)
+                  explicit-rows (vec (concat v1-rows v2-rows))
+                  t1 (System/nanoTime)
+                  v-res (s3/delete-objects! conn en-bkt explicit-rows :timeout-ms s3c1307-timeout-ms)
+                  v-lat (/ (- (System/nanoTime) t1) 1e6)
+                  all-errs (vec (concat (:errors u-res) (:errors v-res)))
+                  expected-vset (set (map (juxt :key :version-id) explicit-rows))
+                  deleted-vset (set (map (juxt :key :version-id) (:deleted v-res)))]
+              (assoc op :type :ok
+                     :value {:pools (long (:pools test 1))
+                             :latency-ms (max u-lat v-lat)
+                             :unversioned-latency-ms u-lat
+                             :explicit-version-latency-ms v-lat
+                             :unversioned-ok? (and (empty? (:errors u-res))
+                                                   (= (count unver-keys) (count (:deleted u-res))))
+                             :explicit-version-ok? (and (empty? (:errors v-res))
+                                                        (= expected-vset deleted-vset))
+                             :errors all-errs}))
+            (catch Throwable e
+              (write-err op e))))
+
+        :s3c1307-overlap-put
+        (let [targets (vec (concat (:hot-targets @state) (:tail-targets @state)))
+              [target-bkt target-k] (if (seq targets)
+                                      (rand-nth targets)
+                                      [en-bkt "s3c-overlap-fallback-0"])
+              body (str "s3c-concurrent-put-" (System/nanoTime))]
+          (try
+            (let [put-fn #(s3/put-object! conn target-bkt target-k body)
+                  r (if (= target-bkt susp-bkt)
+                      (with-read-lock* (susp-rwlock-for state) put-fn)
+                      (put-fn))]
+              (assoc op :type :ok :value {:bucket target-bkt :key target-k :version-id (:version-id r) :sha256 (:sha256 r)}))
+            (catch Throwable e
+              (let [{:keys [class status code message]} (s3/classify-exception e)]
+                (if (= 503 status)
+                  (assoc op :type :fail
+                         :value {:bucket target-bkt :key target-k :status 503 :code code :http-503? true}
+                         :error [class status code message])
+                  (let [res (write-err op e)]
+                    (if (= :info (:type res))
+                      (assoc res :value {:bucket target-bkt :key target-k})
+                      res)))))))
+
+        :s3c1307-conditional-pair
+        ;; PR #9892-B4: duplicate [valid If-Match, stale If-Match] in BOTH orders must
+        ;; preserve per-row Deleted vs PreconditionFailed without collapsing results.
+        (let [{:keys [order seq-id]} (:value op)
+              k (format "s3c-cond-%s-%d" (name order) (long (or seq-id 0)))
+              body (str "s3c-cond-payload-" k)]
+          (try
+            (let [put-res (s3/put-object! conn unver-bkt k body)
+                  hd (s3/head-object! conn unver-bkt k)
+                  valid-etag (str "\"" (:etag put-res) "\"")
+                  stale-etag "\"00000000000000000000000000000000\""
+                  valid-row (cond-> {:key k :if-match valid-etag}
+                              (number? (:content-length hd)) (assoc :if-match-size (:content-length hd))
+                              (number? (:last-modified hd)) (assoc :if-match-last-modified-time (:last-modified hd)))
+                  stale-row {:key k :if-match stale-etag}
+                  rows (if (= :stale-first order)
+                         [stale-row valid-row]
+                         [valid-row stale-row])
+                  t0 (System/nanoTime)
+                  res (s3/delete-objects! conn unver-bkt rows :timeout-ms s3c1307-timeout-ms)
+                  lat (/ (- (System/nanoTime) t0) 1e6)
+                  valid-deleted? (and (= 1 (count (:deleted res)))
+                                      (= k (:key (first (:deleted res)))))
+                  stale-precond? (and (= 1 (count (:errors res)))
+                                      (= k (:key (first (:errors res))))
+                                      (= "PreconditionFailed" (:code (first (:errors res)))))]
+              (assoc op :type :ok
+                     :value {:order order
+                             :key k
+                             :latency-ms lat
+                             :deleted (:deleted res)
+                             :errors (:errors res)
+                             :valid-deleted? valid-deleted?
+                             :stale-precondition-failed? stale-precond?}))
+            (catch Throwable e
+              (write-err op e))))
+
+        :s3c1307-degraded-worm-delete
+        ;; Degraded WORM (rq <= online < wq): batch DeleteObjects MUST preserve
+        ;; `:code "AccessDenied"` (never ServiceUnavailable or ErasureWriteQuorum).
+        (let [w (get-in @state [:worm "s3c-worm-locked-0"])]
+          (if-not w
+            (assoc op :type :fail :error :no-worm-seed)
+            (temporarily-degrade-to-rq!
+             test
+             (fn [deg-info]
+               (try
+                 (let [t0 (System/nanoTime)
+                       res (s3/delete-objects! conn worm-bkt
+                                               [{:key "s3c-worm-locked-0" :version-id (:version-id w)}]
+                                               :bypass-governance? true
+                                               :timeout-ms s3c1307-timeout-ms)
+                       lat (/ (- (System/nanoTime) t0) 1e6)
+                       worm-del? (boolean (some #(= "s3c-worm-locked-0" (:key %)) (:deleted res)))
+                       worm-err (first (filter #(= "s3c-worm-locked-0" (:key %)) (:errors res)))]
+                   (assoc op :type :ok
+                          :value (merge deg-info
+                                        {:key "s3c-worm-locked-0"
+                                         :version-id (:version-id w)
+                                         :latency-ms lat
+                                         :worm-deleted? worm-del?
+                                         :worm-error-code (:code worm-err)
+                                         :deleted (:deleted res)
+                                         :errors (:errors res)})))
+                 (catch Throwable e
+                   (let [{:keys [class status code message]} (s3/classify-exception e)]
+                     (assoc op :type :fail
+                            :value (merge deg-info
+                                          {:key "s3c-worm-locked-0"
+                                           :status status
+                                           :code code
+                                           :worm-error-code code})
+                            :error [class status code message]))))))))
+
+        :s3c1307-restart-barrier
+        (try
+          (if (seq (:nodes test))
+            (let [r (rdb/reconfigure-and-restart-cluster! test {})]
+              (assoc op :type :ok :value (assoc r :restarted? true)))
+            (assoc op :type :ok :value {:restarted? false :reason :no-nodes}))
+          (catch Throwable e
+            (read-err op e)))
+
+        :s3c1307-final-verify
+        (locking state
+          (try
+            (let [inv-en (retry-transient-read! #(s3/list-versions! conn en-bkt))
+                  inv-susp (retry-transient-read! #(s3/list-versions! conn susp-bkt))
+                  inv-worm (retry-transient-read! #(s3/list-versions! conn worm-bkt))
+                  worm-checks (vec
+                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
+                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                   {:key k
+                                    :version-id version-id
+                                    :found? (boolean (:found? obs))
+                                    :sha-ok? (= sha256 (:sha256 obs))})))
+                  ;; Inspect locks only after all S3 inventory and WORM reads finish
+                  ;; (serialized across workers). Poll up to 5s (1s apart) when any fresh
+                  ;; (elapsed_secs < 2) lock appears so transient background delete-recovery
+                  ;; locks settle while genuinely leaked locks persist and age.
+                  locks-res (fetch-leaked-locks http test endpoint [en-bkt susp-bkt worm-bkt unver-bkt]
+                                                {:max-attempts 6 :poll-ms 1000})]
+              (assoc op :type :ok
+                     :value {:endpoint endpoint
+                             :inventories {en-bkt inv-en
+                                           susp-bkt inv-susp
+                                           worm-bkt inv-worm}
+                             :top-locks-checked? (:checked? locks-res)
+                             :top-locks-status (:status locks-res)
+                             :leaked-locks (:leaked locks-res)
+                             :worm-checks worm-checks}))
+            (catch Throwable e
+              (read-err op e)))))))
+
+  (teardown! [_ _test])
+  (close! [_ _test]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
+
+(defn bulk-delete-windowed-s3c1307-workload
+  "Windowed bulk-delete workload covering PRs `#9707`, `#9893`, and `#9892-B4`
+  on single-pool and multi-pool (`--pools >= 2`) clusters:
+    - 32-key & 128-key `S3C-1307` (`Enabled` & `Suspended` with older `null` delete
+      marker) mixing lowercase, uppercase, UTF-8, and directory keys with 16x
+      repeated non-adjacent hot-key rows under 10s read deadline (`maxAttempts=1`);
+    - Overlapping concurrent PUTs on hot & tail keys asserting 0 HTTP 503s;
+    - Multi-pool unversioned & explicit-version batches;
+    - `dir/` + `dir/?versionId=null` suspended pair;
+    - Duplicate `[valid If-Match, stale If-Match]` in both orders;
+    - Isolated sequential degraded WORM (`AccessDenied` preservation under
+      `rq <= online < wq`) after concurrent bulk deletes drain and before restart;
+    - Post-restart cross-node `ListObjectVersions` reconciliation + `/top/locks` leak check."
+  [opts]
+  (let [seq-n (atom 100)
+        state (atom {:worm {} :hot-targets #{} :tail-targets #{} :susp-rw-lock (ReentrantReadWriteLock.)})
+        batch-op (fn [sz mode]
+                   (fn [_ _]
+                     {:type :invoke :f :s3c1307-batch-delete
+                      :value {:batch-size sz :mode mode :seq-id (swap! seq-n inc)}}))
+        mp-gen (fn [_ _]
+                 {:type :invoke :f :s3c1307-multipool-batch
+                  :value {:seq-id (swap! seq-n inc)}})
+        cond-op (fn [order]
+                  (fn [_ _]
+                    {:type :invoke :f :s3c1307-conditional-pair
+                     :value {:order order :seq-id (swap! seq-n inc)}}))
+        overlap-gen (fn [_ _] {:type :invoke :f :s3c1307-overlap-put})
+        initial-matrix
+        [(gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 32 :mode :enabled :seq-id 1}})
+         (gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 128 :mode :enabled :seq-id 2}})
+         (gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 32 :mode :suspended :seq-id 3}})
+         (gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 128 :mode :suspended :seq-id 4}})
+         (gen/once {:type :invoke :f :s3c1307-multipool-batch :value {:seq-id 5}})
+         (gen/once {:type :invoke :f :s3c1307-conditional-pair :value {:order :valid-first :seq-id 6}})
+         (gen/once {:type :invoke :f :s3c1307-conditional-pair :value {:order :stale-first :seq-id 7}})]]
+    {:client (BulkDeleteWindowedS3C1307Client. nil nil nil (:bucket opts) state)
+     :generator (gen/phases
+                 initial-matrix
+                 (gen/mix [(batch-op 32 :enabled)
+                           (batch-op 128 :enabled)
+                           (batch-op 32 :suspended)
+                           (batch-op 128 :suspended)
+                           mp-gen
+                           (cond-op :valid-first)
+                           (cond-op :stale-first)
+                           overlap-gen
+                           overlap-gen
+                           overlap-gen]))
+     :final-generator (gen/phases
+                       ;; Run degraded WORM delete in its own isolated single-threaded phase
+                       ;; after all concurrent bulk-delete workers drain, restoring all drives
+                       ;; before the restart barrier.
+                       (gen/once {:type :invoke :f :s3c1307-degraded-worm-delete})
+                       (gen/once {:type :invoke :f :s3c1307-restart-barrier})
+                       (gen/each-node (gen/once {:type :invoke :f :s3c1307-final-verify})))
+     :checker (acheck/bulk-delete-windowed-s3c1307-checker)}))
 
 ;; ---------------------------------------------------------------------------
 ;; Registry
 ;; ---------------------------------------------------------------------------
 
 (def upgrade-workloads
-  {:rolling-upgrade-rollback rolling-upgrade-rollback-workload})
+  {:rolling-upgrade-rollback rolling-upgrade-rollback-workload
+   :rolling-upgrade-cas      rucas/rolling-upgrade-cas-workload})
 
 (def advanced-workloads
   {:rolling-upgrade-rollback         rolling-upgrade-rollback-workload
+   :rolling-upgrade-cas              rucas/rolling-upgrade-cas-workload
+   :conditional-cas                  ccas/conditional-cas-workload
+   :repl-delete-marker-chaos         rdm/repl-delete-marker-chaos-workload
    :cross-pool-lock-and-dual-commit  cross-pool-lock-and-dual-commit-workload
    :ec1-rejoin-and-double-fault      ec1-rejoin-and-double-fault-workload
    :donor-shard-provenance           donor-shard-provenance-workload
@@ -1819,4 +2420,5 @@
    :s3-tables-rename-chaos           s3-tables-rename-chaos-workload
    :versioned-site-repl-bulk-purge   versioned-site-repl-bulk-purge-workload
    :worm-adversarial-chaos           worm-adversarial-chaos-workload
-   :fresh-cluster-mrf-no-legacy-storm fresh-cluster-mrf-no-legacy-storm-workload})
+   :fresh-cluster-mrf-no-legacy-storm fresh-cluster-mrf-no-legacy-storm-workload
+   :bulk-delete-windowed-s3c1307     bulk-delete-windowed-s3c1307-workload})

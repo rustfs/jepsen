@@ -12,17 +12,25 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
+            [rustfs.jepsen.availability :as availability]
+            [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
+            [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
+            [rustfs.jepsen.delete-marker-recovery :as delete-markers]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
+            [rustfs.jepsen.ephyra-workloads :as ephyra-work]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
+            [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
-            [rustfs.jepsen.topology :as topo]))
+            [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.replacement-timeout :as replacement-timeout]
+            [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
 (defn- make-node-client
   [test node]
@@ -226,6 +234,7 @@
     (throw (ex-info "Use --topology 4x4 --pools 1 --faults kill --concurrency >=4 and --request-timeout-ms >=15000."
                     (select-keys opts [:topology :pools :faults :concurrency :request-timeout-ms]))))
   (let [key "degraded-put-register"
+        canary-key "degraded-put-canary"
         victim (last (:nodes opts))
         survivor (first (:nodes opts))
         write-op {:type :invoke :f :write :register-key key :admission-phase :outage}
@@ -238,11 +247,14 @@
      (fn [test _nemesis recovery]
        (gen/phases
         (gen/clients (gen/once {:type :invoke :f :write :register-key key :value 0}))
+        (gen/clients (gen/once {:type :invoke :f :write :register-key canary-key :value :intact}))
         (gen/nemesis (gen/once {:type :info :f :kill :value [victim]}))
         (gen/clients
          (gen/time-limit (:time-limit test)
                          (gen/stagger (/ 1.0 (:rate test))
                                       (->RegisterGenerator (repeat write-op) 0 {}))))
+        (gen/clients (gen/each-node (gen/once {:type :invoke :f :read :register-key canary-key
+                                              :admission-phase :outage-canary})))
         recovery
         (gen/clients (gen/once {:type :invoke :f :await-mrf-drain :register-key key}))
         (read-phase :rejoined)
@@ -344,10 +356,16 @@
 ;; 3. S3 Bucket Versioning Durability & Hard-Delete Workload
 ;; ---------------------------------------------------------------------------
 
+(def ^:private marker-fixture-key "conditional-put-marker")
+(def ^:private range-fixture-key "large-versioned-range")
+(def ^:private range-fixture-size (* 6 1024 1024))
+(def ^:private range-start (dec (* 1024 1024)))
+(def ^:private range-length (* 4 1024 1024))
+
 (defrecord VersionedClient [conn bucket recorded]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -355,8 +373,91 @@
         (s3/ensure-bucket! c bucket :versioned? true)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [this _test op]
     (case (:f op)
+      :seed-if-match-marker
+      (try
+        (let [{:keys [etag version-id sha256]}
+              (s3/put-object! conn bucket marker-fixture-key "retained object")
+              marker (s3/delete-object! conn bucket marker-fixture-key)
+              marker-id (:version-id marker)]
+          (if (and (:delete-marker? marker)
+                   (not (some str/blank? [etag version-id marker-id]))
+                   (not= "null" version-id)
+                   (not= version-id marker-id))
+            (do
+              (swap! recorded assoc :if-match-marker
+                     {:etag etag :version-id version-id :sha256 sha256 :marker-id marker-id})
+              (assoc op :type :ok))
+            (assoc op :type :fail :error :invalid-marker-fixture)))
+        (catch Exception e
+          (handle-read-err op e)))
+
+      :verify-if-match-marker
+      (let [op (assoc op :node (:node this))]
+        (if-let [{:keys [etag version-id sha256 marker-id]} (:if-match-marker @recorded)]
+          (try
+            (let [reply (try
+                          (s3/put-object! conn bucket marker-fixture-key "unexpected replacement"
+                                          :if-match (str "\"" etag "\""))
+                          {:status 200}
+                          (catch Exception e
+                            (select-keys (s3/classify-exception e) [:status :code])))
+                  {:keys [versions delete-markers]}
+                  (s3/list-versions! conn bucket :prefix marker-fixture-key)
+                  retained (s3/get-object! conn bucket marker-fixture-key :version-id version-id)
+                  evidence {:reply reply
+                            :versions (mapv (juxt :version-id :latest?) versions)
+                            :markers (mapv (juxt :version-id :latest?) delete-markers)
+                            :sha256 (:sha256 retained)}]
+              (if (and (= {:status 404 :code "NoSuchKey"} reply)
+                       (= [[version-id false]] (:versions evidence))
+                       (= [[marker-id true]] (:markers evidence))
+                       (= sha256 (:sha256 evidence)))
+                (assoc op :type :ok :value evidence)
+                (assoc op :type :fail :error evidence)))
+            (catch Exception e
+              (handle-read-err op e)))
+          (assoc op :type :fail :error :missing-marker-fixture)))
+
+      :seed-large-range-versions
+      (try
+        (let [versions (mapv (fn [seed]
+                               (let [payload (s3/deterministic-payload-bytes seed range-fixture-size)
+                                     end (+ range-start range-length)
+                                     slice (java.util.Arrays/copyOfRange payload (int range-start) (int end))
+                                     {:keys [version-id]} (s3/put-object! conn bucket range-fixture-key payload)]
+                                 {:version-id version-id :sha256 (s3/sha256-hex slice)}))
+                             [1 2])
+              ids (map :version-id versions)]
+          (if (and (every? #(and (not (str/blank? %)) (not= "null" %)) ids)
+                   (= 2 (count (set ids))))
+            (do (swap! recorded assoc :large-range-versions versions)
+                (assoc op :type :ok :value versions))
+            (assoc op :type :fail :error :invalid-large-range-versions)))
+        (catch Exception e
+          (handle-read-err op e)))
+
+      :verify-large-range-versions
+      (let [op (assoc op :node (:node this))
+            end (dec (+ range-start range-length))]
+        (if-let [versions (:large-range-versions @recorded)]
+          (try
+            (let [errors (vec
+                          (for [{:keys [version-id] :as version} (concat versions versions)
+                                :let [expected (assoc version :status 206 :length range-length :content-length range-length
+                                                      :content-range (format "bytes %d-%d/%d" range-start end range-fixture-size))
+                                      actual (s3/get-object-range! conn bucket range-fixture-key range-start end :version-id version-id)
+                                      observed (select-keys actual (keys expected))]
+                                :when (not= expected observed)]
+                            {:expected expected :observed observed}))]
+              (if (seq errors)
+                (assoc op :type :fail :error errors)
+                (assoc op :type :ok)))
+            (catch Exception e
+              (handle-read-err op e)))
+          (assoc op :type :fail :error :missing-large-range-versions)))
+
       :put-version
       (let [{:keys [key body]} (:value op)]
         (try
@@ -456,24 +557,102 @@
                          {:type :invoke :f :delete-version
                           :value {:key (:key sample) :version-id (:version-id sample)}}))]
     {:client (VersionedClient. nil (:bucket opts) recorded)
+     :warmup-generator (gen/phases (gen/once {:type :invoke :f :seed-if-match-marker})
+                                   (gen/once {:type :invoke :f :seed-large-range-versions}))
      :generator (gen/mix [put-gen put-gen put-gen get-gen del-gen hard-del-gen])
-     :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))]
+     :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))
+                               (gen/each-node (gen/once {:type :invoke :f :verify-if-match-marker}))
+                               (gen/each-node (gen/once {:type :invoke :f :verify-large-range-versions}))]
                               (map (fn [i]
                                      (gen/each-node
                                       (gen/once {:type :invoke
                                                  :f :final-get-current
                                                  :value {:key (str "ver-" i)}})))
                                    (range key-count)))
-     :checker (rcheck/versioned-checker)}))
+     :checker (checker/compose
+               {:versioned (rcheck/versioned-checker)
+                :large-range-versions (rcheck/large-range-versions-checker)
+                :if-match-marker (rcheck/if-match-marker-checker)})}))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
 ;; ---------------------------------------------------------------------------
 
-(defrecord MultipartClient [conn bucket]
+(defn- multipart-http-counts!
+  [test peer]
+  (let [timeout-ms (:request-timeout-ms test 5000)
+        http (admin/make-http-client timeout-ms)]
+    (try
+      (let [response (admin/admin-request!
+                      {:http http :endpoint (topo/endpoint-url peer (:s3-port test))
+                       :access-key (:access-key test) :secret-key (:secret-key test)
+                       :path "/rustfs/admin/v3/realtime?n=1&types=512" :timeout-ms timeout-ms})
+            doc (admin/response-json response)
+            rows (get-in doc ["aggregated" "http" "requests"])]
+        (when-not (and (= [] (get doc "errors")) (vector? rows))
+          (throw (ex-info "Multipart coordinator omitted HTTP metrics" {:peer peer :status (:status response)})))
+        (mapv (fn [operation]
+                (reduce + 0 (for [row rows
+                                  :when (= ["POST" "2xx" operation]
+                                           (mapv row ["method" "outcome" "operation"]))]
+                              (get row "total"))))
+              ["s3:CompleteMultipartUpload" "unknown"]))
+      (finally (admin/close-http-client! http)))))
+
+(defn- verify-http10-etag!
+  [conn bucket test node]
+  (let [nodes (vec (distinct (:nodes test)))
+        index (.indexOf ^java.util.List nodes node)
+        _ (when (neg? index)
+            (throw (ex-info "HTTP/1.0 ETag probe coordinator is outside its topology" {:node node})))
+        peer (nth nodes (mod (inc index) (count nodes)))
+        key (str "http1-etag-" (random-uuid))
+        body (.getBytes "rustfs HTTP/1.0 UploadPart ETag" java.nio.charset.StandardCharsets/UTF_8)
+        peer-conn (make-node-client test peer)]
+    (try
+      (let [upload-id (s3/create-multipart! peer-conn bucket key)
+            completed? (volatile! false)
+            failure (volatile! nil)]
+        (try
+          (let [part (s3/upload-part-http10! {:endpoint (topo/endpoint-url node (:s3-port test))
+                                             :access-key (:access-key test)
+                                             :secret-key (:secret-key test)
+                                             :timeout-ms (:request-timeout-ms test 5000)
+                                             :bucket bucket :key key :upload-id upload-id :body body})]
+            (let [checking? (:verify-multipart-http-metrics test)
+                  before (when checking? (multipart-http-counts! test peer))]
+              (s3/complete-multipart! peer-conn bucket key upload-id [part])
+              (vreset! completed? true)
+              (when checking?
+                (let [after (multipart-http-counts! test peer)
+                      [complete unknown] (mapv - after before)]
+                  (when-not (and (== 1 complete) (zero? unknown))
+                    (throw (ex-info "Multipart coordinator misattributed the successful completion"
+                                    {:peer peer :before before :after after}))))))
+            (let [{:keys [status sha256]} (s3/get-object! conn bucket key)]
+              (when-not (and (= 200 status) (= (s3/sha256-hex body) sha256))
+                (throw (ex-info "Completed HTTP/1.0 multipart probe has unexpected content"
+                                {:status status :sha256 sha256})))
+              {:peer peer :sha256 sha256}))
+          (catch Throwable e
+            (vreset! failure e)
+            (throw e))
+          (finally
+            (try
+              (if @completed?
+                (s3/delete-object! peer-conn bucket key)
+                (s3/abort-multipart! peer-conn bucket key upload-id))
+              (catch Throwable cleanup
+                (if-let [^Throwable primary @failure]
+                  (when-not (identical? primary cleanup)
+                    (.addSuppressed primary cleanup))
+                  (throw cleanup)))))))
+      (finally (s3/close-client! peer-conn)))))
+
+(defrecord MultipartClient [conn bucket node]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -482,8 +661,17 @@
         (s3/verify-upload-part-checksum! c bucket "multipart-checksum-probe")
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [_ test op]
     (case (:f op)
+      :verify-http1-etag
+      (try
+        (assoc op :type :ok :value (assoc (verify-http10-etag! conn bucket test node) :node node))
+        (catch Exception e
+          (let [suppressed (seq (.getSuppressed e))]
+            (assoc op :type :fail
+                   :value (cond-> {:node node :message (ex-message e) :detail (ex-data e)}
+                            suppressed (assoc :suppressed-errors (mapv ex-message suppressed)))))))
+
       :complete-multipart
       (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
             p1 (s3/multipart-part-bytes seed 1 part1-size)
@@ -550,7 +738,11 @@
 
 (defn multipart-workload
   [opts]
-  (let [key-count (:key-count opts 3)
+  (let [verify-etag? (or (:verify-http1-etag opts) (:verify-multipart-http-metrics opts))
+        nodes (:nodes opts)
+        _ (when (and verify-etag? (< (count (distinct nodes)) 2))
+            (throw (ex-info "The HTTP/1.0 ETag multipart probe requires at least two nodes" {})))
+        key-count (:key-count opts 3)
         seq-id (atom 0)
         ;; S3 and RustFS require every non-final part to be at least 5 MiB.
         ;; The part body is rebuilt from `seed` in the client so the history
@@ -580,10 +772,16 @@
                          (gen/each-node
                           (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
                        (range key-count))]
-    {:client (MultipartClient. nil (:bucket opts))
+    {:client (MultipartClient. nil (:bucket opts) nil)
      :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
-     :final-generator final-gen
-     :checker (rcheck/multipart-checker)}))
+     :final-generator (if verify-etag?
+                        (gen/phases final-gen
+                                    (gen/each-node (gen/once {:type :invoke :f :verify-http1-etag})))
+                        final-gen)
+     :checker (if verify-etag?
+                (checker/compose {:multipart (rcheck/multipart-checker)
+                                  :http1-etag (rcheck/multipart-http10-etag-checker nodes)})
+                (rcheck/multipart-checker))}))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload
@@ -592,7 +790,7 @@
 (defrecord ListClient [conn bucket]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node (topo/node-name node)))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -600,7 +798,7 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [{:keys [node]} _test op]
     (case (:f op)
       :put
       (let [{:keys [key body]} (:value op)]
@@ -626,11 +824,12 @@
           (handle-read-err op e)))
 
       :final-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value items))
-        (catch Throwable e
-          (handle-read-err op e)))))
+      (let [op (assoc op :node node)]
+        (try
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value items))
+          (catch Throwable e
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -655,7 +854,11 @@
         mid-list-gen (fn [_ _] {:type :invoke :f :mid-list})]
     {:client (ListClient. nil (:bucket opts))
      :generator (gen/mix [put-gen put-gen put-gen del-gen mid-list-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :final-list}))
+     ;; One worker per reachable node. With fewer workers than nodes, finish
+     ;; and report missing coverage instead of waiting for an unbound node.
+     :final-generator (gen/on-threads
+                       #(and (integer? %) (< % (count (:nodes opts))))
+                       (gen/each-thread (gen/once {:type :invoke :f :final-list})))
      :checker (rcheck/list-consistency-checker)}))
 
 (def core-workloads
@@ -668,8 +871,6 @@
 (def storage-workloads stwork/storage-workloads)
 
 (def enterprise-workloads ework/enterprise-workloads)
-
-(def unimplemented-enterprise-stubs ework/unimplemented-enterprise-stubs)
 
 (def identity-and-encryption-workloads
   {:encrypted-version-history (partial enc/workload false)
@@ -693,10 +894,24 @@
 
 (def advanced-workloads awork/advanced-workloads)
 
+(def ephyra-workloads ephyra-work/ephyra-workloads)
+
 (def workloads
   (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
-         identity-and-encryption-workloads))
+         identity-and-encryption-workloads ephyra-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload
-   :degraded-put-register degraded-put-register-workload})
+  {:expired-retention-chaos rdm/expired-retention-chaos-workload
+   :availability availability/workload
+   :expansion-gate expansion/workload
+   :scanner-hot-observation hot/workload
+   :sse-s3-without-kms-default (partial enc/workload false)
+   :degraded-put-register degraded-put-register-workload
+   :delete-marker-recovery delete-markers/workload
+   :unmounted-drive-restart unmounted-drive/workload
+   :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+   :replacement-timeout replacement-timeout/workload
+   :replacement-delete-remnant replacement-timeout/workload
+   :partition-delete-storm expansion/partition-delete-storm-workload
+   :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
+   :http1-expect-continue expansion/http1-expect-continue-workload})

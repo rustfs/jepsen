@@ -83,3 +83,23 @@
     (is (= :unknown (verdict true (concat [barrier] prefix finals) fault-test)))
     (is (= :unknown (verdict true (concat prefix finals [barrier]) fault-test)))
     (is (= :unknown (verdict true (concat prefix [(assoc barrier :exception {:cause "timed out"})] finals) fault-test)))))
+
+(deftest sse-s3-versions-require-confirmed-missing-default-and-never-name-a-kms-key
+  (let [test (assoc opts :workload :sse-s3-without-kms-default :kms-key-id nil)
+        probe (fn [node] [{:type :invoke :f :kms-default-probe :value {:key "k"}}
+                          {:type :ok :f :kms-default-probe :value {:key "k" :node node}}])
+        probes (mapcat probe (:nodes test))
+        versions (map (fn [op]
+                        (if (and (= :ok (:type op)) (get-in op [:value :encryption]))
+                          (update op :value assoc :kms-key-id nil :encryption "AES256")
+                          op))
+                      (concat (put-pair :old) (put-pair :new) (read-pair :kms-load-get "n2" :old :full) finals))
+        history (concat probes versions)]
+    (is (true? (verdict false history test)))
+    (is (= :unknown (verdict false (concat (probe "n1") versions) test)))
+    (is (false? (verdict false (map #(if (and (= :kms-default-probe (:f %)) (= :ok (:type %)))
+                                       (assoc % :type :fail :error :unexpected-kms-write) %) history) test)))
+    (is (false? (verdict false (map #(if (and (= :kms-put (:f %)) (= :ok (:type %)))
+                                       (assoc % :type :fail :error [:not-found 404 "KMS.NotFoundException"]) %) history) test)))
+    (is (false? (verdict false (map #(if (and (= :kms-final-get (:f %)) (= :ok (:type %)))
+                                       (assoc-in % [:value :kms-key-id] "unexpected") %) history) test)))))

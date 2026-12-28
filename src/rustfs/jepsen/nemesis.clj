@@ -34,7 +34,9 @@
             [jepsen.nemesis.combined :as nc]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.db :as rdb]
-            [rustfs.jepsen.topology :as topo]))
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.topology :as topo])
+  (:import [java.io IOException]))
 
 (def supported-faults
   #{:partition
@@ -590,6 +592,40 @@
 ;; 5. Simultaneous Full-Cluster Crash / Power-Loss Nemesis (`:crash-all`)
 ;; ---------------------------------------------------------------------------
 
+(defn- probe-restarted-node!
+  [test node http started-at]
+  (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
+        client (s3/make-client {:endpoint endpoint
+                                :access-key (:access-key test)
+                                :secret-key (:secret-key test)
+                                :timeout-ms 2000})
+        budget-ms (* 1000 (:ready-timeout-sec test 60))
+        elapsed-ms #(quot (- (System/nanoTime) started-at) 1000000)]
+    (try
+      (loop [status nil]
+        (let [remaining-ms (- budget-ms (elapsed-ms))]
+          (if (pos? remaining-ms)
+            (let [status (try
+                           (:status (admin/admin-request! {:http http :endpoint endpoint
+                                                           :path "/health/ready"
+                                                           :timeout-ms (min remaining-ms 2000)}))
+                           (catch IOException _ :unreachable))]
+              (if (= 200 status)
+                (let [sample {:ready-ms (elapsed-ms)}]
+                  ;; Use a fresh path-style SDK client with retries disabled, and retain
+                  ;; the first signed LIST outcome even if subsequent workload traffic succeeds.
+                  (try
+                    (s3/list-objects! client (:bucket test) :prefix "h2-stream-")
+                    (assoc sample :list :ok)
+                    (catch Exception e
+                      (assoc sample :list :failed
+                             :error (select-keys (s3/classify-exception e) [:class :status :code])))))
+                (do
+                  (Thread/sleep (max 0 (min 250 (- budget-ms (elapsed-ms)))))
+                  (recur status))))
+            {:ready-status status :timed-out? true})))
+      (finally (s3/close-client! client)))))
+
 (defn crash-all-nemesis
   "Simultaneously SIGKILLs every active RustFS node in parallel to simulate total
   datacenter power loss, then restarts all active nodes to test fsync durability
@@ -611,9 +647,20 @@
             (assoc op :value res))
 
           :restart-all
-          (let [res (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))]
+          (let [res (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))
+                restarted (assoc op :value res)]
             (info "Restarted all active nodes after power loss" nodes)
-            (assoc op :value res)))))
+            (if (and (= :slow-lock-rpc-h2-chaos (:workload test))
+                     ;; Client-facing network faults can mask the readiness response.
+                     (= #{:crash-all} (set (:faults test)))
+                     (every? #{:started} (vals res)))
+              (let [started-at (System/nanoTime)
+                    http (admin/make-http-client 2000)]
+                (try
+                  (assoc restarted :node-readiness
+                         (c/on-nodes test nodes (fn [t n] (probe-restarted-node! t n http started-at))))
+                  (finally (admin/close-http-client! http))))
+              restarted)))))
 
     (teardown! [_ test]
       (try
@@ -1255,9 +1302,6 @@
         script (str "set -e; "
                     "if [ ! -d \"" dir "\" ]; then echo 'SKIPPED|missing-bucket-dir'; exit 0; fi; "
                     "target=$(find \"" dir "\" -type f -name 'part.1' -path '*/" target-prefix "*' 2>/dev/null | sort | head -n 1); "
-                    "if [ -z \"$target\" ]; then "
-                    "  target=$(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort | head -n 1); "
-                    "fi; "
                     "if [ -z \"$target\" ]; then echo 'SKIPPED|no-target-part1'; exit 0; fi; "
                     "tsz=$(stat -c '%s' \"$target\"); "
                     "donor=''; "
@@ -1266,19 +1310,14 @@
                     "    donor=\"$cand\"; break; "
                     "  fi; "
                     "done; "
-                    "if [ -z \"$donor\" ]; then "
-                    "  for cand in $(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort); do "
-                    "    if [ \"$cand\" != \"$target\" ] && [ \"$(stat -c '%s' \"$cand\")\" = \"$tsz\" ]; then "
-                    "      donor=\"$cand\"; break; "
-                    "    fi; "
-                    "  done; "
-                    "fi; "
                     "if [ -z \"$donor\" ]; then echo 'SKIPPED|no-equal-length-donor-part1'; exit 0; fi; "
                     "tsha=$(sha256sum \"$target\" 2>/dev/null | awk '{print $1}'); "
                     "dsha=$(sha256sum \"$donor\" 2>/dev/null | awk '{print $1}'); "
+                    "if [ -z \"$tsha\" ] || [ -z \"$dsha\" ] || [ \"$tsha\" = \"$dsha\" ]; then echo 'SKIPPED|unproven-substitution'; exit 0; fi; "
                     "mkdir -p \"" donor-backup-dir "\"; "
                     "cp -f \"$target\" \"" backup-file "\"; "
-                    "cat \"$donor\" > \"$target\"; "
+                    "if ! cat \"$donor\" > \"$target\" || ! cmp -s \"$donor\" \"$target\"; then "
+                    "cat \"" backup-file "\" > \"$target\"; echo 'SKIPPED|swap-write-failed'; exit 0; fi; "
                     "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz|$tsha|$dsha\"")
         res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
         raw (str/trim (str (get res node "SKIPPED|no-output")))

@@ -62,3 +62,14 @@ Docker containers share the host Linux kernel clock (`CAP_SYS_TIME` in one conta
 The register workload first runs a successful conditional create, an S3 conflict on the same object, and a successful ETag replacement. Its concurrent phase uses recent observations as CAS candidates. Knossos checks each object separately, with a five-second search budget per key. A timed-out key leaves the register result inconclusive unless another key proves a violation.
 
 Client traffic and faults use separate time limits. A future fault therefore leaves busy clients eligible to continue in their configured window. Restarts during a fault window start the process and return control to the nemesis. The recovery phase removes the remaining faults and then verifies that the S3 API responds on every node before final verification.
+
+## Restart with one unmounted drive
+
+Run the explicit `unmounted-drive-restart` workload on a dedicated Linux `3x2` fixture. Its SSH user needs passwordless sudo and mount privileges. For container targets, give the three SSH nodes `CAP_SYS_ADMIN`. The workload requires unused `/var/lib/rustfs/data1` and `data2` mount points and creates its own temporary filesystems. Supply a candidate Linux binary.
+
+```sh
+lein run test --workload unmounted-drive-restart --topology 3x2 --pools 1 \
+  --faults none --local-binary /path/to/rustfs --username jepsen --ready-timeout-sec 160
+```
+
+The 160-second readiness budget lets the affected node complete the 120-second RustFS peer-readmission window. The test starts with both drives mounted on each node, then restarts one node with `data1` unmounted and its writable backing directory visible. It checks acknowledged object bytes through that node and a peer, confirms that the fallback directory is still empty, and restores the original mount. After the second restart, every node must return both acknowledged payloads and the original drive format must match.
