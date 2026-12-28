@@ -7,6 +7,8 @@
             [jepsen.checker.timeline :as timeline]
             [jepsen.cli :as jcli]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as core-checker]
@@ -1165,8 +1167,8 @@
 
 (deftest scanner-usage-convergence-cli-incarnation-flag-test
   (testing "CLI --allow-unincarnated-account-info is default-off and propagates through rustfs-test and all-tests"
-    (with-redefs [timeline/html (fn [& _] checker/unbridled-optimism)
-                  checker/perf (fn [& _] checker/unbridled-optimism)]
+    (with-redefs [timeline/html (fn [& _] (checker/unbridled-optimism))
+                  checker/perf (fn [& _] (checker/unbridled-optimism))]
       (let [single-cmd (get (jcli/single-test-cmd {:test-fn core/rustfs-test :opt-spec core/cli-opts}) "test")
             all-cmd (get (jcli/test-all-cmd {:tests-fn core/all-tests :opt-spec core/cli-opts}) "test-all")
             parse-cmd (fn [{:keys [opt-spec opt-fn]} args]
@@ -1275,3 +1277,121 @@
       (let [no-du-res (run-workload-chk compat-test no-du-inc-verify)]
         (is (= :unknown (:valid? no-du-res)) (pr-str no-du-res))
         (is (some #{:quiet-verify-data-usage-incarnation} (:missing-evidence no-du-res))))))))
+
+(defn- usage-sample [state]
+  (let [row {"name" "fixture" "initial_scan" false "usage_value_state" "certified"
+             "usage_updated_at" 1000 "objects" 2 "size" 20 "bucket_incarnation" "inc"}
+        measured {"objects_count" 2 "size" 20 "usage_value_state" "certified"
+                  "usage_certification" {"epoch" 1 "cycle" 2} "bucket_incarnation" "inc"}
+        obs {"objects" 1 "size" 10 "completed_at" 990}
+        estimate? (= :observed state)
+        cert? (= :certified state)
+        acct (if cert? row
+                 (cond-> {"name" "fixture" "initial_scan" true}
+                   estimate? (assoc "observed_usage" obs)))]
+    {:type :ok :process 0 :f :scanner-usage-poll
+     :value {:bucket "fixture" :data-usage-status 200 :account-info-status 200 :server-info-status 200
+             :account-buckets [acct] :account-bucket acct
+             :data-usage {:buckets-usage (if cert? {"fixture" measured} {})
+                          :observed-buckets (if estimate? {"fixture" obs} {})
+                          :usage-snapshot-converged cert?}
+             :server-info (if cert?
+                            {:objects {"count" 2} :usage {"size" 20}}
+                            {:objects {"error" "data usage snapshot unavailable"}
+                             :usage {"error" "data usage snapshot unavailable"}})}}))
+
+(defn- usage-final []
+  {:type :ok :process 0 :f :scanner-usage-verify
+   :value (merge (:value (usage-sample :certified))
+                 {:usage-state :certified
+                  :expected-objects 2 :expected-bytes 20 :observed-objects 2 :observed-bytes 20
+                  :data-usage-total-objects 2 :data-usage-total-bytes 20
+                  :certified-at-ms 1000 :bucket-incarnation "inc"
+                  :bucket-failure-debt 0 :readonly-tmp-restore-ok? true :legacy-floor-self-healed? true
+                  :ilm-decrement-reflected? true :certified-bucket-quota-503s 0})})
+
+(defn- check-usage [opts history]
+  (checker/check (sc/scanner-usage-convergence-checker)
+                 (merge {:bucket "fixture"} opts) (mk-history history) {}))
+
+(deftest usage-polls-use-real-time-order
+  (let [start {:type :invoke :process 1 :f :scanner-usage-poll}
+        fresh (usage-sample :certified)
+        old (assoc (usage-sample :initial) :process 1)
+        restart {:process :nemesis :type :info :f :restart-all}
+        check #(check-usage {} (conj % (usage-final)))]
+    (testing "an overlapping older reply can arrive last without proving a regression"
+      (is (true? (:valid? (check [start (assoc start :process 0) fresh old]))))
+      (is (false? (:valid? (check [fresh start fresh old]))))
+      (is (false? (:valid? (check [start fresh old start old])))))
+    (testing "a poll spanning a reset proves neither pre-reset nor recovery coverage"
+      (let [spanning [start restart (assoc fresh :process 1)]
+            res (check spanning)]
+        (is (= :unknown (:valid? res)))
+        (is (= #{:pre-reset-triad-usage-poll :post-reset-triad-usage-poll :measured-triad-usage-poll}
+               (set (:missing-evidence res))))
+        (is (= :unknown (:valid? (check (into [fresh] spanning)))))
+        (is (true? (:valid? (check [fresh restart start (assoc fresh :process 1)]))))))))
+
+(deftest usage-append-only-requires-live-projection-and-independent-inventory
+  (let [put #(hash-map :process 1 :type :ok :f :scanner-put :value {:key %})
+        final (update (usage-final) :value
+                      #(-> % (assoc :listed-keys ["k1" "k2"])
+                           (dissoc :ilm-decrement-reflected? :certified-bucket-quota-503s)))
+        obs (usage-sample :observed)
+        cert (usage-sample :certified)
+        run (fn [poll end]
+              (check-usage {:scanner-append-only? true} [(put "k1") poll (put "k2") cert end]))
+        good (run obs final)]
+    (is (true? (:valid? good)) (pr-str good))
+    (is (= 1 (get-in good [:poll-counts :live-observed])))
+    (is (= :unknown (:valid? (run cert final))) "a certified-only history never exercises #10810")
+    (let [path [:value :data-usage :observed-buckets "fixture"]]
+      (is (= :unknown (:valid? (run (assoc-in obs (conj path "objects") 2) final)))
+          "a publication race cannot satisfy the matched estimate requirement")
+      (is (true? (:valid? (run (assoc-in obs (conj path "completed_at")
+                                         {"secs_since_epoch" 0 "nanos_since_epoch" 990000000}) final)))))
+    (is (= :unknown (:valid? (run obs (update final :value dissoc :listed-keys)))))
+    (is (false? (:valid? (run obs (assoc-in final [:value :listed-keys] ["k1" "other"])))))
+    (is (false? (:valid? (run obs (assoc-in final [:value :listed-keys] ["k1" "k1"])))))
+    (let [progress {"name" "fixture" "initial_scan" true
+                    "scan_progress" {"stage" "completed" "objects" 1 "size" 10 "updated_at" 990}}
+          broken (update obs :value assoc :account-bucket progress :account-buckets [progress])
+          res (run broken final)]
+      (is (false? (:valid? res)))
+      (is (some #(= :missing-account-observed-usage (:type %)) (:errors res))))
+    (is (= :unknown (:valid? (check-usage {:scanner-append-only? true}
+                                          [obs (put "k1") (put "k2") cert final]))))
+    (is (false? (:valid? (check-usage {:scanner-append-only? true}
+                                       [(put "k1") obs (put "k2") {:f :scanner-delete :type :ok :process 1}
+                                        cert final]))))))
+
+(deftest scanner-usage-cli-schedules-samples-outside-the-nemesis
+  (let [cmd (get (jcli/single-test-cmd {:test-fn core/rustfs-test :opt-spec core/cli-opts}) "test")]
+    (doseq [faults [nil "none" "kill" "crash-all"]
+            append-only? [false true]]
+      (let [args (cond-> ["-w" "scanner-usage-convergence" "--topology" "4x4"
+                          "--bucket" "fixture" "--time-limit" "15" "--scanner-usage-wait-sec" "5"]
+                   faults (into ["--faults" faults])
+                   append-only? (conj "--scanner-append-only"))
+            parsed (tools-cli/parse-opts args (:opt-spec cmd))
+            {:keys [options errors]} ((or (:opt-fn cmd) identity) parsed)
+            test (core/rustfs-test (assoc options :concurrency 4))
+            events (vec (gtest/perfect* test (gen/context test) (:generator test)))
+            invocations (filter #(= :invoke (:type %)) events)
+            positions (fn [fs] (keep-indexed #(when (fs (:f %2)) %1) events))
+            resets (positions #{:kill :start :crash-all :restart-all})
+            polls (positions #{:scanner-usage-poll})
+            fence (last (positions #{:scanner-usage-fence}))
+            keys (map #(get-in % [:value :key]) (filter #(= :scanner-put (:f %)) invocations))]
+        (is (empty? errors) (pr-str errors))
+        (is (= append-only? (:scanner-append-only? test)))
+        (is (= 5 (:scanner-usage-wait-sec test)))
+        (is (< (first polls) fence (last polls) (first (positions #{:scanner-usage-verify}))))
+        (when-not (= "none" faults)
+          (is (seq resets))
+          (is (< (first polls) (first resets) (last resets) fence)))
+        (when append-only?
+          (is (empty? (positions #{:scanner-delete})))
+          (is (seq keys))
+          (is (= (count keys) (count (set keys)))))))))

@@ -314,12 +314,15 @@
                 (recur next-resp next-doc next-measured)
                 (recur cur-resp cur-doc cur-measured)))))))))
 
+(defn- usage-wait-sec [test]
+  (or (:scanner-usage-wait-sec test) (:usage-wait-sec test) 30))
+
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
   [http test endpoint bucket fence]
   (let [live? (boolean (seq (:nodes test)))
         deadline (+ (System/currentTimeMillis)
-                    (* 1000 (long (if live? (:usage-wait-sec test 30) 0))))]
+                    (* 1000 (long (if live? (usage-wait-sec test) 0))))]
     (loop []
       (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
             doc (admin/response-json resp)
@@ -484,7 +487,7 @@
                                                      domain))
             (case domain
               :scanner-usage-convergence
-              (do
+              (when-not (:scanner-append-only? test)
                 (try
                   (s3/put-bucket-lifecycle-rules! c bucket [{:id "s2-ilm-decrement" :prefix "usage/ilm-" :expire-days 1}])
                   (catch Throwable _))
@@ -720,10 +723,12 @@
               bucket-usage (when du-ok? (get-in document ["buckets_usage" bucket]))
               bucket-certified? (and du-ok?
                                      (= "certified" (get bucket-usage "usage_value_state")))
-              q-resp (probe-admin http test endpoint (admin/quota-stats-path bucket))
+              q-resp (when-not (:scanner-append-only? test)
+                       (probe-admin http test endpoint (admin/quota-stats-path bucket)))
               acct-buckets (when acct-ok? (vec (get acct-doc "buckets")))
               acct-bucket (some #(when (and (map? %) (= bucket (get % "name"))) %) acct-buckets)
               payload (cond-> {:bucket bucket
+                               :node node
                                :bucket-usage bucket-usage
                                :quota-status (:status q-resp)
                                :data-usage-status (:status resp)
@@ -879,7 +884,8 @@
                                        d)))
                                  scan-docs)
                            (first scan-docs))
-              ilm-doc (admin/response-json (probe-admin http test endpoint (:ilm-expiry-status admin/paths)))
+              ilm-doc (when-not (:scanner-append-only? test)
+                        (admin/response-json (probe-admin http test endpoint (:ilm-expiry-status admin/paths))))
               freshness (get-in scan-doc ["metrics" "usage_freshness"])
               dirty (get freshness "dirty_pending_buckets")
               save-res (get freshness "last_usage_save_result")
@@ -928,7 +934,7 @@
                                            (or ilm-seeded-key (seq deleted) (map? (get ilm-doc "lifecycle_expiry"))))
                                   (== (:observed-objects measured) (count visible)))
               ;; Also run a post-certification quota probe when measured is certified so quota-503-count is always populated
-              post-q-resp (when measured
+              post-q-resp (when (and measured (not (:scanner-append-only? test)))
                             (probe-admin http test endpoint (admin/quota-stats-path bucket)))
               eff-probes (+ (long (or quota-probes 0))
                             (if (and post-q-resp (number? (:status post-q-resp)) (pos? (:status post-q-resp))) 1 0))
@@ -942,6 +948,8 @@
                                 (dissoc measured :certified-at)
                                 quiet-triad)
                    (number? dirty) (assoc :bucket-failure-debt dirty)
+                   (and (:scanner-append-only? test) (some? visible))
+                   (assoc :listed-keys (mapv :key listed))
                    (number? expected-live) (assoc :expected-objects expected-live)
                    (non-neg-int-val? expected-bytes) (assoc :expected-bytes expected-bytes)
                    (non-neg-int-val? du-total-objs) (assoc :data-usage-total-objects du-total-objs)
@@ -1361,11 +1369,7 @@
             :RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED "true"
             :RUSTFS_ILM_DEBUG_DAY_SECS "10"}
    :generator gen-fn
-   :final-generator (if (= domain :scanner-usage-convergence)
-                      (gen/phases (gen/once {:type :invoke :f :scanner-usage-fence})
-                                  (gen/sleep (/ (:request-timeout-ms opts 5000) 1000.0))
-                                  (gen/once {:type :invoke :f final-f}))
-                      (gen/once {:type :invoke :f final-f}))
+   :final-generator (gen/once {:type :invoke :f final-f})
    :checker chk})
 
 (defn scanner-checkpoint-failover-workload
@@ -1381,9 +1385,34 @@
   (let [n (atom 0)
         put (fn [_ _] (let [i (swap! n inc)] {:type :invoke :f :scanner-put :value {:key (str "usage/p-" (mod i 4) "/k-" i)}}))
         del (fn [_ _] {:type :invoke :f :scanner-delete :value {:key (str "usage/p-0/k-" (max 1 @n))}})
-        poll (fn [_ _] {:type :invoke :f :scanner-usage-poll})]
-    (mk-scanner-workload :scanner-usage-convergence opts (gen/mix [put put del poll])
-                         :scanner-usage-verify (scheck/scanner-usage-convergence-checker))))
+        poll {:type :invoke :f :scanner-usage-poll}
+        ;; Start the first sweep under writes. A purely quiet warmup would
+        ;; pre-certify the bucket and skip the hot bootstrap case (#10810).
+        live (gen/cycle [(gen/once put) (gen/once put) (gen/once put) poll])
+        mixed (if (:scanner-append-only? opts)
+                live
+                (gen/mix [put put del (gen/repeat poll)]))
+        workload (mk-scanner-workload :scanner-usage-convergence opts mixed
+                                      :scanner-usage-verify (scheck/scanner-usage-convergence-checker))
+        wait-sec (usage-wait-sec opts)
+        pre-evidence (if (:scanner-append-only? opts) :target-observed? :target-evidenced?)
+        before (->> live
+                    (gen/delay (/ 1.0 (:rate opts 10)))
+                    (gen/time-limit wait-sec)
+                    (gen/until #(scheck/usage-poll-evidence? opts % pre-evidence)))
+        ;; The final nemesis restart is outside the timed workload. Keep the
+        ;; recovery samples in history, including failed or regressing polls.
+        after (->> (gen/repeat poll)
+                   (gen/delay 1)
+                   (gen/concurrency-limit 1)
+                   (gen/time-limit wait-sec)
+                   (gen/until #(scheck/usage-poll-evidence? opts % :measured-triad?)))]
+    (assoc workload
+           :warmup-generator before
+           :final-generator (gen/phases (gen/once {:type :invoke :f :scanner-usage-fence})
+                                        (gen/sleep (/ (:request-timeout-ms opts 5000) 1000.0))
+                                        after
+                                        (:final-generator workload)))))
 
 (defn scanner-mrf-discharge-workload
   [opts]

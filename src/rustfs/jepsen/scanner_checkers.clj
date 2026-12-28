@@ -43,8 +43,9 @@
 (defn- last-verification [history f]
   (last (filter #(and (= f (:f %)) (#{:ok :fail :info} (:type %))) history)))
 
-(defn- verdict [f op evidence errors]
-  (let [missing (into [] (remove #(contains? evidence %)) (required-evidence f))]
+(defn- verdict [f op evidence errors & [not-applicable]]
+  (let [missing (into [] (remove #(or (contains? evidence %) (contains? not-applicable %)))
+                      (required-evidence f))]
     {:valid? (cond
                (seq errors) false
                (or (not= :ok (:type op)) (:admin-unavailable? (:value op)) (seq missing)) :unknown
@@ -187,13 +188,25 @@
        (non-neg-int? (map-field row "size" :size))
        (valid-row-cert-or-timestamp? row)))
 
+(defn- timestamp->ms
+  [ts]
+  (cond
+    (non-neg-int? ts) (long ts)
+    (and (map? ts)
+         (non-neg-int? (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch))
+         (let [nanos (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)]
+           (and (non-neg-int? nanos) (< nanos 1000000000))))
+    (+ (* (long (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch)) 1000)
+       (quot (long (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)) 1000000))
+    :else nil))
+
 (defn- verified-observed-row?
   [row]
   (and (map? row)
        (explicit-converged-ok? row)
        (non-neg-int? (map-field row "objects" :objects "objects_count" :objects_count :objects-count))
        (non-neg-int? (map-field row "size" :size))
-       (valid-timestamp? (map-field row "completed_at" :completed_at :completed-at))))
+       (pos? (or (timestamp->ms (map-field row "completed_at" :completed_at :completed-at)) 0))))
 
 (defn- acct-cert-or-timestamp?
   [row]
@@ -226,21 +239,13 @@
        (non-neg-int? (map-field row "size" :size))
        (acct-cert-or-timestamp? row)))
 
-(defn- acct-observed-row?
-  [acct-bucket]
-  (when (map? acct-bucket)
-    (let [obs (map-field-entry acct-bucket "observed_usage" :observed_usage :observed-usage)
-          sp (map-field acct-bucket "scan_progress" :scan_progress :scan-progress)]
-      (if (not= ::not-found obs)
-        (verified-observed-row? obs)
-        (and (map? sp)
-             (= "completed" (some-> (map-field sp "stage" :stage) key-name-str str/lower-case))
-             (explicit-converged-ok? sp)
-             (non-neg-int? (map-field sp "objects" :objects "objects_count" :objects_count :objects-count))
-             (non-neg-int? (map-field sp "size" :size))
-             (valid-timestamp? (map-field sp
-                                          "completed_at" :completed_at :completed-at
-                                          "updated_at" :updated_at :updated-at)))))))
+(defn- observation
+  "Normalize DataUsageInfo SystemTime and AccountInfo Unix milliseconds."
+  [row]
+  (when (verified-observed-row? row)
+    [(bigint (map-field row "objects" :objects "objects_count" :objects_count :objects-count))
+     (bigint (map-field row "size" :size))
+     (timestamp->ms (map-field row "completed_at" :completed_at :completed-at))]))
 
 (defn- unwrap-server-info
   [v]
@@ -344,8 +349,8 @@
   (let [{:keys [du-ok? acct-ok? info-ok? triad-ok? du buckets-usage observed-buckets
                 initial-scan-progress unmeasured-buckets acct-bucket-map]}
         (poll-endpoint-status v)
-        target-bucket (or (some-> (map-field v :bucket "bucket") key-name-str)
-                          (some-> (:bucket test) key-name-str)
+        target-bucket (or (some-> (:bucket test) key-name-str)
+                          (some-> (map-field v :bucket "bucket") key-name-str)
                           (some-> (map-field (:account-bucket v) "name" :name) key-name-str)
                           (when (= 1 (count acct-bucket-map)) (first (keys acct-bucket-map)))
                           (when (= 1 (count buckets-usage)) (first (keys buckets-usage))))
@@ -370,16 +375,20 @@
                                              (map-field-entry acct-row "initial_scan" :initial_scan :initial-scan)
                                              ::not-found)
                            du-cert? (when du-ok? (boolean (du-certified-row? du-row)))
-                           du-obs? (when du-ok? (boolean (verified-observed-row? du-obs-row)))
+                           du-obs (observation du-obs-row)
                            acct-cert? (when acct-ok? (boolean (acct-certified-row? acct-row)))
-                           acct-obs? (when acct-ok? (boolean (acct-observed-row? acct-row)))]
+                           ;; A completed scan_progress can reset on the next
+                           ;; sweep. Only observed_usage proves retention.
+                           acct-obs (observation (map-field acct-row "observed_usage" :observed_usage :observed-usage))]
                        [b {:du-certified? du-cert?
-                           :du-observed? du-obs?
+                           :du-observed? (some? du-obs)
+                           :same-observation? (and (some? du-obs) (= du-obs acct-obs))
                            :du-incarnation (or (row-incarnation du-row)
                                                (row-incarnation du-obs-row)
                                                (when (= b target-bucket) target-inc))
                            :acct-certified? acct-cert?
-                           :acct-observed? acct-obs?
+                           :acct-observed? (some? acct-obs)
+                           :acct-present? (map? acct-row)
                            :acct-initial-scan acct-init-entry
                            :acct-incarnation (or (row-incarnation acct-row)
                                                  (when (= b target-bucket) target-inc))}])))
@@ -408,6 +417,7 @@
                                (if target-bucket
                                  (boolean (some-> (get bucket-views target-bucket) bucket-view-evidenced?))
                                  (boolean (some bucket-view-evidenced? (vals bucket-views)))))
+        target (get bucket-views target-bucket)
         ;; Strict /rustfs/admin/v3/info only serves certified/carried totals once
         ;; BOTH datausageinfo and accountinfo independently certify/carry every
         ;; visible bucket and no uncertified observation projection or incomplete
@@ -428,30 +438,47 @@
      :info-ok? info-ok?
      :triad-ok? triad-ok?
      :target-evidenced? (boolean target-evidenced?)
+     :target-observed? (and target-evidenced? (:same-observation? target))
+     ;; The client reads DataUsageInfo before AccountInfo. On this workload
+     ;; there is no bucket recreation. A later account row may already be
+     ;; certified, but must not revert to progress alone after an observation.
+     :missing-projection? (and (:scanner-append-only? test)
+                               (:du-observed? target) acct-ok?
+                               (:acct-present? target)
+                               (not (:acct-observed? target))
+                               (not (:acct-certified? target)))
      :measured-triad? (boolean measured-triad?)
      :bucket-views bucket-views
      :complete-coverage? (boolean complete-certified-coverage?)
      :info-unavailable? (and info-ok? (info-usage-unavailable? v))}))
 
+(defn usage-poll-evidence?
+  "Stop bounded sampling only when the same evidence the checker needs is present."
+  [test op evidence]
+  (and (= :scanner-usage-poll (:f op))
+       (= :ok (:type op))
+       (get (poll-triad-view (:value op) test) evidence)))
+
 (defn- update-surface-state
-  [prev surface cert-now? obs-now? inc-val init-entry poll-index bucket errors]
-  (let [prev-inc (:incarnation prev)
-        same-inc? (or (nil? inc-val) (nil? prev-inc) (= inc-val prev-inc))
-        regressed? (and same-inc?
-                        (or (and (:certified? prev)
-                                 (or (not cert-now?)
-                                     (and (= :accountinfo surface)
-                                          (not (false? init-entry)))))
-                            (and (:observed? prev)
-                                 (not cert-now?)
-                                 (not obs-now?))))
-        next-prev (if same-inc?
+  [prior prev surface cert-now? obs-now? inc-val init-entry poll-index bucket errors]
+  ;; Only publications completed before this invocation can prove regression.
+  ;; Merge evidence into the latest high-water mark, including concurrent reads.
+  (let [prior-inc (:incarnation prior)
+        prev-inc (:incarnation prev)
+        regressed? (and (or (nil? inc-val) (nil? prior-inc) (= inc-val prior-inc))
+                        (or (and (:certified? prior) (not cert-now?))
+                            (and (:observed? prior) (not cert-now?) (not obs-now?))))
+        next-prev (cond
+                    (or (nil? inc-val) (nil? prev-inc) (= inc-val prev-inc))
                     {:certified? (or (:certified? prev) cert-now?)
                      :observed? (or (:observed? prev) obs-now?)
                      :incarnation (or inc-val prev-inc)}
-                    {:certified? cert-now?
-                     :observed? obs-now?
-                     :incarnation inc-val})
+
+                    ;; A late reply from the old incarnation must not undo a
+                    ;; concurrent transition to a new bucket of the same name.
+                    (= inc-val prior-inc) prev
+
+                    :else {:certified? cert-now? :observed? obs-now? :incarnation inc-val})
         next-errors (if regressed?
                       (conj errors
                             (cond-> {:type :initial-scan-regression-under-live-writes
@@ -466,106 +493,110 @@
                       errors)]
     [next-prev next-errors]))
 
-(defn- usage-poll-analysis
-  "Validate rustfs#10810 User-Facing API Triad completeness and invariants across
-  `:scanner-usage-poll` operations.
+(defn- record-poll
+  [test {:keys [seen errors pending] :as state} [pos op]]
+  (let [p (:process op)]
+    (if (= :invoke (:type op))
+      ;; Persistent maps share structure. Retain a snapshot only while in flight.
+      (assoc-in state [:pending p] {:start pos :prior seen})
+      (let [{:keys [start prior]} (get pending p {:start pos :prior seen})
+            state (update state :pending dissoc p)]
+        (if-not (map? (:value op))
+          state
+          (let [{:keys [du-ok? acct-ok? target-evidenced? target-observed? measured-triad?
+                        bucket-views complete-coverage? info-unavailable? missing-projection?]}
+                (poll-triad-view (:value op) test)
+                [seen' errors']
+                (reduce-kv
+                 (fn [[s errs] b {:keys [du-certified? du-observed? du-incarnation
+                                         acct-certified? acct-observed? acct-initial-scan acct-incarnation]}]
+                   (let [[du errs] (if du-ok?
+                                     (update-surface-state (get-in prior [b :du]) (get-in s [b :du])
+                                                           :datausageinfo du-certified? du-observed? du-incarnation
+                                                           ::not-found (:index op) b errs)
+                                     [(get-in s [b :du]) errs])
+                         [acct errs] (if acct-ok?
+                                       (update-surface-state (get-in prior [b :acct]) (get-in s [b :acct])
+                                                             :accountinfo acct-certified? acct-observed? acct-incarnation
+                                                             acct-initial-scan (:index op) b errs)
+                                       [(get-in s [b :acct]) errs])]
+                     [(assoc s b {:du du :acct acct}) errs]))
+                 [seen errors] bucket-views)]
+            (cond-> (assoc state :seen seen' :errors errors')
+              missing-projection?
+              (update :errors conj {:type :missing-account-observed-usage
+                                    :poll-index (:index op) :bucket (:bucket test)})
+              (and complete-coverage? info-unavailable?)
+              (update :errors conj {:type :server-info-usage-unavailable-after-complete-coverage
+                                    :poll-index (:index op)})
 
-  In default (triad) mode, empty-but-2xx responses never satisfy evidence gates:
-  requires valid 2xx triad polls with actual target-bucket observation or
-  certification on BOTH `datausageinfo` and `accountinfo` (both before the first
-  reset and after the last reset when restart/reset ops appear in `history`),
-  plus an eventual error-free numeric measured triad once coverage completes
-  (after the last reset when resets exist). Legacy data-usage-only histories are
-  exempted only when `:legacy-usage-poll? true` is set on `test`."
+              (and (= :ok (:type op)) target-evidenced?)
+              (update :samples conj {:start start :end pos :observed? target-observed?
+                                     :measured? measured-triad?}))))))))
+
+(defn- usage-poll-analysis
+  "Test each surface independently, even if another route failed. Reset
+  evidence must come from entire polls on the correct side of the reset.
+  Completion-only archived histories use point observations."
   [test history legacy-mode?]
-  (let [indexed (vec (map-indexed (fn [pos op] {:pos pos :op op}) history))
-        reset-positions (keep (fn [{:keys [pos op]}]
-                                (when (contains? usage-reset-ops (:f op)) pos))
-                              indexed)
-        poll-entries (filter (fn [{:keys [op]}] (= :scanner-usage-poll (:f op))) indexed)
-        {:keys [errors target-evidence-positions measured-triad-positions]}
-        (reduce
-         (fn [{:keys [seen errors target-evidence-positions measured-triad-positions]} {:keys [pos op]}]
-           (let [v (:value op)]
-             (if (map? v)
-               (let [{:keys [du-ok? acct-ok? target-evidenced? measured-triad? bucket-views
-                             complete-coverage? info-unavailable?]} (poll-triad-view v test)
-                     [next-seen next-errors]
-                     (reduce-kv
-                      (fn [[s errs] b {:keys [du-certified? du-observed? du-incarnation
-                                              acct-certified? acct-observed? acct-initial-scan acct-incarnation]}]
-                        (let [[next-du errs1]
-                              (if du-ok?
-                                (update-surface-state (get-in s [b :du]) :datausageinfo
-                                                      du-certified? du-observed? du-incarnation
-                                                      ::not-found (:index op) b errs)
-                                [(get-in s [b :du]) errs])
-                              [next-acct errs2]
-                              (if acct-ok?
-                                (update-surface-state (get-in s [b :acct]) :accountinfo
-                                                      acct-certified? acct-observed? acct-incarnation
-                                                      acct-initial-scan (:index op) b errs1)
-                                [(get-in s [b :acct]) errs1])]
-                          [(assoc s b {:du next-du :acct next-acct}) errs2]))
-                      [seen errors]
-                      bucket-views)
-                     next-errors (cond-> next-errors
-                                   (and complete-coverage? info-unavailable?)
-                                   (conj {:type :server-info-usage-unavailable-after-complete-coverage
-                                          :poll-index (:index op)}))
-                     ok-op? (= :ok (:type op))
-                     next-target-ev (if (and ok-op? target-evidenced?)
-                                      (conj target-evidence-positions pos)
-                                      target-evidence-positions)
-                     next-measured (if (and ok-op? measured-triad?)
-                                     (conj measured-triad-positions pos)
-                                     measured-triad-positions)]
-                 {:seen next-seen
-                  :errors next-errors
-                  :target-evidence-positions next-target-ev
-                  :measured-triad-positions next-measured})
-               {:seen seen
-                :errors errors
-                :target-evidence-positions target-evidence-positions
-                :measured-triad-positions measured-triad-positions})))
-         {:seen {} :errors [] :target-evidence-positions [] :measured-triad-positions []}
-         poll-entries)
+  (let [indexed (map-indexed vector history)
+        resets (keep (fn [[i op]] (when (contains? usage-reset-ops (:f op)) i)) indexed)
+        polls (filter (fn [[_ op]] (= :scanner-usage-poll (:f op))) indexed)
+        {:keys [errors samples]} (reduce (partial record-poll test)
+                                         {:seen {} :pending {} :errors [] :samples []} polls)
+        last-reset (last resets)
+        after (if last-reset (filter #(> (:start %) last-reset) samples) samples)
+        acks (keep (fn [[i op]] (when (and (= :scanner-put (:f op)) (= :ok (:type op))) i)) indexed)
+        last-ack (last acks)
+        live (when last-ack
+               (filter #(and (< (first acks) (:start %)) (< (:end %) last-ack)) samples))
+        observed (count (filter :observed? live))
         missing (when-not legacy-mode?
                   (cond-> []
-                    (empty? target-evidence-positions)
-                    (conj :triad-usage-polls)
-
-                    (and (seq reset-positions)
-                         (not-any? #(< % (first reset-positions)) target-evidence-positions))
+                    (empty? samples) (conj :triad-usage-polls)
+                    (and (seq resets) (not-any? #(< (:end %) (first resets)) samples))
                     (conj :pre-reset-triad-usage-poll)
-
-                    (and (seq reset-positions)
-                         (not-any? #(> % (last reset-positions)) target-evidence-positions))
-                    (conj :post-reset-triad-usage-poll)
-
-                    (if (seq reset-positions)
-                      (not-any? #(> % (last reset-positions)) measured-triad-positions)
-                      (empty? measured-triad-positions))
-                    (conj :measured-triad-usage-poll)))]
+                    (and (seq resets) (empty? after)) (conj :post-reset-triad-usage-poll)
+                    (not-any? :measured? after) (conj :measured-triad-usage-poll)
+                    (and (:scanner-append-only? test) (empty? live))
+                    (conj :triad-between-acknowledged-writes)
+                    (and (:scanner-append-only? test) (zero? observed))
+                    (conj :live-observed-usage)))]
     {:errors errors
+     :poll-counts {:target (count samples)
+                   :measured (count (filter :measured? after))
+                   :live (count live)
+                   :live-observed observed}
      :missing-evidence (vec missing)}))
+
+(defn- append-only-analysis
+  "Check acknowledged keys against the independent paginated LIST. Other keys
+  may be preloaded or indeterminate writes. Never infer a loss from a failed LIST."
+  [history raw-v]
+  (let [listed (:listed-keys raw-v)
+        acked (for [op history :when (and (= :scanner-put (:f op)) (= :ok (:type op)))]
+                (get-in op [:value :key]))
+        inventory (when (sequential? listed) (set listed))
+        lost (when inventory (remove inventory (remove nil? acked)))]
+    {:errors (cond-> []
+               (some #(= :scanner-delete (:f %)) history)
+               (conj {:type :delete-in-append-only-history})
+               (not= (count acked) (count (set acked)))
+               (conj {:type :overwrite-in-append-only-history})
+               (and inventory (or (not= (count listed) (count inventory))
+                                  (not= (count inventory) (:expected-objects raw-v))))
+               (conj {:type :inconsistent-append-only-inventory})
+               (seq lost)
+               (conj {:type :acknowledged-put-missing-from-list :count (count lost)
+                      :examples (vec (take 5 lost))}))
+     :missing-evidence (cond-> []
+                         (nil? inventory) (conj :append-only-inventory)
+                         (or (empty? acked) (some nil? acked)) (conj :acknowledged-put-keys))}))
 
 (defn- non-blank-str
   [s]
   (when (and (string? s) (not (str/blank? s)))
     s))
-
-(defn- timestamp->ms
-  [ts]
-  (cond
-    (non-neg-int? ts) (long ts)
-    (and (map? ts)
-         (non-neg-int? (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch))
-         (let [nanos (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)]
-           (and (non-neg-int? nanos) (< nanos 1000000000))))
-    (+ (* (long (map-field ts "secs_since_epoch" :secs_since_epoch :secs-since-epoch)) 1000)
-       (quot (long (map-field ts "nanos_since_epoch" :nanos_since_epoch :nanos-since-epoch)) 1000000))
-    :else nil))
 
 (defn- quiet-triad-verify-analysis
   "Verify numeric convergence, raw AccountInfo consistency, target-bucket
@@ -758,15 +789,17 @@
             v (when (= :ok (:type final-op)) (measured final-op))
             target-bucket (or (non-blank-str (key-name-str (map-field raw-v :bucket "bucket")))
                               (non-blank-str (key-name-str (:bucket test))))
-            legacy-mode? (true? (:legacy-usage-poll? test))
+            legacy-mode? (and (true? (:legacy-usage-poll? test)) (not (:scanner-append-only? test)))
             allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
                                          (true? (:legacy-account-info-incarnation? test)))
-            {poll-errors :errors poll-missing :missing-evidence}
+            {poll-errors :errors poll-missing :missing-evidence counts :poll-counts}
             (usage-poll-analysis test history legacy-mode?)
+            append-only? (:scanner-append-only? test)
+            inventory (when append-only? (append-only-analysis history raw-v))
             {quiet-errors :errors quiet-missing :missing-evidence}
             (quiet-triad-verify-analysis raw-v target-bucket legacy-mode? allow-unincarnated-acct?)
             errors
-            (cond-> (vec poll-errors)
+            (cond-> (into (vec poll-errors) (:errors inventory))
               (#{:usage-not-durable :partial} (:usage-state v))
               (conj {:type :usage-not-durable-or-partial :state (:usage-state v)})
 
@@ -791,8 +824,10 @@
 
               (seq quiet-errors)
               (into quiet-errors))
-            base-verdict (verdict :scanner-usage-verify final-op v errors)
-            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing))
+            base-verdict (verdict :scanner-usage-verify final-op v errors
+                                  (when append-only? #{:ilm-decrement-reflected? :certified-bucket-quota-503s}))
+            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing
+                                     (:missing-evidence inventory)))
             fence-mode (cond
                          legacy-mode? :legacy-usage-poll
                          allow-unincarnated-acct? :account-info-unincarnated-compat
@@ -802,6 +837,7 @@
                    (seq missing) :unknown
                    :else (:valid? base-verdict))
          :incarnation-fence-mode fence-mode
+         :poll-counts counts
          :missing-evidence missing
          :errors errors}))))
 

@@ -215,6 +215,14 @@
    [nil "--verify-multipart-http-metrics" "Check local completion counters on every recovered Gateway coordinator using the HTTP/1.0 ETag probe."
     :default false]
 
+   [nil "--scanner-usage-wait-sec SEC" "Override the 30-second scanner usage warmup, recovery and final certificate deadlines."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--scanner-append-only" "Exercise #10810 with distinct PUTs, no deletes, lifecycle rules or quota fixture (scanner-usage-convergence)."
+    :id :scanner-append-only?
+    :default false]
+
    [nil "--allow-unincarnated-account-info" "Allow AccountInfo?view=snapshot rows that omit bucket_incarnation (numeric + certificate-timestamp convergence mode for RustFS BucketAccessInfo wire schemas without bucket_incarnation; DataUsageInfo bucket_incarnation and populated AccountInfo incarnation equality remain required)."
     :id :allow-unincarnated-account-info?
     :default false]
