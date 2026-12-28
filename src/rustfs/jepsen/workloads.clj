@@ -26,6 +26,7 @@
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
             [rustfs.jepsen.missing-shard :as shard]
+            [rustfs.jepsen.iceberg-noop :as ino]
             [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
@@ -1001,6 +1002,7 @@
    :availability availability/workload
    :expansion-gate expansion/workload
    :list-pressure lp/workload
+   :s3-tables-merge ino/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :ec0-fail-closed (partial shard/workload 0)
