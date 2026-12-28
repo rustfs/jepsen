@@ -202,7 +202,7 @@ held=no")
          (number? verified-at)
          (pos? verified-at))))
 
-(defn- wait-for-record! [test witness target legacy?]
+(defn wait-for-record! [test witness target legacy?]
   (let [slot (str (str/lower-case (topo/endpoint-url target (:s3-port test))) drive)
         timeout-ms (:request-timeout-ms test 5000)
         http (admin/make-http-client timeout-ms)
