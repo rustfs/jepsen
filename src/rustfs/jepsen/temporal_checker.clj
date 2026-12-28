@@ -43,6 +43,7 @@
     :background-heal-status
     :usage-sample
     :scanner-status
+    :scanner-usage-poll
     :counter-sample})
 
 (def default-fault-start-ops
@@ -56,11 +57,11 @@
 (defn- normalize-history
   "Ensure every operation in `history` carries a monotonic `:index`."
   [history]
-  (vec (map-indexed (fn [i op]
-                      (if (contains? op :index)
-                        op
-                        (assoc op :index i)))
-                    history)))
+  (let [ops (vec history)]
+    (if (and (every? #(integer? (:index %)) ops)
+             (every? true? (map #(< (:index %1) (:index %2)) ops (next ops))))
+      ops
+      (vec (map-indexed #(assoc %2 :index %1) ops)))))
 
 (defn- blank-id?
   [v]
@@ -91,6 +92,12 @@
         (or (:key (:value op))
             (:dst-key (:value op))
             (get (:value op) "key")))))
+
+(defn- op-bucket [op]
+  (or (:bucket op) (lookup-any (:value op) [:bucket "bucket" :dst-bucket])))
+
+(defn- op-pool [op]
+  (or (:pool op) (lookup-any (:value op) [:pool "pool"])))
 
 (defn- op-node-scope
   [op]
@@ -131,9 +138,10 @@
         code (op-error-code op)
         v (:value op)]
     (boolean
-     (or (= 503 status)
-         (and (map? v) (true? (:http-503? v)))
-         (contains? #{"ServiceUnavailable" "SlowDown" "SlowDownRead" "SlowDownWrite"} code)))))
+     (if (some? status)
+       (= 503 status)
+       (or (and (map? v) (true? (:http-503? v)))
+           (contains? #{"ServiceUnavailable" "SlowDown" "SlowDownRead" "SlowDownWrite"} code))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pool-Fault Interval Tracking (Live, Non-Quiescent)
@@ -180,35 +188,37 @@
                                   (get v "pool")]))]
         (some normalize-pool-set candidates))))
 
+(defn- confirmed-injection? [op]
+  (and (#{:ok :info} (:type op))
+       (not-any? #(or (:error %) (:failed? %) (:skipped? %) (false? (:success? %)))
+                 [op (:value op)])))
+
 (defn- pool-fault-active-at-op
-  "Track active faulty pools at every history index without requiring fault end
-  events (non-quiescent: faults still open at the end of history remain active)."
+  "Record the index at which each confirmed pool fault began. A recovery and
+  second fault on the same pool must not look like one uninterrupted fault.
+  Client annotations are diagnostic, not proof of a successful injection."
   [ops {:keys [fault-start-ops fault-stop-ops]
         :or {fault-start-ops default-fault-start-ops
              fault-stop-ops default-fault-stop-ops}}]
   (first
    (reduce
-    (fn [[by-idx active-pools] op]
-      (let [idx (:index op)
-            f (:f op)
-            nemesis? (= :nemesis (:process op))
-            next-active
-            (cond
-              (and nemesis? (contains? fault-start-ops f))
-              (into active-pools (or (extract-nemesis-fault-pools op) #{:pool-1}))
+    (fn [[by-idx active] {:keys [index f process] :as op}]
+      (let [nemesis? (= :nemesis process)
+            targets (when nemesis? (extract-nemesis-fault-pools op))
+            active' (cond
+                      (and nemesis? (contains? fault-start-ops f)
+                           (confirmed-injection? op))
+                      (into active (map (fn [pool] [pool index])) targets)
 
-              (and nemesis? (contains? fault-stop-ops f))
-              (if-let [stop-pools (extract-nemesis-fault-pools op)]
-                (apply disj active-pools stop-pools)
-                #{})
+                      (and nemesis? (contains? fault-stop-ops f))
+                      (if targets (apply dissoc active targets) {})
 
-              :else active-pools)
-            client-fault-pools (when-not nemesis? (extract-explicit-fault-pools op))
-            effective (if (seq client-fault-pools)
-                        (into next-active client-fault-pools)
-                        next-active)]
-        [(assoc by-idx idx effective) next-active]))
-    [{} #{}]
+                      :else active)
+            annotated (when-not nemesis? (extract-explicit-fault-pools op))]
+        [(assoc by-idx index {:active active'
+                              :pools (into (set (keys active')) annotated)})
+         active']))
+    [{} {}]
     ops)))
 
 ;; ---------------------------------------------------------------------------
@@ -231,8 +241,8 @@
                            (= n (count times))
                            (> (long (apply max times)) (long (apply min times))))]
         (if use-time?
-          (let [win-ns (max 1 (long (* (double window-ms) 1e6)))
-                step-ns (max 1 (long (* (double slide-ms) 1e6)))
+          (let [win-ns (long (* (max 1 window-ms) 1e6))
+                step-ns (min win-ns (long (* (max 1 slide-ms) 1e6)))
                 t-min (long (apply min times))
                 t-max (long (apply max times))]
             (loop [wid 0
@@ -255,7 +265,7 @@
                   acc'
                   (recur (inc wid) (+ w-start step-ns) acc')))))
           (let [w-size (max 1 (long (or window-ops (min n 16))))
-                w-step (max 1 (long (or slide-ops (max 1 (quot w-size 2)))))]
+                w-step (min w-size (max 1 (long (or slide-ops (quot w-size 2)))))]
             (loop [wid 0
                    pos 0
                    acc []]
@@ -306,7 +316,7 @@
   [raw]
   (cond
     (finite-number? raw)
-    [[:total (double raw)]]
+    [[:total raw]]
 
     (map? raw)
     (vec
@@ -314,13 +324,13 @@
       (fn [[bucket v]]
         (cond
           (finite-number? v)
-          [[[:bucket bucket] (double v)]]
+          [[[:bucket bucket] v]]
 
           (map? v)
           (keep (fn [[field paths]]
                   (when-let [fv (lookup-any v paths)]
                     (when (finite-number? fv)
-                      [[:bucket bucket field] (double fv)])))
+                      [[:bucket bucket field] fv])))
                 [[:bytes [:bytes :size :total-bytes :total_bytes "bytes" "size"]]
                  [:objects [:objects :objects-count :objects_count "objects" "objects_count"]]])
 
@@ -329,131 +339,123 @@
 
     :else []))
 
-(defn- extract-counter-observations
-  [op counter-ops]
-  (when (and (#{:ok :info} (:type op))
-             (map? (:value op))
-             (or (contains? counter-ops (:f op))
-                 (some? (lookup-any (:value op) healed-items-paths))
-                 (some? (lookup-any (:value op) observed-usage-paths))))
-    (let [v (:value op)
-          scope (op-node-scope op)
-          healed (lookup-any v healed-items-paths)
-          usage (lookup-any v observed-usage-paths)
-          usage-entries (extract-usage-entries usage)
-          epoch (or (:epoch op) (:epoch v))
-          restarted? (boolean (or (:process-restarted? op) (:process-restarted? v)))]
+(defn- measured? [row]
+  (contains? #{"certified" "carried" :certified :carried}
+             (lookup-any row ["usage_value_state" :usage_value_state :usage-value-state])))
+
+(defn- scanner-usage
+  "A scanner poll projects one target bucket, not a full inventory. Keep
+  the two non-atomic API snapshots in separate comparison scopes. Each may
+  promote an observation to a certified/carried row (#10810)."
+  [{:keys [bucket account-bucket data-usage bucket-usage]}]
+  (when bucket
+    (let [measured (or bucket-usage (get-in data-usage [:buckets-usage bucket]))
+          account (if (measured? account-bucket)
+                    account-bucket
+                    (lookup-any account-bucket ["observed_usage" :observed_usage :observed-usage]))
+          usage (if (measured? measured)
+                  measured
+                  (get-in data-usage [:observed-buckets bucket]))]
+      (for [[surface row] [[:account-info account] [:data-usage usage]]
+            :when (map? row)
+            [subscope n] (extract-usage-entries {bucket row})]
+        [[surface subscope] n]))))
+
+(defn- counter-observations
+  [{:keys [value type f index time] :as op}
+   {:keys [append-only-usage? scanner-append-only? counter-ops]}]
+  (when (and (#{:ok :info} type) (not (:error op)) (map? value)
+             (or (nil? counter-ops) (contains? counter-ops f)))
+    (let [node (op-node-scope op)
+          healed (lookup-any value healed-items-paths)
+          usage (when-not (false? append-only-usage?)
+                  (lookup-any value observed-usage-paths))
+          entries (if (and (= :scanner-usage-poll f)
+                           (not (false? append-only-usage?))
+                           (or scanner-append-only? append-only-usage?))
+                    (scanner-usage value)
+                    (extract-usage-entries usage))
+          sample {:kind :value :node node :index index :time time}]
       (cond-> []
         (finite-number? healed)
-        (conj {:kind :value
-               :counter :healed_items
-               :scope [scope :healed_items]
-               :node scope
-               :value (double healed)
-               :index (:index op)
-               :time (:time op)
-               :epoch epoch
-               :restarted? restarted?})
+        (conj (assoc sample :counter :healed_items :scope [node :healed_items]
+                     :epoch (or (:epoch op) (:epoch value))
+                     :restarted? (or (:process-restarted? op) (:process-restarted? value))
+                     :value healed))
 
         (map? usage)
-        (conj {:kind :bucket-set
-               :counter :observed_usage
-               :node scope
-               :buckets (set (keys usage))
-               :index (:index op)
-               :time (:time op)})
+        (conj (assoc sample :kind :bucket-set :buckets (set (keys usage))))
 
-        (seq usage-entries)
-        (into (map (fn [[subscope val]]
-                     {:kind :value
-                      :counter :observed_usage
-                      :scope [scope :observed_usage subscope]
-                      :node scope
-                      :subscope subscope
-                      :value val
-                      :index (:index op)
-                      :time (:time op)
-                      :epoch epoch
-                      :restarted? restarted?})
-                   usage-entries))))))
+        (seq entries)
+        (into (map (fn [[subscope n]]
+                     (assoc sample :counter :observed_usage
+                            :scope [node :observed_usage subscope]
+                            :subscope subscope :value n)))
+              entries)))))
+
+(defn- record-counter [acc before start obs]
+  (let [{:keys [kind node index time buckets counter scope value epoch restarted?]} obs]
+    (if (= :bucket-set kind)
+      (let [missing (seq (remove buckets (get-in before [:seen-buckets node])))]
+        (cond-> (update-in acc [:seen-buckets node] (fnil into #{}) buckets)
+          missing (update :errors conj {:type :observed-usage-bucket-dropped
+                                        :invariant :monotonic-counters
+                                        :counter :observed_usage :node node
+                                        :dropped-buckets (vec (sort-by str missing))
+                                        :index index :time time})))
+      (let [prev (get-in before [:hwm scope])
+            current (get-in acc [:hwm scope])
+            reset? (and (:allow-restart-reset? acc) (= counter :healed_items)
+                        (or restarted?
+                            (and (number? epoch) (number? (:epoch prev))
+                                 (> epoch (:epoch prev)))))
+            comparable? (and prev (not reset?))
+            replace? (and (<= (:reset-index current -1) start)
+                          (or (not current) reset? (> value (:value current))))]
+        (cond-> (update acc :samples-checked inc)
+          comparable? (update :compared-at conj index)
+          (and comparable? (< value (:value prev)))
+          (update :errors conj
+                  (assoc (select-keys obs [:counter :node :scope :subscope :index :time])
+                         :type (if (= counter :observed_usage)
+                                 :observed-usage-regression
+                                 :monotonic-counter-regression)
+                         :invariant :monotonic-counters
+                         :previous (:value prev) :current value
+                         :delta (-' value (:value prev))
+                         :previous-index (:index prev)))
+          replace? (assoc-in [:hwm scope]
+                             {:value value :index index :epoch epoch
+                              :reset-index (if reset? index (:reset-index current -1))}))))))
 
 (defn check-monotonic-counters
-  "Verify live monotonic non-regression for `healed_items` and append-only
-  `observed_usage` across the full live history without requiring quiescence.
-
-  Maintains rolling per-scope high-water marks so regressions across window
-  boundaries are caught immediately. Under default `:append-only-usage? true`,
-  any decrease in `observed_usage` or disappearance of a previously observed
-  bucket in a usage map is flagged as `:observed-usage-regression` or
-  `:observed-usage-bucket-dropped`."
+  "Compare each sample only with a high-water mark established before its
+  invocation. Concurrent responses may complete in either order. Update the
+  shared maximum on completion so a delayed response cannot erase a newer
+  observation. Completion-only telemetry is treated as a point sample."
   ([history] (check-monotonic-counters history {}))
-  ([history {:keys [counter-ops append-only-usage? allow-restart-reset?]
-             :or {counter-ops default-counter-ops
-                  append-only-usage? true
-                  allow-restart-reset? false}}]
-   (let [ops (normalize-history history)
-         observations (vec (mapcat #(extract-counter-observations % counter-ops) ops))
-         value-obs-count (count (filter #(= :value (:kind %)) observations))
-         {:keys [hwm errors]}
+  ([history opts]
+   (let [{:keys [hwm errors samples-checked compared-at]}
          (reduce
-          (fn [{:keys [hwm seen-buckets errors] :as acc} obs]
-            (if (= :bucket-set (:kind obs))
-              (let [{:keys [node buckets index time]} obs
-                    prev-b (get seen-buckets node #{})
-                    missing-buckets (when append-only-usage?
-                                      (seq (remove buckets prev-b)))
-                    bucket-err (when missing-buckets
-                                 {:type :observed-usage-bucket-dropped
-                                  :invariant :monotonic-counters
-                                  :counter :observed_usage
-                                  :node node
-                                  :dropped-buckets (vec (sort-by str missing-buckets))
-                                  :index index
-                                  :time time})]
-                (cond-> (update-in acc [:seen-buckets node] (fnil into #{}) buckets)
-                  bucket-err (update :errors conj bucket-err)))
-              (let [{:keys [counter scope node subscope value index time epoch restarted?]} obs
-                    prev (get hwm scope)
-                    reset-permitted? (and allow-restart-reset?
-                                          (= counter :healed_items)
-                                          (or restarted?
-                                              (and (number? epoch)
-                                                   (number? (:epoch prev))
-                                                   (> (long epoch) (long (:epoch prev))))))
-                    regressed? (and prev
-                                    (not reset-permitted?)
-                                    (< (double value) (double (:value prev)))
-                                    (or (= counter :healed_items)
-                                        append-only-usage?))
-                    err (when regressed?
-                          {:type (if (= counter :observed_usage)
-                                   :observed-usage-regression
-                                   :monotonic-counter-regression)
-                           :invariant :monotonic-counters
-                           :counter counter
-                           :node node
-                           :scope scope
-                           :subscope subscope
-                           :previous (:value prev)
-                           :current value
-                           :delta (- (double value) (double (:value prev)))
-                           :previous-index (:index prev)
-                           :index index
-                           :time time})
-                    next-hwm (if (or (nil? prev)
-                                     reset-permitted?
-                                     (> (double value) (double (:value prev))))
-                               (assoc hwm scope {:value value :index index :time time :epoch epoch})
-                               hwm)]
-                (cond-> (assoc acc :hwm next-hwm)
-                  err (update :errors conj err)))))
-          {:hwm {} :seen-buckets {} :errors []}
-          observations)]
-     {:valid? (cond
-                (seq errors) false
-                (zero? value-obs-count) :unknown
-                :else true)
-      :samples-checked value-obs-count
+          (fn [acc {:keys [f process type index] :as op}]
+            (let [id [process f]]
+              (if (= :invoke type)
+                (assoc-in acc [:open id]
+                          (assoc (select-keys acc [:hwm :seen-buckets]) :start index
+                                 :node (op-node-scope op)))
+                (let [before (get-in acc [:open id] acc)
+                      op' (if (and (:start before) (= :cluster (op-node-scope op)))
+                            (assoc op :node (:node before))
+                            op)]
+                  (reduce #(record-counter %1 before (:start before index) %2)
+                          (update acc :open dissoc id)
+                          (counter-observations op' opts))))))
+          {:hwm {} :seen-buckets {} :open {} :errors [] :samples-checked 0
+           :compared-at #{} :allow-restart-reset? (:allow-restart-reset? opts)}
+          (normalize-history history))]
+     {:valid? (cond (seq errors) false (seq compared-at) true :else :unknown)
+      :samples-checked samples-checked
+      :compared-at compared-at
       :scopes (count hwm)
       :errors errors})))
 
@@ -499,339 +501,225 @@
      (or (not (blank-id? (:requested-version-id op)))
          (and (map? v) (not (blank-id? (:requested-version-id v))))))))
 
-(defn- build-key-mutations
-  "Pair `:invoke` and completion events per `:process` into real-time intervals
-  `[start, end]` for all put and delete-marker operations. Unfinished `:invoke`
-  and `:info` operations extend to `Long/MAX_VALUE` (non-quiescent safe)."
-  [ops put-ops delete-ops]
-  (let [mut-ops (into put-ops delete-ops)
-        [completed open]
+(defn- paired-ops
+  "Pair by process and operation. Carry request identity separately from the
+  response, so an expected digest on a GET can never become an observed one."
+  [ops functions]
+  (let [[open completed]
         (reduce
-         (fn [[completed open] {:keys [f process type index time] :as op}]
-           (if-not (contains? mut-ops f)
-             [completed open]
-             (case type
-               :invoke
-               [completed (assoc open process (assoc op :start index :start-time time))]
+         (fn [[open completed :as acc] {:keys [process f type] :as op}]
+           (if (contains? functions f)
+             (let [id [process f]]
+               (case type
+                 :invoke [(assoc open id op) completed]
+                 (:ok :fail :info)
+                 [(dissoc open id) (conj completed [(get open id) op])]
+                 acc))
+             acc))
+         [{} []] ops)]
+    (concat completed (map #(vector % nil) (vals open)))))
 
-               (:ok :info)
-               (let [inv (get open process)
-                     merged-op (if (and (map? (:value inv)) (map? (:value op)))
-                                 (assoc op :value (merge (:value inv) (:value op)))
-                                 op)
-                     k (or (op-key merged-op) (op-key inv))
-                     kind (if (contains? delete-ops f) :delete-marker :put)
-                     tok (extract-version-token merged-op)]
-                 [(cond-> completed
-                    (some? k)
-                    (conj {:key k
-                           :f f
-                           :kind kind
-                           :type type
-                           :start (:start inv index)
-                           :end (if (= :info type) Long/MAX_VALUE index)
-                           :time time
-                           :version-id (:version-id tok)
-                           :sha256 (:sha256 tok)
-                           :payload-value (:payload-value tok)
-                           :pool (or (:pool op) (when (map? (:value merged-op)) (:pool (:value merged-op))))}))
-                  (dissoc open process)])
-
-               :fail
-               [completed (dissoc open process)]
-
-               [completed open])))
-         [[] {}]
-         ops)
-        dangling (for [inv (vals open)
-                       :let [k (op-key inv)
-                             kind (if (contains? delete-ops (:f inv)) :delete-marker :put)
-                             tok (extract-version-token inv)]
-                       :when (some? k)]
-                   {:key k
-                    :f (:f inv)
-                    :kind kind
-                    :type :info
-                    :start (:start inv (:index inv 0))
-                    :end Long/MAX_VALUE
-                    :time (:start-time inv (:time inv))
-                    :version-id (:version-id tok)
-                    :sha256 (:sha256 tok)
-                    :payload-value (:payload-value tok)})]
-    (group-by :key (concat completed dangling))))
+(defn- build-key-mutations
+  "Include pending/indeterminate writes as possible concurrent values, never
+  as acknowledged replacements. Histories without buckets retain a single
+  implicit namespace separate from every named bucket."
+  [ops put-ops delete-ops]
+  (group-by
+   (juxt :bucket :key)
+   (for [[inv op] (paired-ops ops (into put-ops delete-ops))
+         :let [k (or (op-key op) (op-key inv))
+               f (:f op (:f inv))
+               status (op-http-status op)]
+         :when (and (some? k) (not= :fail (:type op))
+                    (or (not= :ok (:type op)) (nil? status)
+                        (and (number? status) (<= 200 status 299))))]
+     (merge {:key k
+             :bucket (or (op-bucket op) (op-bucket inv))
+             :pool (or (op-pool op) (op-pool inv))
+             :f f :kind (if (contains? delete-ops f) :delete-marker :put)
+             :type (:type op :info)
+             :start (:index inv (:index op))
+             :end (if (= :ok (:type op)) (:index op) Long/MAX_VALUE)}
+            (merge-with #(if (some? %2) %2 %1)
+                        (extract-version-token inv) (extract-version-token op))))))
 
 (defn- pair-completed-reads
-  "Pair `:invoke` and completion events (`:ok`, `:fail`, `:info`) for all read
-  operations, preserving `:start` index, key, and requested-version-id metadata."
   [ops read-ops]
-  (second
-   (reduce
-    (fn [[open acc] {:keys [f process type index] :as op}]
-      (if-not (contains? read-ops f)
-        [open acc]
-        (case type
-          :invoke
-          [(assoc open process (assoc op :start index)) acc]
+  (for [[inv op] (paired-ops ops read-ops)
+        :when (and op (not (explicit-versioned-read? inv))
+                   (not (explicit-versioned-read? op))
+                   (blank-id? (lookup-any (:value inv) [:version-id "versionId"])))]
+    (assoc op :start (:index inv (:index op)) :paired? (some? inv)
+           :bucket (or (op-bucket op) (op-bucket inv))
+           :key (or (op-key op) (op-key inv)))))
 
-          (:ok :fail :info)
-          (let [inv (get open process)
-                req-vid (or (:requested-version-id op)
-                            (when (map? (:value op)) (:requested-version-id (:value op)))
-                            (:requested-version-id inv)
-                            (when (map? (:value inv)) (:requested-version-id (:value inv))))
-                merged (cond-> (assoc op :start (:start inv index))
-                         (and (map? (:value inv)) (map? (:value op)))
-                         (assoc :value (merge (:value inv) (:value op)))
+(defn- token-match
+  "Require all common identifiers to agree. Return nil if none are comparable."
+  [observed interval]
+  (let [common (filter #(and (some? (get observed %)) (some? (get interval %)))
+                       [:version-id :sha256 :payload-value])]
+    (when (seq common)
+      (every? #(= (get observed %) (get interval %)) common))))
 
-                         (and (nil? (op-key op)) (some? (op-key inv)))
-                         (assoc :key (op-key inv))
+(defn- target-fault-read?
+  "A strict probe requires a superseded, acknowledged PUT, then an
+  acknowledged replacement/delete in the target pool and a paired GET
+  wholly inside one confirmed injection. Merely touching a pool is not
+  evidence that this read exercised its failure."
+  [op prior latest faults target-pool]
+  (let [pool (:pool latest)
+        fault-start (get-in faults [(:start op) :active pool])]
+    (and (:paired? op) (some? pool)
+         (or (nil? target-pool) (= target-pool pool))
+         (some? fault-start)
+         (= fault-start (get-in faults [(:index op) :active pool]))
+         (some #(and (= :put (:kind %)) (< (:end %) (:start latest))
+                     (or (= :delete-marker (:kind latest))
+                         (false? (token-match % latest))))
+               prior))))
 
-                         (not (blank-id? req-vid))
-                         (assoc :requested-version-id req-vid))]
-            [(dissoc open process) (conj acc merged)])
+(defn- check-read
+  [acc {:keys [bucket key start index] :as op} mutations faults opts]
+  (let [intervals (get mutations [bucket key])
+        prior (filterv #(and (= :ok (:type %)) (< (:end %) start)) intervals)
+        latest (when (seq prior) (apply max-key :end prior))
+        ;; A write ending before another acknowledged mutation even began
+        ;; cannot linearize last. Overlapping writes can complete either way.
+        fence (when (seq prior) (apply max (map :start prior)))
+        visible (filterv #(and (= :put (:kind %)) (<= (:start %) index)
+                               (or (nil? fence) (>= (:end %) fence))) intervals)
+        observed (extract-version-token op)
+        matches (map #(token-match observed %) visible)
+        deleted? (and (= :delete-marker (:kind latest)) (empty? visible))
+        object? (or (read-returned-200-object? op)
+                    (and deleted? (= :ok (:type op)) (= 200 (op-http-status op))
+                         (true? (get-in op [:value :found?]))))
+        unavailable? (and (#{:ok :fail} (:type op)) (http-503-op? op))
+        missing? (and (#{:ok :fail} (:type op)) (= 404 (op-http-status op)))
+        ;; An unacknowledged concurrent PUT with no response token cannot
+        ;; create a *known* superseded VersionId again.
+        superseded-id? (and object? fence (:version-id observed)
+                            (not-any? true? matches)
+                            (some #(and (= :put (:kind %))
+                                        (< (:end %) fence)
+                                        (= (:version-id observed) (:version-id %)))
+                                  prior))
+        stale? (and object? latest
+                    (or deleted? superseded-id?
+                        (and (seq visible) (every? false? matches))))
+        meaningful? (and latest
+                         (or (and object? (some true? matches))
+                             unavailable? (and deleted? missing?)))
+        covered? (and meaningful?
+                      (or (not (:require-multipool-evidence? opts))
+                          (and (or (not object?) (and (= :put (:kind latest))
+                                                      (token-match observed latest)))
+                               (target-fault-read? op prior latest faults (:target-pool opts)))))
+        faulty-pools (into (get-in faults [start :pools]) (get-in faults [index :pools]))
+        fault? (boolean (seq faulty-pools))]
+    (cond-> acc
+      (or meaningful? stale?) (update :checked-at conj index)
+      (and (or meaningful? stale?) fault?) (update :degraded-fault-reads inc)
+      (and meaningful? unavailable?) (update :unavailable-at conj index)
+      (and (or meaningful? stale?) object?) (update :ok-200-reads inc)
+      covered? (update :covered-at conj index)
+      stale?
+      (update :errors conj
+              {:type (if (= :delete-marker (:kind latest))
+                       :multipool-resurrection-past-delete-marker
+                       :multipool-stale-version-resurrection)
+               :invariant :multipool-degraded-read-anti-resurrection
+               :bucket bucket :key key :node (op-node-scope op)
+               :during-pool-fault? fault? :faulty-pools faulty-pools
+               :observed observed
+               :superseded-by (select-keys latest [:kind :f :version-id :sha256
+                                                  :payload-value :start :end :pool])
+               :read-start start :read-end index :index index :time (:time op)}))))
 
-          [open acc])))
-    [{} []]
-    ops)))
-
-(defn- token-matches-interval?
-  [obs-tok interval]
-  (cond
-    (and (some? (:version-id obs-tok)) (some? (:version-id interval)))
-    (= (:version-id obs-tok) (:version-id interval))
-
-    (and (some? (:sha256 obs-tok)) (some? (:sha256 interval)))
-    (= (:sha256 obs-tok) (:sha256 interval))
-
-    (and (some? (:payload-value obs-tok)) (some? (:payload-value interval)))
-    (= (:payload-value obs-tok) (:payload-value interval))
-
-    :else false))
-
-(defn- superseded-by-summary
-  [mut]
-  (select-keys mut [:kind :f :version-id :sha256 :payload-value :start :end :pool]))
+(defn- check-reads
+  [ops faults {:keys [put-ops delete-ops read-ops]
+               :or {put-ops default-put-ops delete-ops default-delete-ops
+                    read-ops default-read-ops} :as opts}]
+  (let [mutations (build-key-mutations ops put-ops delete-ops)
+        result (reduce #(check-read %1 %2 mutations faults opts)
+                       {:checked-at #{} :degraded-fault-reads 0 :unavailable-at #{}
+                        :ok-200-reads 0 :covered-at #{} :errors []}
+                       (pair-completed-reads ops read-ops))]
+    (assoc result
+           :reads-checked (count (:checked-at result))
+           :valid-503-reads (count (:unavailable-at result))
+           :evidence-reads (count (:covered-at result))
+           :valid? (cond (seq (:errors result)) false
+                         (seq (:covered-at result)) true
+                         :else :unknown))))
 
 (defn check-multipool-degraded-reads
-  "Enforce the multi-pool degraded-read anti-resurrection invariant across live
-  non-quiescent histories:
-
-    - Once a newer version `V2` or a `DeleteMarker` is acknowledged for key `K`,
-      any subsequent unversioned read (including during a Pool-1 fault) that
-      returns HTTP `200 OK` with a superseded version `V1` is immediately
-      flagged as a linearizability violation.
-    - HTTP `503 ServiceUnavailable` / `SlowDown` during a pool fault is valid
-      and counted separately under `:valid-503-reads`."
+  "Check current (unversioned) reads against acknowledged mutations of
+  the same [bucket key]. Always report stale data, even outside a fault.
+  In strict mode only count evidence during a confirmed target-pool fault."
   ([history] (check-multipool-degraded-reads history {}))
-  ([history {:keys [put-ops delete-ops read-ops fault-start-ops fault-stop-ops]
-             :or {put-ops default-put-ops
-                  delete-ops default-delete-ops
-                  read-ops default-read-ops
-                  fault-start-ops default-fault-start-ops
-                  fault-stop-ops default-fault-stop-ops}}]
-   (let [ops (normalize-history history)
-         by-key (build-key-mutations ops put-ops delete-ops)
-         faults-by-idx (pool-fault-active-at-op ops {:fault-start-ops fault-start-ops
-                                                     :fault-stop-ops fault-stop-ops})
-         reads (remove explicit-versioned-read? (pair-completed-reads ops read-ops))
-         analysis
-         (reduce
-          (fn [acc op]
-            (let [k (op-key op)
-                  read-start (:start op)
-                  read-end (:index op)
-                  faulty-pools (into (get faults-by-idx read-start #{})
-                                     (get faults-by-idx read-end #{}))
-                  fault-active? (boolean (or (seq faulty-pools)
-                                             (:fault-active? op)
-                                             (and (map? (:value op)) (:fault-active? (:value op)))))
-                  is-503? (http-503-op? op)
-                  is-200? (read-returned-200-object? op)
-                  acc' (cond-> (update acc :reads-checked inc)
-                         fault-active? (update :degraded-fault-reads inc)
-                         is-503? (update :valid-503-reads inc)
-                         is-200? (update :ok-200-reads inc))]
-              (if (or is-503? (not is-200?) (nil? k))
-                acc'
-                (let [intervals (get by-key k [])
-                      prior-ok (filterv #(and (= :ok (:type %)) (< (:end %) read-start)) intervals)
-                      latest-prior-start (when (seq prior-ok) (apply max (map :start prior-ok)))
-                      latest-prior-end (when (seq prior-ok) (apply max (map :end prior-ok)))
-                      latest-prior-op (when latest-prior-end
-                                        (first (filter #(= latest-prior-end (:end %)) prior-ok)))
-                      visible (filterv (fn [{:keys [start end]}]
-                                         (and (<= start read-end)
-                                              (or (nil? latest-prior-start)
-                                                  (>= end latest-prior-start))))
-                                       intervals)
-                      visible-puts (filterv #(= :put (:kind %)) visible)
-                      prior-dms (filterv #(= :delete-marker (:kind %)) prior-ok)
-                      latest-prior-dm (when (seq prior-dms) (apply max-key :end prior-dms))
-                      post-dm? (boolean
-                                (and latest-prior-dm
-                                     (not-any? #(and (= :put (:kind %))
-                                                     (> (:end %) (:end latest-prior-dm)))
-                                               prior-ok)))
-                      superseded-puts (when latest-prior-start
-                                        (filterv #(and (= :put (:kind %))
-                                                       (< (:end %) latest-prior-start))
-                                                 intervals))
-                      obs-tok (extract-version-token op)
-                      matches-visible-put? (boolean (some #(token-matches-interval? obs-tok %) visible-puts))
-                      matches-superseded-put? (boolean (some #(token-matches-interval? obs-tok %) superseded-puts))
-                      err
-                      (cond
-                        ;; Case 1: DeleteMarker is the latest acknowledged state and no visible PUT
-                        ;; exists, yet GET returned 200 OK -> stale version resurrected past DeleteMarker!
-                        (and post-dm? (empty? visible-puts))
-                        {:type :multipool-resurrection-past-delete-marker
-                         :invariant :multipool-degraded-read-anti-resurrection
-                         :key k
-                         :node (op-node-scope op)
-                         :during-pool-fault? fault-active?
-                         :faulty-pools faulty-pools
-                         :observed obs-tok
-                         :superseded-by (superseded-by-summary latest-prior-dm)
-                         :read-start read-start
-                         :read-end read-end
-                         :index read-end
-                         :time (:time op)}
-
-                        ;; Case 2: Observed token matches a strictly superseded V1 (either before V2
-                        ;; or before a DeleteMarker) and does NOT match any legally visible PUT.
-                        (and matches-superseded-put? (not matches-visible-put?))
-                        {:type (if (and latest-prior-dm
-                                        (or post-dm?
-                                            (= :delete-marker (:kind latest-prior-op))))
-                                 :multipool-resurrection-past-delete-marker
-                                 :multipool-stale-version-resurrection)
-                         :invariant :multipool-degraded-read-anti-resurrection
-                         :key k
-                         :node (op-node-scope op)
-                         :during-pool-fault? fault-active?
-                         :faulty-pools faulty-pools
-                         :observed obs-tok
-                         :superseded-by (superseded-by-summary (or latest-prior-op latest-prior-dm))
-                         :read-start read-start
-                         :read-end read-end
-                         :index read-end
-                         :time (:time op)}
-
-                        ;; Case 3: Prior acknowledged V2 exists, all visible puts have known tokens,
-                        ;; and 200 OK returned something matching none of the visible puts.
-                        (and (seq prior-ok)
-                             (seq visible-puts)
-                             (every? #(or (:version-id %) (:sha256 %) (some? (:payload-value %))) visible-puts)
-                             (not matches-visible-put?))
-                        {:type :multipool-stale-version-resurrection
-                         :invariant :multipool-degraded-read-anti-resurrection
-                         :key k
-                         :node (op-node-scope op)
-                         :during-pool-fault? fault-active?
-                         :faulty-pools faulty-pools
-                         :observed obs-tok
-                         :superseded-by (superseded-by-summary latest-prior-op)
-                         :read-start read-start
-                         :read-end read-end
-                         :index read-end
-                         :time (:time op)})]
-                  (if err
-                    (update acc' :errors conj err)
-                    acc')))))
-          {:reads-checked 0
-           :degraded-fault-reads 0
-           :valid-503-reads 0
-           :ok-200-reads 0
-           :errors []}
-          reads)
-         has-mutations? (boolean (some #(some (fn [m] (= :ok (:type m))) %) (vals by-key)))]
-     (assoc analysis
-            :valid? (cond
-                      (seq (:errors analysis)) false
-                      (or (not has-mutations?) (zero? (:reads-checked analysis))) :unknown
-                      :else true)))))
+  ([history opts]
+   (let [ops (normalize-history history)]
+     (check-reads ops (pool-fault-active-at-op ops opts) opts))))
 
 ;; ---------------------------------------------------------------------------
 ;; Sliding-Window Aggregation & Jepsen Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- verdict
+  [errors comparable? covered? opts]
+  (cond
+    (seq errors) [false (:type (first errors))]
+    (and (:require-multipool-evidence? opts) (not covered?))
+    [:unknown :missing-multipool-read-evidence]
+    (and (:require-monotonic-evidence? opts) (not comparable?))
+    [:unknown :missing-monotonic-counter-evidence]
+    (or comparable? covered?) [true :temporal-invariants-held]
+    :else [:unknown :insufficient-temporal-evidence]))
+
 (defn evaluate-sliding-windows
-  "Evaluate non-quiescent temporal invariants across live history and project
-  metrics and violations onto each sliding window."
+  "Evaluate over the entire history and attribute evidence to the window
+  containing each completion. A partial window can be unknown even though
+  the history as a whole has enough evidence."
   ([history] (evaluate-sliding-windows history {}))
   ([history opts]
-   (let [cfg (merge {:window-ms 10000
-                     :slide-ms 5000
-                     :window-ops nil
-                     :slide-ops nil
-                     :append-only-usage? true
-                     :allow-restart-reset? false
-                     :require-monotonic-evidence? false
-                     :require-multipool-evidence? false
-                     :put-ops default-put-ops
-                     :delete-ops default-delete-ops
-                     :read-ops default-read-ops
-                     :counter-ops default-counter-ops
-                     :fault-start-ops default-fault-start-ops
-                     :fault-stop-ops default-fault-stop-ops}
-                    opts)
-         ops (normalize-history history)
-         windows (build-sliding-windows ops cfg)
-         faults-by-idx (pool-fault-active-at-op ops cfg)
-         monotonic (check-monotonic-counters ops cfg)
-         multipool (check-multipool-degraded-reads ops cfg)
-         all-errors (vec (concat (:errors monotonic) (:errors multipool)))
-         window-reports
+   (let [ops (normalize-history history)
+         windows (build-sliding-windows ops opts)
+         faults (pool-fault-active-at-op ops opts)
+         monotonic (check-monotonic-counters ops opts)
+         multipool (check-reads ops faults opts)
+         errors (vec (concat (:errors monotonic) (:errors multipool)))
+         compared (:compared-at monotonic)
+         covered (:covered-at multipool)
+         [valid? reason] (verdict errors (seq compared) (seq covered) opts)
+         reports
          (mapv
-          (fn [{:keys [window-id mode start-time end-time start-index end-index ops]}]
-            (let [idx-set (set (map :index ops))
-                  w-faults (reduce into #{} (map #(get faults-by-idx (:index %) #{}) ops))
-                  w-counter-n (count (filter #(= :value (:kind %))
-                                             (mapcat #(extract-counter-observations % (:counter-ops cfg)) ops)))
-                  w-reads (filter #(and (contains? (:read-ops cfg) (:f %))
-                                        (#{:ok :fail :info} (:type %)))
-                                  ops)
-                  w-503 (count (filter http-503-op? w-reads))
-                  w-violations (filterv #(contains? idx-set (:index %)) all-errors)]
-              {:window-id window-id
-               :mode mode
-               :start-time start-time
-               :end-time end-time
-               :start-index start-index
-               :end-index end-index
-               :op-count (count ops)
-               :fault-active? (boolean (seq w-faults))
-               :faulty-pools w-faults
-               :counter-samples w-counter-n
-               :reads-checked (count w-reads)
-               :valid-503-reads w-503
-               :violations w-violations
-               :valid? (empty? w-violations)}))
-          windows)
-         monotonic-missing? (and (:require-monotonic-evidence? cfg)
-                                 (= :unknown (:valid? monotonic)))
-         multipool-missing? (and (:require-multipool-evidence? cfg)
-                                 (= :unknown (:valid? multipool)))
-         any-evidence? (or (not= :unknown (:valid? monotonic))
-                           (not= :unknown (:valid? multipool)))
-         overall-valid (cond
-                         (seq all-errors) false
-                         (or (not any-evidence?) monotonic-missing? multipool-missing?) :unknown
-                         :else true)
-         primary-reason (cond
-                          (seq all-errors) (:type (first all-errors))
-                          (not any-evidence?) :insufficient-temporal-evidence
-                          monotonic-missing? :missing-monotonic-counter-evidence
-                          multipool-missing? :missing-multipool-read-evidence
-                          :else :temporal-invariants-held)]
-     {:valid? overall-valid
-      :reason primary-reason
+          (fn [{:keys [ops] :as window}]
+            (let [indices (set (map :index ops))
+                  pools (reduce into #{} (map #(get-in faults [% :pools]) indices))
+                  samples (mapcat #(counter-observations % opts) ops)
+                  violations (filterv #(contains? indices (:index %)) errors)
+                  [ok? why] (verdict violations (some compared indices)
+                                     (some covered indices) opts)]
+              (assoc (dissoc window :ops)
+                     :op-count (count ops)
+                     :fault-active? (boolean (seq pools))
+                     :faulty-pools pools
+                     :counter-samples (count (filter #(= :value (:kind %)) samples))
+                     :compared-samples (count (filter compared indices))
+                     :reads-checked (count (filter (:checked-at multipool) indices))
+                     :evidence-reads (count (filter covered indices))
+                     :valid-503-reads (count (filter (:unavailable-at multipool) indices))
+                     :violations violations :valid? ok? :reason why)))
+          windows)]
+     {:valid? valid?
+      :reason reason
       :quiescence-required? false
-      :window-count (count window-reports)
-      :windows window-reports
-      :monotonic monotonic
-      :multipool-degraded-reads multipool
-      :errors all-errors})))
+      :window-count (count reports)
+      :windows reports
+      :monotonic (assoc (dissoc monotonic :compared-at) :compared-samples (count compared))
+      :multipool-degraded-reads (dissoc multipool :checked-at :covered-at :unavailable-at)
+      :errors errors})))
 
 (defn non-quiescent-temporal-checker
   "Jepsen `checker/Checker` enforcing live sliding-window temporal invariants
@@ -843,21 +731,19 @@
   Options (via `opts` or `test` map):
     - `:window-ms`, `:slide-ms`            time-based sliding window (defaults `10000` / `5000`)
     - `:window-ops`, `:slide-ops`          index-based sliding window override
-    - `:append-only-usage?`                enforce non-regressing `observed_usage` (default `true`)
+    - `:append-only-usage?`                enforce non-regressing `observed_usage` (on for generic samples)
+    - `:scanner-append-only?`              enable scanner poll comparisons (or explicitly set `:append-only-usage? true`)
     - `:allow-restart-reset?`              permit `healed_items` reset on explicit restart/epoch (default `false`)
-    - `:require-monotonic-evidence?`       require >=1 counter sample for `:valid? true` (default `false`)
-    - `:require-multipool-evidence?`       require >=1 mutation + read for `:valid? true` (default `false`)"
+    - `:require-monotonic-evidence?`       require a non-overlapping pair of samples for the same counter scope
+    - `:require-multipool-evidence?`       require a read of an overwritten/deleted object during a confirmed pool fault
+    - `:target-pool`                       restrict strict evidence to this replacement/fault pool"
   ([] (non-quiescent-temporal-checker {}))
   ([opts]
    (reify checker/Checker
      (check [_ test history checker-opts]
-       (let [merged (merge (select-keys (or test {})
-                                        [:window-ms :slide-ms :window-ops :slide-ops
-                                         :append-only-usage? :allow-restart-reset?
-                                         :require-monotonic-evidence? :require-multipool-evidence?
-                                         :put-ops :delete-ops :read-ops :counter-ops
-                                         :fault-start-ops :fault-stop-ops])
-                           opts
-                           (select-keys (or checker-opts {})
-                                        [:window-ms :slide-ms :window-ops :slide-ops]))]
-         (evaluate-sliding-windows history merged))))))
+       (let [fields [:window-ms :slide-ms :window-ops :slide-ops
+                     :append-only-usage? :scanner-append-only? :allow-restart-reset? :target-pool
+                     :require-monotonic-evidence? :require-multipool-evidence?
+                     :put-ops :delete-ops :read-ops :counter-ops :fault-start-ops :fault-stop-ops]]
+         (evaluate-sliding-windows history (merge (select-keys test fields)
+                                                  opts (select-keys checker-opts fields))))))))

@@ -45,7 +45,7 @@
         (is (empty? (:errors res)))
         (is (pos? (:window-count res)))
         (is (some :fault-active? (:windows res)))
-        (is (every? :valid? (:windows res)))
+        (is (every? true? (map :valid? (:windows res))))
         (is (true? (get-in res [:monotonic :valid?])))))
 
     (testing "immediately flags healed_items regression even across sliding-window boundaries"
@@ -65,8 +65,8 @@
         (is (= :monotonic-counter-regression (:reason res)))
         (is (= 1 (count (:errors res))))
         (is (= :healed_items (get-in res [:errors 0 :counter])))
-        (is (= 15.0 (get-in res [:errors 0 :previous])))
-        (is (= 9.0 (get-in res [:errors 0 :current])))
+        (is (== 15.0 (get-in res [:errors 0 :previous])))
+        (is (== 9.0 (get-in res [:errors 0 :current])))
         (is (some #(false? (:valid? %)) (:windows res)))))
 
     (testing "immediately flags append-only observed_usage scalar decrease, per-bucket decrease, and dropped buckets"
@@ -301,3 +301,171 @@
       (is (= 2 (:window-count res)))
       (is (true? (:valid? (first (:windows res)))))
       (is (false? (:valid? (second (:windows res))))))))
+
+(defn- object-ops
+  "The bucket and key often appear only on the invocation in recorded histories."
+  [f bucket k result]
+  [{:type :invoke :process 0 :f f :value {:bucket bucket :key k}}
+   {:type :ok :process 0 :f f :value result}])
+
+(defn- put-version [bucket version pool]
+  (object-ops :put bucket "k" {:pool pool :version-id version}))
+
+(def ^:private fault-start
+  {:process :nemesis :type :info :f :pool-fault :value {:pool :pool-1}})
+
+(def ^:private strict-pool
+  {:target-pool :pool-1 :require-multipool-evidence? true})
+
+(deftest object-identity-includes-bucket-test
+  (let [a (put-version "a" "v1" :pool-0)
+        b (put-version "b" "v2" :pool-1)
+        read-a (object-ops :get "a" "k" {:version-id "v1"})
+        independent (concat a b read-a)
+        stale (concat a (put-version "a" "v2" :pool-1)
+                      (put-version "b" "v1" :pool-0) read-a)]
+    (is (true? (:valid? (tc/evaluate-sliding-windows independent))))
+    (is (= :unknown (:valid? (tc/evaluate-sliding-windows independent strict-pool))))
+    (is (= {:type :multipool-stale-version-resurrection :bucket "a" :key "k"}
+           (select-keys (first (:errors (tc/evaluate-sliding-windows stale strict-pool)))
+                        [:type :bucket :key])))
+    (is (= :unknown (:valid? (tc/evaluate-sliding-windows
+                              (concat a (object-ops :get "b" "k" {:version-id "v1"}))))))))
+
+(deftest multipool-evidence-must-exercise-the-target-test
+  (let [v1 (put-version "a" "v1" :pool-0)
+        v2 (put-version "a" "v2" :pool-1)
+        writes (concat v1 v2)
+        read-v2 (object-ops :get "a" "k" {:version-id "v2" :status 200})
+        fail (fn [k status]
+               (-> (object-ops :get "a" k {:status status})
+                   (assoc-in [1 :type] :fail)))
+        strict (fn [& chunks]
+                 (tc/evaluate-sliding-windows (apply concat chunks) strict-pool))
+        valid (fn [& chunks] (:valid? (apply strict chunks)))]
+    (testing "a write anywhere and a failed read of k2 do not establish coverage"
+      (is (= :unknown (valid v1 (fail "k2" 500))))
+      (is (= :unknown (:valid? (tc/check-multipool-degraded-reads (concat v1 (fail "k2" 500)))))))
+    (testing "fault proof must be specific, effective, and continuous throughout the read"
+      (doseq [fault [(assoc fault-start :type :invoke)
+                     (assoc fault-start :type :fail)
+                     (assoc fault-start :error :failed)
+                     (assoc-in fault-start [:value :skipped?] true)
+                     (assoc-in fault-start [:value :success?] false)
+                     (assoc fault-start :failed? true)
+                     (assoc fault-start :f :kill :value nil)
+                     (assoc-in fault-start [:value :pool] :pool-0)]]
+        (is (= :unknown (valid writes [fault] read-v2)) (pr-str fault)))
+      (is (= :unknown (valid writes read-v2)))
+      (is (= :unknown (valid writes [(first read-v2) fault-start (last read-v2)])))
+      (is (= :unknown (valid writes [fault-start (first read-v2)
+                                    (assoc fault-start :f :pool-fault-end)
+                                    fault-start (last read-v2)])))
+      (is (= :unknown (valid writes [fault-start (last read-v2)]))))
+    (testing "the acknowledged replacement, fault, and GET refer to the same object and target"
+      (is (= :unknown (valid v1 [fault-start] (fail "k" 503))))
+      (is (= :unknown (valid v1 (put-version "a" "v2" :pool-2) [fault-start] read-v2)))
+      (is (= :unknown (valid writes [fault-start] (fail "k2" 503))))
+      (is (= :unknown (valid writes [fault-start] (object-ops :get "b" "k" {:status 503}))))
+      (is (= :unknown (valid v1 [fault-start (first read-v2)] v2 [(last read-v2)])))
+      (is (= :unknown (valid writes [fault-start] (assoc-in read-v2 [0 :value :requested-version-id] "v2")))))
+    (testing "timeouts, HTTP 500s and unidentifiable observations cannot prove safe reads"
+      (doseq [bad [(fail "k" 500)
+                   (assoc-in (fail "k" 500) [1 :value :code] "SlowDown")
+                   (assoc-in (fail "k" nil) [1 :error] :timeout)
+                   (object-ops :get "a" "k" {:status 200})
+                   (object-ops :get "a" "k" {:sha256 "no-comparable-version"})
+                   (assoc-in (object-ops :get "a" "k" {:status 200}) [0 :value :sha256] "input")]]
+        (is (= :unknown (valid writes [fault-start] bad)) (pr-str bad))))
+    (testing "accept an observed V2 or explicit fail-closed reply and still reject any V1"
+      (is (true? (valid writes [fault-start] read-v2)))
+      (is (true? (valid writes [fault-start] (fail "k" 503))))
+      (is (true? (valid v1 (object-ops :delete-marker "a" "k" {:pool :pool-1})
+                        [fault-start] (fail "k" 404))))
+      (is (false? (valid v1 (object-ops :delete-marker "a" "k" {:pool :pool-1})
+                         [fault-start] (object-ops :get "a" "k" {:status 200 :found? true}))))
+      (is (false? (valid writes [fault-start] (fail "k" 503)
+                         (object-ops :get "a" "k" {:version-id "v1"})))))))
+
+(defn- sample [process type usage]
+  {:type type :process process :f :usage-sample :node "n1"
+   :value (when usage {:observed_usage usage})})
+
+(deftest counter-read-intervals-and-evidence-test
+  (let [strict {:require-monotonic-evidence? true :window-ops 2 :slide-ops 2}
+        check #(tc/evaluate-sliding-windows % strict)
+        first-sample (sample 0 :ok {"a" 1})
+        overlapping [(sample 0 :invoke nil)
+                     (sample 1 :invoke nil)
+                     (sample 1 :ok {"a" 3 "b" 1})
+                     (sample 0 :ok {"a" 2})]]
+    (testing "a single sample or only overlapping observations prove no monotonic comparison"
+      (is (= :unknown (:valid? (check [first-sample]))))
+      (is (= :unknown (:valid? (check [first-sample (assoc first-sample :node "n2")]))))
+      (is (= :unknown (:valid? (check overlapping)))))
+    (testing "a delayed response cannot cause a spurious decrease or erase the new high water mark"
+      (is (true? (:valid? (check (cons first-sample overlapping)))))
+      (let [r (check (conj overlapping (sample 1 :ok {"a" 2})))]
+        (is (false? (:valid? r)))
+        (is (= #{:observed-usage-regression :observed-usage-bucket-dropped}
+               (set (map :type (:errors r)))))
+        (is (false? (-> r :windows last :valid?))))
+      (is (false? (:valid? (check (cons (sample 3 :ok {"a" 3}) overlapping))))))
+    (testing "a one-byte decrease in a large bucket is not lost to floating-point rounding"
+      (is (false? (:valid? (check [(sample 0 :ok 9007199254740993)
+                                    (sample 0 :ok 9007199254740992)])))))))
+
+(deftest append-only-scanner-poll-test
+  (let [poll (fn [row]
+               {:type :ok :process 0 :f :scanner-usage-poll
+                :value {:node "n1" :bucket "a" :account-bucket row}})
+        observed (poll {"observed_usage" {"objects" 12 "size" 100}})
+        certified (poll {"usage_value_state" "certified" "objects" 13 "size" 110})
+        check #(tc/evaluate-sliding-windows % {:require-monotonic-evidence? true
+                                               :append-only-usage? true})]
+    (is (= :unknown (:valid? (tc/evaluate-sliding-windows [observed certified]))))
+    (is (true? (:valid? (check [observed certified]))))
+    (is (= :observed-usage-regression (:reason (check [certified observed]))))
+    (is (= :unknown (:valid? (check [observed (assoc-in certified [:value :bucket] "b")]))))))
+
+(deftest scanner-surfaces-are-not-interchangeable-test
+  (let [poll (fn [a d]
+               {:type :ok :process 0 :f :scanner-usage-poll
+                :value {:node "n1" :bucket "a"
+                        :account-bucket {"observed_usage" {"size" a}}
+                        :data-usage {:observed-buckets {"a" {"size" d}}}}})
+        result (fn [ops]
+                 (checker/check (tc/non-quiescent-temporal-checker)
+                                {:scanner-append-only? true} (mk-history ops)
+                                {:require-monotonic-evidence? true}))
+        h [(poll 110M 100M) (poll 115M 105M)]
+        bad (result (conj h (poll 120M 104M)))]
+    (is (true? (:valid? (result h))))
+    (is (false? (:valid? bad)))
+    (is (= [:data-usage [:bucket "a" :bytes]] (get-in bad [:errors 0 :subscope])))
+    (is (= -1M (get-in bad [:errors 0 :delta])))
+    (is (= :unknown (:valid? (result [(poll nil 12) (poll 15 nil)]))))))
+
+(deftest strict-evidence-window-and-concurrent-identity-test
+  (let [v1 (put-version "a" "v1" :pool-0)
+        v2 (put-version "a" "v2" :pool-1)
+        get-v (fn [v] (object-ops :get "a" "k" {:version-id v}))
+        check (fn [& chunks]
+                (checker/check (tc/non-quiescent-temporal-checker) {}
+                               (mk-history (apply concat chunks))
+                               (assoc strict-pool :window-ops 2 :slide-ops 10)))
+        r (check v1 v2 [fault-start] (get-v "v2"))]
+    (is (true? (:valid? r)))
+    (is (= 1 (get-in r [:multipool-degraded-reads :evidence-reads])))
+    (is (= [:unknown :unknown :unknown true] (mapv :valid? (:windows r))))
+    (is (= :unknown (:valid? (check v1 (assoc-in v2 [1 :value :status] 500)
+                                    [fault-start] (get-v "v1")))))
+    (is (= :unknown (:valid? (check v1 (put-version "a" "v1" :pool-1)
+                                    [fault-start] (get-v "v1")))))
+    (is (false? (:valid? (check v1 v2 [fault-start
+                                       {:process 2 :type :invoke :f :put
+                                        :value {:bucket "a" :key "k"}}]
+                                (get-v "v1")))))
+    (is (false? (:valid? (check v1 (assoc-in v2 [1 :value :sha256] "expected")
+                                [fault-start]
+                                (assoc-in (get-v "v2") [1 :value :sha256] "wrong")))))))
