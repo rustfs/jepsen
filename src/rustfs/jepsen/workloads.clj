@@ -24,6 +24,7 @@
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
+            [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]
@@ -896,6 +897,7 @@
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
    :expansion-gate expansion/workload
+   :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload

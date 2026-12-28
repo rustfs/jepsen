@@ -2370,7 +2370,7 @@
 (defn- start-client [test node]
   (s3/make-client (merge (select-keys test [:access-key :secret-key])
                          {:endpoint (node-endpoint test node)
-                          :timeout-ms (:request-timeout-ms test 10000)})))
+                          :timeout-ms (:request-timeout-ms test 5000)})))
 
 (defn canary-target-node
   "Deterministically spread canary traffic round-robin across every active node
@@ -2387,26 +2387,45 @@
     (some #{node} retained) :retained
     :else :joining))
 
+(defn- observe-write-absence! [conn bucket key]
+  (let [read (try
+               (select-keys (s3/get-object! conn bucket key) [:status :version-id :sha256])
+               (catch Exception error
+                 (select-keys (s3/classify-exception error) [:status :code])))
+        {:keys [versions delete-markers]} (s3/list-versions! conn bucket :prefix key)
+        matches? #(= key (:key %))
+        observation {:get read :versions (count (filter matches? versions))
+                     :delete-markers (count (filter matches? delete-markers))}]
+    (require! (and (= {:status 404 :code "NoSuchKey"} read)
+                   (vector? versions) (vector? delete-markers)
+                   (zero? (:versions observation)) (zero? (:delete-markers observation)))
+              "PUT absence was not proven by GET and ListObjectVersions."
+              observation)
+    (assoc observation :present? false)))
+
+(defn- read-version! [conn bucket key version-id]
+  ;; An omitted version selector reads the latest object, which can have
+  ;; exactly the same bytes as the version under test.
+  (require! (not (str/blank? version-id)) "Missing version ID for a versioned GET."
+            {:corrupt? true :key key})
+  (let [object (s3/get-object! conn bucket key :version-id version-id)]
+    (require! (= version-id (:version-id object)) "GET returned a different version."
+              {:corrupt? true :key key :expected version-id :observed (:version-id object)})
+    object))
+
 (defn- observe-recovered-write [conn bucket key]
+  ;; Each probe has a unique key and the SDK sends exactly one PUT attempt.
   (let [listed (s3/list-versions! conn bucket :prefix key)
         versions (filterv #(= key (:key %)) (:versions listed))
         markers (filterv #(= key (:key %)) (:delete-markers listed))]
-    (cond
-      (seq versions)
-      (let [latest (or (first (filter :latest? versions)) (first versions))
-            object (s3/get-object! conn bucket key :version-id (:version-id latest))]
-        {:present? true
-         :version-id (:version-id latest)
-         :sha256 (:sha256 object)
-         :delete-markers markers})
-
-      (seq markers)
-      {:present? true
-       :version-id (:version-id (first markers))
-       :delete-markers markers}
-
-      :else
-      {:present? false :delete-markers []})))
+    (require! (and (vector? (:versions listed)) (vector? (:delete-markers listed))
+                   (<= (count versions) 1) (empty? markers))
+              "Unexpected version history for a single PUT." {:key key :versions versions :markers markers})
+    (if-let [version (first versions)]
+      (let [id (:version-id version)
+            object (read-version! conn bucket key id)]
+        {:present? true :version-id id :sha256 (:sha256 object)})
+      (observe-write-absence! conn bucket key))))
 
 (defn- cross-node-canary-sweep!
   "Write one versioned canary object to EVERY active node (coordinator, every
@@ -2430,8 +2449,8 @@
                                 :target-node target :role role}]
                     (when (seq version-id)
                       (swap! state update :canaries (fnil conj []) record))
-                    (let [local-read (s3/get-object! target-conn bucket key :version-id version-id)
-                          coord-read (s3/get-object! coord-conn bucket key :version-id version-id)]
+                    (let [local-read (read-version! target-conn bucket key version-id)
+                          coord-read (read-version! coord-conn bucket key version-id)]
                       (require! (and (seq version-id)
                                      (= sha256 (:sha256 local-read))
                                      (= sha256 (:sha256 coord-read)))
@@ -2464,11 +2483,87 @@
                 {:rebalance reb :decommission decomm}))
     {:rebalance-status (:status reb) :decommission-status (:status decomm)}))
 
+(def ^:private maintenance-precondition-error
+  #"(?:<\?xml [^>]*\?>\s*)?<Error>\s*<Code>PreconditionFailed</Code>\s*<Message>([^<]+)</Message>\s*</Error>")
+
+(defn- preflight-fault! [test fault victim {:keys [status body]}]
+  ;; Exit returns the S3 XML error envelope. Match the stage and its first
+  ;; cause, never the transport details or the wording of the entire message.
+  (let [message (when (and (= 412 status) (string? body))
+                  (second (re-matches maintenance-precondition-error (str/trim body))))
+        cause (when message
+                (second (re-find #"(?is)^(?:[^:;]+:\s*)?hot[- ]reload\s+aborted\b[^:;]*\bpreflight\b[^:;]*\bfailed:\s*(.+)"
+                                 message)))
+        evidence
+        (when cause
+          (case fault
+            :peer-commit-drop
+            (let [endpoint (str (topo/node-name victim) ":" (:s3-port test 9000))]
+              (when (= endpoint (second (re-find #"(?i)^peer\s+`([^`]+)`\s+(?:is\s+)?unreachable\b" cause)))
+                {:reason :peer-unreachable :endpoint endpoint}))
+
+            :config-write-ro
+            (when (= db/expansion-config-file
+                     (second (re-find #"(?i)^local\s+(?:startup\s+)?config(?:uration)?\s+file\s+`([^`]+)`[^;:]*\bnot\s+writable\b"
+                                      cause)))
+              {:reason :config-not-writable :path db/expansion-config-file})))]
+    (require! evidence "Maintenance exit did not reject the injected fault at preflight."
+              {:fault fault :victim victim :status status :message message})
+    (assoc evidence :fault fault :stage :preflight :victim victim :initial-status status)))
+
+(defn- unchanged-before-retry? [entered status]
+  (and (nil? (get status "pendingCommit"))
+       (number? (get entered "topologyGeneration"))
+       (= (get entered "topologyGeneration") (get status "topologyGeneration"))
+       (seq (get entered "activeVolumes"))
+       (= (get entered "activeVolumes") (get status "activeVolumes"))
+       (= (pools entered) (pools status))
+       (= (get entered "activePoolCount") (get status "activePoolCount"))))
+
+(defn- unchanged-committed-topology? [committed volumes doc]
+  (and (= volumes (get committed "activeVolumes") (get doc "activeVolumes"))
+       (= (count volumes) (count (pools committed)))
+       (= (pools committed) (pools doc))
+       (number? (get committed "processPid"))
+       (= (get committed "processPid") (get doc "processPid"))))
+
+(defn- replay-noop? [committed volumes doc]
+  (let [generation (get committed "newGeneration")
+        peers (get doc "peerResults")]
+    (and (= "noop" (get doc "transitionKind"))
+         (false? (get doc "reloaded")) (false? (get doc "aborted"))
+         (true? (get doc "maintenanceExited")) (true? (get doc "zeroDowntime"))
+         (true? (get doc "configPersistedVerified"))
+         (number? generation) (= generation (get doc "previousGeneration") (get doc "newGeneration"))
+         (== (count volumes) (get doc "previousPoolCount" -1) (get doc "newPoolCount" -1))
+         (unchanged-committed-topology? committed volumes doc)
+         (vector? peers) (some #(true? (get % "isLocal")) peers)
+         (every? #(and (true? (get % "success")) (true? (get % "configPersistedVerified"))
+                       (= generation (get % "generation"))) peers))))
+
+(defn- replay-expansion! [trace test http coordinator exit-body after committed]
+  (let [volumes (volumes-vector after)
+        generation (get committed "newGeneration")
+        replay! (fn [route body]
+                  (let [response (record-response! trace test http coordinator route body)]
+                    (require-document! response #(replay-noop? committed volumes %)
+                                       (str "Lost-response retry was not a verified no-op on " (name route) "."))
+                    (:status response)))
+        exit-status (replay! :pool-maintenance-exit exit-body)
+        reload-status (replay! :pool-reload (direct-volumes-payload "expand" after))
+        status (require-document!
+                (record-response! trace test http coordinator :pool-maintenance-status)
+                #(and (clean-topology? %) (unchanged-committed-topology? committed volumes %)
+                      (= generation (get % "topologyGeneration"))
+                      (== (count volumes) (get % "activePoolCount" -1)))
+                "Lost-response retry corrupted topology or appended a duplicate pool.")]
+    {:replay-exit-status exit-status :replay-reload-status reload-status
+     :transition :noop :generation generation :post-pool-count (get status "activePoolCount")}))
+
 (def ^:private commit-fault-chain "JEPSEN_EXP_COMMIT")
 
 (defn- isolate-commit-peer!
-  "Block S3/RPC traffic on `peer` via a dedicated iptables chain so peer commit
-  times out or fails cleanly."
+  "Block S3/RPC traffic on `peer` before the maintenance exit preflight."
   [test peer]
   (let [port (str (:s3-port test))]
     (c/on-nodes test [peer]
@@ -2514,8 +2609,15 @@
   victim during `:fault-peer-commit-drop`. Every write that became durable is
   digest-checked and added to `:canaries` so subsequent durability proofs cover it."
   [test coordinator state]
+  ;; The fault end is already published. No PUT registered after this
+  ;; snapshot can overlap it. Finish the outstanding victim attempts before
+  ;; taking their results, including timeouts delivered after the peer healed.
+  (let [{:keys [fault-window] :as closed} @state
+        pending (get-in closed [::pending-puts (:victim fault-window)])]
+    (doseq [[key done] pending]
+      (require! (deref done (:request-timeout-ms test 5000) false)
+                "A victim PUT did not finish after peer recovery." {:key key :window fault-window})))
   (when-let [indet (seq (:indeterminate-victim-writes @state))]
-    (swap! state dissoc :indeterminate-victim-writes)
     (let [coord-conn (start-client test coordinator)]
       (try
         (mapv (fn [{:keys [key sha256 target-node role] :as w}]
@@ -2529,7 +2631,7 @@
                                  :target-node target-node :role role :reconciled? true}]
                         (swap! state update :canaries (fnil conj []) rec)
                         (assoc rec :reconciled :present)))
-                    (assoc w :reconciled :absent))))
+                    (assoc w :reconciled :absent :absence obs))))
               indet)
         (finally (s3/close-client! coord-conn))))))
 
@@ -2544,18 +2646,45 @@
                      nodes)]
     (when (seq epochs) (apply max epochs))))
 
+(def ^:private direct-append-scenarios
+  #{:direct-append :fault-config-write-ro :fault-retry-idempotency})
+
+(defn- expanded-policy [test]
+  ;; Inline volumesSpec persists the cluster's locked drives per set alongside
+  ;; the volumes. Keep that width when staging the surviving pools for retirement.
+  (let [width (:width (profiles (:topology test)))]
+    (cond-> (:expansion-policy test)
+      (and (= :hot (:expansion-mode test))
+           (direct-append-scenarios (:expansion-scenario test))
+           (>= width 2))
+      (assoc :RUSTFS_ERASURE_SET_DRIVE_COUNT (str width)))))
+
+(defn- await-retained-put!
+  "Start the reload alongside a real PUT, even when a fast cutover would fit
+  entirely between staggered requests. Never extend the measured interval or
+  hold an operation open. The checker still requires a successful overlap."
+  [state timeout-ms]
+  (let [dispatch (promise)]
+    (swap! state assoc ::next-retained-put dispatch)
+    (try
+      (or (deref dispatch timeout-ms nil)
+          (throw (ex-info "No retained-node PUT reached dispatch before cutover."
+                          {:timeout-ms timeout-ms})))
+      (finally
+        (swap! state dissoc ::next-retained-put)))))
+
 (defn- hot-expand!
   [trace test http old-nodes new-nodes before after target-geometry policy state]
   (let [coordinator (first old-nodes)
         target-nodes (into old-nodes new-nodes)
         scenario (:expansion-scenario test)
-        direct? (contains? #{:direct-append :fault-config-write-ro :fault-retry-idempotency} scenario)
+        direct? (contains? direct-append-scenarios scenario)
         check-body (if direct? (direct-volumes-payload "expand" after) "{}")
         exit-body (if direct? (direct-volumes-payload "expand" after true) "{\"apply\":true}")
         old-count (count (volumes-vector before))
-        new-count (count (volumes-vector after))]
-    (swap! state assoc :retained old-nodes :canary-nodes old-nodes :pre-commit-joining #{})
-    (begin! trace test http coordinator "expand")
+        new-count (count (volumes-vector after))
+        _ (swap! state assoc :retained old-nodes :canary-nodes old-nodes :pre-commit-joining #{})
+        entered (begin! trace test http coordinator "expand")]
     (assert-maintenance-blocks-movements! trace test http coordinator (> old-count 1))
     (if direct?
       ;; Direct API submit path: retained nodes keep OLD jepsen-expansion.env on disk;
@@ -2590,16 +2719,9 @@
               (let [probe-res
                     (try
                       (isolate-commit-peer! test victim)
-                      (let [failed-resp (record-response! trace test http coordinator :pool-maintenance-exit exit-body)
-                            failed-doc (admin/parse-json-body failed-resp)]
-                        (require! (not (and (= 200 (:status failed-resp))
-                                            (successful-reload? failed-doc old-count new-count "expand")))
-                                  "Partitioned peer commit falsely reported a clean full-fleet cutover."
-                                  {:victim victim :response failed-resp})
-                        {:fault :peer-commit-drop
-                         :victim victim
-                         :start fault-start
-                         :initial-status (:status failed-resp)})
+                      (assoc (preflight-fault! test :peer-commit-drop victim
+                                               (record-response! trace test http coordinator :pool-maintenance-exit exit-body))
+                             :start fault-start)
                       (finally
                         (heal-commit-peer! test victim)
                         (ready! test [victim])
@@ -2610,7 +2732,7 @@
                                              (assoc-in [:fault-window :end] fault-end)))))))]
                 (let [fault-end (get-in @state [:fault-window :end])
                       reconciled (vec (or (reconcile-fault-window-writes! test coordinator state) []))]
-                  (swap! state dissoc :fault-window)
+                  (swap! state dissoc :fault-window :indeterminate-victim-writes)
                   (assoc probe-res :end fault-end :reconciled-writes reconciled))))
 
             :fault-config-write-ro
@@ -2618,17 +2740,12 @@
                   fault-start (util/relative-time-nanos)]
               (try
                 (set-config-readonly! test victim)
-                (let [failed-resp (record-response! trace test http coordinator :pool-maintenance-exit exit-body)
-                      failed-doc (admin/parse-json-body failed-resp)]
-                  (require! (not (and (= 200 (:status failed-resp))
-                                      (successful-reload? failed-doc old-count new-count "expand")))
-                            "Read-only startup config failure falsely reported a persisted cutover."
-                            {:victim victim :response failed-resp})
-                  {:fault :config-write-ro
-                   :victim victim
-                   :start fault-start
-                   :end (util/relative-time-nanos)
-                   :initial-status (:status failed-resp)})
+                (let [evidence (preflight-fault! test :config-write-ro victim
+                                                 (record-response! trace test http coordinator :pool-maintenance-exit exit-body))]
+                  ;; RustFS reports a missing file and an unwritable file together.
+                  ;; Prove that the original startup file is still in place.
+                  (config-snapshot! test old-nodes before policy)
+                  (assoc evidence :start fault-start :end (util/relative-time-nanos)))
                 (finally
                   (restore-config-writable! test victim))))
 
@@ -2639,13 +2756,14 @@
           _ (when (#{:fault-peer-commit-drop :fault-config-write-ro} scenario)
               (let [st (require-document!
                         (record-response! trace test http coordinator :pool-maintenance-status)
-                        map?
-                        "Failed to query maintenance status before retry cutover.")]
+                        #(unchanged-before-retry? entered %)
+                        "Rejected preflight changed the active topology or left a pending commit.")]
                 (when-not (true? (get st "active"))
                   (begin! trace test http coordinator "expand"))
                 (await-preflight! trace test http coordinator check-body)))
           before-scanner-epoch (sample-before-scanner-epoch test http old-nodes)
           log-offsets (node-log-offsets! test target-nodes)
+          _ (await-retained-put! state (max 10000 (:request-timeout-ms test 5000)))
           cutover-start (util/relative-time-nanos)
           result (reload! trace test http coordinator exit-body old-count new-count "expand")
           cutover-end (util/relative-time-nanos)]
@@ -2667,20 +2785,7 @@
                         movement-starvation)
             idempotency
             (when (= :fault-retry-idempotency scenario)
-              ;; Simulate a lost HTTP response: replay the exact exit/reload request
-              ;; and prove no duplicate pool is appended.
-              (let [replay-exit (record-response! trace test http coordinator :pool-maintenance-exit exit-body)
-                    replay-reload (record-response! trace test http coordinator :pool-reload
-                                                    (direct-volumes-payload "expand" after))
-                    post-status (require-document!
-                                 (record-response! trace test http coordinator :pool-maintenance-status)
-                                 #(and (clean-topology? %)
-                                       (== new-count (get % "activePoolCount" 0))
-                                       (= (volumes-vector after) (get % "activeVolumes")))
-                                 "Lost-response retry corrupted topology or appended a duplicate pool.")]
-                {:replay-exit-status (:status replay-exit)
-                 :replay-reload-status (:status replay-reload)
-                 :post-pool-count (get post-status "activePoolCount")}))
+              (replay-expansion! trace test http coordinator exit-body after result))
             sweep (cross-node-canary-sweep! test target-nodes coordinator state)]
         (cond-> (assoc result
                        :cutover {:start cutover-start :end cutover-end}
@@ -2719,7 +2824,7 @@
              (let [conn (start-client test node)]
                (try
                  (let [digests (into {} (for [[[key version] _] expected]
-                                          [[key version] (:sha256 (s3/get-object! conn bucket key :version-id version))]))
+                                          [[key version] (:sha256 (read-version! conn bucket key version))]))
                        listed (s3/list-objects! conn bucket :max-keys 2 :paginate? true)
                        versions (s3/list-versions! conn bucket :max-keys 2)
                        listed-keys (mapv :key listed)]
@@ -3175,7 +3280,7 @@
                        (cold-expand! test stage-retained stage-nodes (:after stage) config))
               ;; Pre-restart persistent config verification: `evidence!` validates
               ;; `config-snapshot!` on EVERY node (retained + joining) before any restart.
-              expanded (evidence! trace test http stage-nodes (:after stage) (:target-geometry stage) config)
+              expanded (evidence! trace test http stage-nodes (:after stage) (:target-geometry stage) (expanded-policy test))
               retained-processes (select-keys (:processes expanded) stage-retained)]
           (compare-durable! prev-evidence expanded)
           (if (= :hot mode)
@@ -3190,7 +3295,7 @@
   (let [{:keys [expanded target seeds marker canaries]} @state
         {:keys [after target-geometry]} target
         nodes (db/active-cluster-nodes test)
-        config (:expansion-policy test)]
+        config (expanded-policy test)]
     (require! (and expanded after) "Restart requires a verified expansion." {})
     ;; 1. Node-by-node rolling restart (sourcing only RUSTFS_CONFIG_FILE on each node).
     (let [rolling (rolling-restart! trace test http nodes after target-geometry config seeds canaries marker)
@@ -3227,9 +3332,6 @@
 
 (defn rejected-by-policy? [scenario text]
   (boolean (and (string? text) (re-find (rejection-pattern scenario) text))))
-
-(def ^:private maintenance-precondition-error
-  #"(?:<\?xml [^>]*\?>\s*)?<Error>\s*<Code>PreconditionFailed</Code>\s*<Message>([^<]+)</Message>\s*</Error>")
 
 (defn evaluate-hot-rejection
   "Pure validator for negative hot-expansion policy rejection (`hot-reject!`).
@@ -3466,7 +3568,7 @@
         nodes (db/active-cluster-nodes test)
         survivors joining
         volumes added
-        config (:expansion-policy test)
+        config (expanded-policy test)
         geometry (vec (rest target-geometry))
         retired (retirement! trace test http nodes survivors volumes geometry config)
         objects (into (:seeds @state) (:canaries @state))
@@ -3482,21 +3584,29 @@
         (:delete-recovery-convergence retired)
         (assoc :delete-recovery-convergence (:delete-recovery-convergence retired))))))
 
-(defn- active-fault-victim?
-  [state-val target]
-  (when-let [{:keys [victim end]} (:fault-window state-val)]
-    (and (nil? end) (= victim target))))
+(defn- victim-put-overlap? [{:keys [fault victim start end]} target put-start put-end]
+  (and (= :peer-commit-drop fault) (some? target) (= victim target)
+       (every? number? [start put-start put-end])
+       (< put-start put-end) (< start put-end)
+       (or (nil? end) (< put-start end))))
 
-(defn- canary! [test state op]
-  (let [index (:index (:value op))
-        st0 @state
-        retained (or (:retained st0) (db/active-cluster-nodes test))
-        canary-nodes (or (seq (:canary-nodes st0)) retained)
-        target (canary-target-node canary-nodes index)
+(defn- canary-put-error [error]
+  (let [classified (s3/classify-exception error)
+        response (when (instance? software.amazon.awssdk.services.s3.model.S3Exception error)
+                   (some-> error .awsErrorDetails .sdkHttpResponse))]
+    (cond-> classified
+      (and response (= 503 (:status classified)))
+      (assoc :subcause (.orElse (.firstMatchingHeader response "x-rustfs-503-subcause") nil)
+             :readiness-pending (.orElse (.firstMatchingHeader response "x-rustfs-readiness-pending") nil)))))
+
+(defn- readiness-rejection? [{:keys [status subcause readiness-pending]}]
+  (and (= 503 status) (= "readiness_pending" subcause)
+       (string? readiness-pending) (not (str/blank? readiness-pending))))
+
+(defn- run-canary! [test state st0 target key]
+  (let [retained (:retained st0)
         coordinator (first retained)
         role (node-role retained target)
-        pre-commit-joining? (boolean (contains? (:pre-commit-joining st0) target))
-        key (str "canary-" index)
         body (str "canary-payload:" key)
         expected-sha (s3/sha256-hex body)
         conn (start-client test target)]
@@ -3504,22 +3614,34 @@
       ;; Step 1: Isolate PUT exception handling so the pre-commit joining 503
       ;; exemption ONLY applies to a rejected PUT on a genuinely pre-commit
       ;; joining node and NEVER swallows post-PUT readback errors.
-      (let [put-res
+      (when (not= :joining role)
+        (when-let [dispatch (::next-retained-put st0)]
+          (deliver dispatch key)))
+      (let [pre-commit-joining? (and (= :joining role)
+                                     (contains? (:pre-commit-joining st0) target)
+                                     (contains? (:pre-commit-joining @state) target))
+            done (when (and (= :fault-peer-commit-drop (:expansion-scenario test))
+                            (= :retained role))
+                   (promise))
+            _ (when done (swap! state assoc-in [::pending-puts target key] done))
+            put-start (util/relative-time-nanos)
+            put-res
             (try
-              {:ok? true :put (s3/put-object! conn (:bucket test) key body)}
+              (let [put (s3/put-object! conn (:bucket test) key body)]
+                {:ok? true :put put :put-end (util/relative-time-nanos)})
               (catch Exception error
-                (let [classified (s3/classify-exception error)
-                      st-now @state
-                      victim-fault? (or (active-fault-victim? st0 target)
-                                        (active-fault-victim? st-now target))]
+                (let [put-end (util/relative-time-nanos)
+                      classified (canary-put-error error)]
                   (cond
-                    (and (= :joining role) pre-commit-joining? (= 503 (:status classified)))
+                    (and pre-commit-joining? (readiness-rejection? classified))
                     {:ok? false :pre-commit-503? true
                      :record {:key key :target-node target :role role
-                              :pre-commit-503? true :classified classified}}
+                              :put-start put-start :pre-commit-503? true :classified classified}}
 
-                    (and victim-fault? (= :indeterminate (:class classified)))
+                    (and done (= :indeterminate (:class classified))
+                         (victim-put-overlap? (:fault-window @state) target put-start put-end))
                     (let [rec {:key key :target-node target :role role
+                               :phase :put :put-start put-start :put-end put-end
                                :sha256 expected-sha :fault-window-victim? true
                                :classified classified}]
                       (swap! state update :indeterminate-victim-writes (fnil conj []) rec)
@@ -3529,7 +3651,11 @@
                     (throw (ex-info (str "Live cutover canary PUT failed on " target " (" (name role) "): " (.getMessage error))
                                     {:key key :target-node target :role role
                                      :phase :put :classified classified}
-                                    error))))))]
+                                    error)))))
+              (finally
+                (when done
+                  (swap! state update-in [::pending-puts target] dissoc key)
+                  (deliver done true))))]
         (if-not (:ok? put-res)
           put-res
           (let [{:keys [version-id sha256]} (:put put-res)
@@ -3543,44 +3669,26 @@
                       "Acknowledged live write returned missing version-id or mismatched digest."
                       {:key key :target-node target :role role
                        :version-id version-id :expected-sha expected-sha :sha256 sha256})
-            ;; Step 3: Local readback (with coordinator fallback ONLY if target
-            ;; was isolated mid-op as the active :fault-peer-commit-drop victim).
-            (let [local-res
-                  (try
-                    {:read (s3/get-object! conn (:bucket test) key :version-id version-id)}
-                    (catch Exception error
-                      (let [classified (s3/classify-exception error)
-                            victim-fault? (or (active-fault-victim? st0 target)
-                                              (active-fault-victim? @state target))]
-                        (if (and victim-fault?
-                                 (not= target coordinator)
-                                 (= :indeterminate (:class classified)))
-                          {:fallback-to-coordinator? true :local-error classified}
-                          (throw (ex-info (str "Live cutover canary readback failed on " target
-                                               " (" (name role) ") after acknowledged PUT: " (.getMessage error))
-                                          {:key key :target-node target :role role
-                                           :version-id version-id :phase :local-readback
-                                           :acknowledged? true :classified classified}
-                                          error))))))]
-              (if (:fallback-to-coordinator? local-res)
-                (let [coord-conn (start-client test coordinator)]
-                  (try
-                    (let [coord-read (s3/get-object! coord-conn (:bucket test) key :version-id version-id)]
-                      (require! (= sha256 (:sha256 coord-read))
-                                "Acknowledged live write on isolated fault victim was unreadable on coordinator."
-                                {:key key :target-node target :coordinator coordinator
-                                 :version-id version-id :expected sha256 :observed (:sha256 coord-read)}))
-                    (finally (s3/close-client! coord-conn))))
-                (require! (= sha256 (:sha256 (:read local-res)))
-                          "Acknowledged live write was not readable by version."
-                          {:key key :target-node target :role role :version-id version-id
-                           :expected sha256 :observed (:sha256 (:read local-res))})))
+            ;; Once acknowledged, even a victim's local versioned GET must succeed.
+            (let [local (try
+                          (read-version! conn (:bucket test) key version-id)
+                          (catch Exception error
+                            (throw (ex-info (str "Live cutover canary readback failed on " target
+                                                 " (" (name role) ") after acknowledged PUT: " (.getMessage error))
+                                            {:key key :target-node target :role role :version-id version-id
+                                             :phase :local-readback :acknowledged? true
+                                             :classified (s3/classify-exception error)}
+                                            error))))]
+              (require! (= sha256 (:sha256 local))
+                        "Acknowledged live write was not readable by version."
+                        {:key key :target-node target :role role :version-id version-id
+                         :expected sha256 :observed (:sha256 local)}))
             ;; Step 4: Coordinator cross-node readback for joining-node writes.
             (when (and (not= target coordinator) (= :joining role))
               (let [coord-conn (start-client test coordinator)]
                 (try
                   (let [coord-read (try
-                                     (s3/get-object! coord-conn (:bucket test) key :version-id version-id)
+                                     (read-version! coord-conn (:bucket test) key version-id)
                                      (catch Exception error
                                        (throw (ex-info (str "Live cutover canary coordinator readback failed for "
                                                             target " (" (name role) ") after acknowledged PUT: "
@@ -3595,14 +3703,103 @@
                               {:key key :target-node target :coordinator coordinator
                                :version-id version-id :expected sha256 :observed (:sha256 coord-read)}))
                   (finally (s3/close-client! coord-conn)))))
-            {:ok? true :record record})))
+            {:ok? true :record (assoc record :put-start put-start :put-end (:put-end put-res))})))
       (finally (s3/close-client! conn)))))
 
-(def ^:private quorum-rejection-codes
-  #{"SlowDown" "XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"})
+(defn- canary! [test state op]
+  ;; Rotate by actual invocations. The generator can evaluate and discard indices.
+  (let [st (swap! state update ::canary-count (fnil inc 0))
+        nodes (or (seq (:canary-nodes st)) (:retained st))
+        target (canary-target-node nodes (dec (::canary-count st)))]
+    (run-canary! test state st target (str "canary-" (get-in op [:value :index])))))
 
-(defn- structured-quorum-rejection? [{:keys [status code]}]
-  (and (= 503 status) (contains? quorum-rejection-codes code)))
+(def ^:private quorum-rejection-codes
+  #{"XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"})
+
+(defn- quorum-rejection-evidence
+  "Require a single cause/store/HTTP sequence for the only PUT of this key
+  in the coordinator log window. Only the latter two events always carry IDs."
+  [log bucket key request-id voter-count expected]
+  (let [uri (str "/" bucket "/" key)
+        resource (str bucket "/" key "@latest")
+        relevant? (fn [entry]
+                    (case (get entry "event")
+                      "namespace_lock_acquire" (= resource (get entry "resource"))
+                      "set_disk_write" (and (= "write_quorum_unavailable" (get entry "state"))
+                                            (= bucket (get entry "bucket")) (= key (get entry "object")))
+                      "put_object_store_returned" (and (= bucket (get entry "bucket")) (= key (get entry "key")))
+                      "http_request_completed" (and (= "PUT" (get entry "method")) (= uri (get entry "uri")))
+                      false))
+        [cause store http :as events] (->> (str/split-lines log)
+                                           (keep admin/parse-json-body)
+                                           (filter relevant?)
+                                           (take 4)
+                                           vec)
+        subcause (get http "subcause_503")
+        status (get http "status_code")]
+    (when (and (not (str/blank? request-id))
+               (= 3 (count events))
+               (= "put_object_store_returned" (get store "event"))
+               (= "http_request_completed" (get http "event"))
+               (= request-id (get cause "request_id" request-id) (get store "request_id") (get http "request_id"))
+               (= "error" (get store "result"))
+               (= "ServiceUnavailable" (get store "error_code"))
+               (number? status) (== 503 status))
+      (case (get cause "event")
+        "namespace_lock_acquire"
+        (let [required (get cause "required_quorum")
+              achieved (get cause "achieved")]
+          (when (and (= "namespace_lock_timeout" subcause)
+                     (= "Exclusive" (get cause "mode"))
+                     (= "timeout" (get cause "state") (get store "lock_failure_reason"))
+                     (number? required) (== required (inc (quot voter-count 2)))
+                     (number? achieved) (== achieved (long achieved)) (<= 0 achieved) (< achieved required))
+            {:request-id request-id :kind :namespace-lock :resource resource
+             :required (long required) :achieved (long achieved)}))
+
+        "set_disk_write"
+        (let [required (get cause "write_quorum")
+              writers (get cause "available_writers")]
+          (when (and (= "storage_write_quorum" subcause)
+                     (= "Some(InsufficientWriteQuorum)" (get store "storage_error_code"))
+                     (number? required) (== required (:write-quorum expected))
+                     (number? writers) (== writers (:remaining expected)) (< writers required))
+            {:request-id request-id :kind :disk-write :resource uri
+             :required (long required) :achieved (long writers)}))
+        nil))))
+
+(defn- structured-quorum-rejection? [{:keys [class status code request-id quorum-evidence]}]
+  (and (= :indeterminate class) (= 503 status)
+       (or (contains? quorum-rejection-codes code)
+           (and (= "ServiceUnavailable" code)
+                (not (str/blank? request-id))
+                (= request-id (:request-id quorum-evidence))))))
+
+(defn- below-quorum-put! [test nodes conn bucket key body expected]
+  ;; The default 5s client timeout expires before the distributed PUT lock's
+  ;; 8s deadline. Keep the peer down for a single, definitive server response.
+  (let [node (first nodes)
+        timeout-ms (max 20000 (:request-timeout-ms test 5000))
+        client (start-client (assoc test :request-timeout-ms timeout-ms) node)
+        attempt (try
+                  (let [offsets (node-log-offsets! test [node])]
+                    (try
+                      (select-keys (s3/put-object! client bucket key body) [:version-id :sha256])
+                      (catch software.amazon.awssdk.services.s3.model.S3Exception error
+                        (let [{:keys [status code] :as result} (s3/classify-exception error)]
+                          (if (and (= 503 status) (= "ServiceUnavailable" code))
+                            (let [request-id (.requestId error)
+                                  log (get (collect-node-logs! test [node] offsets) node)]
+                              (assoc result :request-id request-id
+                                     :quorum-evidence (quorum-rejection-evidence
+                                                       log bucket key request-id (count nodes) expected)))
+                            result)))
+                      (catch Exception error (s3/classify-exception error))))
+                  (finally (s3/close-client! client)))]
+    (require! (structured-quorum-rejection? attempt)
+              "Below-quorum PUT did not produce a proven rejection before recovery."
+              {:attempt attempt :timeout-ms timeout-ms})
+    (assoc attempt :before-recovery (observe-write-absence! conn bucket key))))
 
 (defn quorum-write-proof
   "Prove a one-node-loss write from its classified attempt and the object state
@@ -3614,7 +3811,7 @@
         acknowledged? (and (seq (:version-id attempt)) (= body-sha (:sha256 attempt)))
         present? (true? (:present? recovered))
         same? (and present? (= body-sha (:sha256 recovered)))
-        write (merge (select-keys attempt [:class :status :code :version-id :sha256])
+        write (merge (select-keys attempt [:class :status :code :version-id :sha256 :request-id :quorum-evidence :before-recovery])
                      {:reconciled (cond
                                     acknowledged? :acknowledged
                                     present? :present
@@ -3645,9 +3842,8 @@
       acknowledged?
       (failure "Below-quorum write was acknowledged.")
 
-      (and (= :indeterminate class) (false? (:present? recovered))
-           (or (nil? (:status attempt)) (structured-quorum-rejection? attempt)))
-      {:proven? true :write write}
+      (and (structured-quorum-rejection? attempt) (false? (:present? recovered)))
+      {:proven? true :write (assoc write :after-recovery recovered)}
 
       (and (= :indeterminate class) present?)
       (failure "Indeterminate below-quorum write became durable after recovery.")
@@ -3655,7 +3851,82 @@
       :else
       (failure "Below-quorum write did not receive a structured write rejection."))))
 
-(defn- verify-quorum! [test conn state]
+(defn- recovery-ms [] (quot (System/nanoTime) 1000000))
+
+(defn- wait-recovery-interval! [ms] (Thread/sleep (long ms)))
+
+(defn- recovery-probe! [http endpoint path deadline]
+  (let [remaining (- deadline (recovery-ms))]
+    (if (pos? remaining)
+      (try
+        (let [response (admin/admin-request! {:http http :endpoint endpoint :path path
+                                              :timeout-ms (min remaining 2000)})]
+          {:status (:status response) :body (admin/parse-json-body response)})
+        (catch java.io.IOException _ {:status :unreachable}))
+      {:status :deadline})))
+
+(defn- retained-node-health! [test http node deadline]
+  (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
+        local (recovery-probe! http endpoint "/health/ready" deadline)
+        cluster (recovery-probe! http endpoint "/minio/health/cluster" deadline)
+        storage (get-in local [:body "details" "storage"])
+        metadata (get-in local [:body "details" "poolMetadata" "ready"])
+        ready? (fn [response] (and (= 200 (:status response)) (true? (get-in response [:body "ready"]))))]
+    {:node node :local-status (:status local) :cluster-status (:status cluster)
+     :storage storage :pool-metadata-ready metadata
+     :healthy? (and (ready? local) (ready? cluster)
+                    (= "local_runtime" (get storage "source"))
+                    (true? (get storage "readQuorum")) (true? (get storage "writeQuorum"))
+                    (true? metadata)
+                    (= [] (get storage "unavailableDrives")) (= [] (get storage "missingDrives")))}))
+
+(defn- await-retained-readmission! [test http nodes started]
+  ;; Match the returning-drive probes in docs/operations/rolling-restart.md.
+  ;; S3 readiness and even a write quorum can mask a peer's returning drives.
+  (let [deadline (+ started (* 1000 (:ready-timeout-sec test 60)))]
+    (loop [rounds 0 stable 0 previous nil]
+      (require! (< (recovery-ms) deadline)
+                "Timed out waiting for all retained drives to return online."
+                {:rounds rounds :stable-rounds stable :nodes previous})
+      (let [samples (mapv #(retained-node-health! test http % deadline) nodes)
+            now (recovery-ms)
+            stable (if (and (seq samples) (every? :healthy? samples)) (inc stable) 0)
+            evidence {:rounds (inc rounds) :stable-rounds stable :elapsed-ms (- now started) :nodes samples}]
+        (require! (< now deadline) "Timed out waiting for all retained drives to return online." evidence)
+        (if (= 3 stable)
+          evidence
+          (do (wait-recovery-interval! (min 2000 (- deadline now)))
+              (recur (inc rounds) stable samples)))))))
+
+(defn- survivor-writes! [test state survivors]
+  ;; Launch one attempt per survivor before waiting on the restarted listener.
+  ;; Collect all outcomes, even if another survivor fails or times out.
+  (let [st @state
+        requests (mapv (fn [node]
+                         (future
+                           (let [key (str "recovery-" (topo/node-name node))]
+                             (try
+                               (run-canary! test state st node key)
+                               (catch Exception error
+                                 {:ok? false :record {:target-node node :key key
+                                                      :error (.getMessage error) :data (ex-data error)}})))))
+                       survivors)]
+    (mapv deref requests)))
+
+(defn- readmitted-write-absence! [test nodes key]
+  ;; A peer may expose an extra version only after its disks have rejoined.
+  ;; The later durability sweeps check acknowledged versions, not extra keys.
+  (into {}
+        (for [node nodes]
+          (let [conn (start-client test node)]
+            (try
+              [node (observe-write-absence! conn (:bucket test) key)]
+              (catch Exception error
+                (throw (ex-info "Could not prove below-quorum PUT absence after drive readmission."
+                                {:node node :key key :observation (ex-data error)} error)))
+              (finally (s3/close-client! conn)))))))
+
+(defn- verify-quorum! [test conn http state]
   (let [nodes (db/active-cluster-nodes test)
         stopped (peek nodes)
         bucket (:bucket test)
@@ -3663,41 +3934,65 @@
         expected (node-loss-expectation (profiles (:topology test)))
         write-key "one-node-down"
         body "acknowledgment-under-one-node-loss"
-        body-sha (s3/sha256-hex body)]
+        body-sha (s3/sha256-hex body)
+        restart! (fn [probe?]
+                   (boot! test [stopped])
+                   (let [started (recovery-ms)
+                         writes (when (and probe? (:write-available? expected))
+                                  (survivor-writes! test state (pop nodes)))]
+                     (ready! test nodes)
+                     {:started started :writes writes}))]
     (stop! test [stopped])
     (let [preliminary
           (try
-            (let [observed (:sha256 (s3/get-object! conn bucket key :version-id version-id))
-                  attempt (try
-                            (let [put (s3/put-object! conn bucket write-key body)]
-                              (when (:write-available? expected)
-                                (let [read-back (s3/get-object! conn bucket write-key
-                                                                :version-id (:version-id put))]
-                                  (require! (= (:sha256 put) (:sha256 read-back))
-                                            "Acknowledged quorum write was not readable by version."
-                                            {:key write-key})))
-                              (select-keys put [:version-id :sha256]))
-                            (catch Exception error
-                              (s3/classify-exception error)))]
+            (let [observed (:sha256 (read-version! conn bucket key version-id))
+                  attempt (if-not (:write-available? expected)
+                            (below-quorum-put! test nodes conn bucket write-key body expected)
+                            (try
+                              (select-keys (s3/put-object! conn bucket write-key body) [:version-id :sha256])
+                              (catch Exception error (s3/classify-exception error))))]
+              ;; Only an exception from the PUT is indeterminate. Keep the
+              ;; acknowledged version even if its immediate readback fails.
+              (when (and (:write-available? expected) (nil? (:class attempt)))
+                (let [id (:version-id attempt)]
+                  (when (seq id)
+                    (swap! state update :canaries (fnil conj []) (assoc attempt :key write-key)))
+                  (require! (and (not (str/blank? id)) (= body-sha (:sha256 attempt)))
+                            "Quorum PUT did not acknowledge the expected versioned payload." {:attempt attempt})
+                  (let [read-back (read-version! conn bucket write-key id)]
+                    (require! (= body-sha (:sha256 read-back))
+                              "Acknowledged quorum write was not readable by version."
+                              {:key write-key :version-id id :observed (select-keys read-back [:version-id :sha256])}))))
               (require! (= sha256 observed)
                         "One-node loss changed or lost a readable object."
                         {:stopped stopped :expected expected})
               {:observed observed :attempt attempt})
-            (finally
-              (boot! test [stopped])
-              (ready! test nodes)))
+            (catch Throwable failure
+              ;; Always restore the node, without masking the original failed assertion.
+              (try (restart! false) (catch Throwable cleanup (.addSuppressed failure cleanup)))
+              (throw failure)))
+          {:keys [started writes]} (restart! true)
           attempt (:attempt preliminary)
-          recovered (if (and (:write-available? expected) (seq (:version-id attempt)))
-                      {:present? false}
-                      (try (observe-recovered-write conn bucket write-key)
-                           (catch Exception error
-                             {:read-error (s3/classify-exception error)})))
+          recovered (cond
+                      (not (:write-available? expected)) (observe-write-absence! conn bucket write-key)
+                      (seq (:version-id attempt)) {:present? false}
+                      :else (try (observe-recovered-write conn bucket write-key)
+                                 (catch Exception error
+                                   {:read-error (s3/classify-exception error)})))
           proof (quorum-write-proof expected attempt recovered body-sha)]
       (require! (:proven? proof) (:message proof)
                 {:stopped stopped :expected expected :attempt attempt :recovered recovered})
-      (when-let [canary (:canary proof)]
+      (when-let [canary (and (= :indeterminate (:class attempt)) (:canary proof))]
         (swap! state update :canaries (fnil conj []) canary))
-      {:stopped stopped :quorum expected :read-hash (:observed preliminary) :write (:write proof)})))
+      (require! (every? :ok? writes)
+                "A surviving node failed versioned I/O during peer recovery."
+                {:stopped stopped :survivor-writes (mapv :record writes)})
+      (let [readmission (await-retained-readmission! test http nodes started)
+            write (cond-> (:write proof)
+                    (not (:write-available? expected))
+                    (assoc :after-readmission (readmitted-write-absence! test nodes write-key)))]
+        {:stopped stopped :quorum expected :read-hash (:observed preliminary) :write write
+         :readmission (assoc readmission :survivor-writes (mapv :record writes))}))))
 
 (defrecord ExpansionClient [conn http node state]
   client/Client
@@ -3721,7 +4016,7 @@
               (assoc op :type :info :value record)))
 
           (let [value (case (:f op)
-                        :verify-expansion-quorum (verify-quorum! test conn state)
+                        :verify-expansion-quorum (verify-quorum! test conn http state)
                         :expand (cond
                                   (startup-scenarios (:expansion-scenario test)) (fresh-start! trace test http)
                                   (negative-scenario? (:expansion-scenario test)) (reject! trace test http state)
@@ -3729,7 +4024,7 @@
                         :expansion-probe (let [probe (start-client test node)
                                                {:keys [key version-id sha256]} (first (:seeds @state))]
                                            (try
-                                             (let [received (:sha256 (s3/get-object! probe (:bucket test) key :version-id version-id))]
+                                             (let [received (:sha256 (read-version! probe (:bucket test) key version-id))]
                                                (require! (= sha256 received) "Seeded object was corrupted under chaos."
                                                          {:corrupt? true :expected sha256 :received received :node node})
                                                {:node node :sha256 received})
@@ -3772,39 +4067,45 @@
        (= :ok (:type complete))
        (span-overlaps-time-window? span start end)))
 
+(defn- retained-put-spans? [{:keys [invoke complete]} start end]
+  ;; The enclosing operation also includes client setup and GETs. Neither a
+  ;; readback nor a joining node's write proves retained PUT availability.
+  (let [{:keys [role put-start put-end version-id]} (:value complete)]
+    (and (#{:coordinator :retained} role) (seq version-id)
+         (every? number? [(:time invoke) put-start put-end (:time complete)])
+         (<= (:time invoke) put-start put-end (:time complete))
+         (< (max start put-start) (min end put-end)))))
+
+(defn- reconciled-victim-put? [window {:keys [key target-node sha256 put-start put-end]}]
+  (let [matches (filter #(= key (:key %)) (:reconciled-writes window))
+        {:keys [reconciled version-id absence] :as proof} (first matches)]
+    (and (number? (:end window)) (number? (:start window)) (< (:start window) (:end window))
+         (victim-put-overlap? window target-node put-start put-end)
+         (= 1 (count matches)) (= target-node (:target-node proof)) (= sha256 (:sha256 proof))
+         (case reconciled
+           :present (not (str/blank? version-id))
+           :absent (= {:get {:status 404 :code "NoSuchKey"} :versions 0 :delete-markers 0 :present? false}
+                      absence)
+           false))))
+
 (defn- expected-fault-window-victim-failure?
-  [{:keys [complete] :as span} fault-windows cutovers]
-  (let [v (:value complete)
-        err-data (get-in complete [:error :data])
-        target (or (:target-node v) (:target-node err-data))
-        overlaps-cutover? (some (fn [c]
-                                  (and (map? c)
-                                       (span-overlaps-time-window? span (:start c) (:end c))))
-                                cutovers)
-        matching-window? (some (fn [{:keys [fault victim start end]}]
-                                 (and (= :peer-commit-drop fault)
-                                      (some? victim)
-                                      (= (topo/node-name victim) (some-> target topo/node-name))
-                                      (span-overlaps-time-window? span start end)))
-                               fault-windows)]
+  [{:keys [invoke complete] :as span} fault-windows cutovers]
+  (let [{:keys [key phase role put-start put-end classified] :as v} (:value complete)]
     (boolean
-     (and matching-window?
-          (not overlaps-cutover?)
-          (case (:type complete)
-            :info (true? (:fault-window-victim? v))
-            :fail (let [cls (get-in err-data [:classified :class])
-                        msg (str (get-in complete [:error :message] ""))]
-                    (and (not (re-find #"(?i)corrupt|mismatch|diverged|conflicting-generation" msg))
-                         (or (= :indeterminate cls)
-                             (boolean (re-find #"(?i)timed?\s*out|timeout|connection\s+(?:refused|reset|closed)|unreachable|broken\s+pipe" msg)))))
-            false)))))
+     (and (= :info (:type complete)) (true? (:fault-window-victim? v))
+          (= :put phase) (= :retained role) (= :indeterminate (:class classified))
+          (not (str/blank? key)) (= (:sha256 v) (s3/sha256-hex (str "canary-payload:" key)))
+          (every? number? [(:time invoke) put-start put-end (:time complete)])
+          (<= (:time invoke) put-start put-end (:time complete))
+          (not-any? #(span-overlaps-time-window? span (:start %) (:end %)) cutovers)
+          (some #(reconciled-victim-put? % v) fault-windows)))))
 
 (defn- canary-failure?
   [{:keys [invoke complete] :as span} fault-windows cutovers]
   (let [t (:type complete)
         v (:value complete)
         role (:role v)
-        inv-t (or (:time invoke) (:time complete))
+        put-start (:put-start v)
         final-cutover-end (last (keep #(when (map? %) (:end %)) cutovers))]
     (cond
       (expected-fault-window-victim-failure? span fault-windows cutovers)
@@ -3815,10 +4116,11 @@
 
       (= :info t)
       (not (and (= :joining role)
-                (not (false? (:pre-commit-503? v)))
-                (or (nil? final-cutover-end)
-                    (not (number? inv-t))
-                    (<= inv-t final-cutover-end))))
+                (true? (:pre-commit-503? v))
+                (readiness-rejection? (:classified v))
+                (every? number? [(:time invoke) put-start (:time complete) final-cutover-end])
+                (<= (:time invoke) put-start (:time complete))
+                (< put-start final-cutover-end)))
 
       :else false)))
 
@@ -3870,18 +4172,22 @@
                                                 (number? (:start c))
                                                 (number? (:end c))
                                                 (<= (:start c) (:end c)))
-                                         {:cutover c
-                                          :valid-window? true
-                                          :spanning (filterv #(spans-cutover? % (:start c) (:end c)) spans)}
+                                         (let [spanning (filterv #(spans-cutover? % (:start c) (:end c)) spans)]
+                                           {:cutover c
+                                            :valid-window? true
+                                            :spanning spanning
+                                            :retained-puts (filterv #(retained-put-spans? % (:start c) (:end c))
+                                                                    spanning)})
                                          {:cutover c
                                           :valid-window? false
                                           :spanning []}))
                                      cutovers)
             missing-stage-cutover? (or (and expected-stages (< (count cutovers) expected-stages))
                                        (some #(or (not (:valid-window? %))
-                                                  (empty? (:spanning %)))
+                                                  (empty? (:retained-puts %)))
                                              per-stage-spanning))
             total-spanning (reduce + 0 (map #(count (:spanning %)) per-stage-spanning))
+            retained-puts (mapv #(count (:retained-puts %)) per-stage-spanning)
             unexpected-failures (vec (keep (fn [span]
                                              (when (canary-failure? span fault-windows cutovers)
                                                (:complete span)))
@@ -3961,6 +4267,7 @@
                             :cutover cutover
                             :cutovers cutovers
                             :spanning total-spanning
+                            :retained-puts-per-cutover retained-puts
                             :unaffected-ok-missing? (boolean unaffected-ok-missing?)
                             :excluded-fault-window-victim-failures (count excluded-victim-failures)
                             :failures unexpected-failures}))]
@@ -3974,6 +4281,7 @@
          :canary-operations (count canary)
          :canary-target-nodes (vec (sort canary-nodes-hit))
          :concurrent-canary-operations total-spanning
+         :concurrent-retained-puts-per-cutover (when (and hot? append?) retained-puts)
          :excluded-fault-window-victim-failures (count excluded-victim-failures)
          :rolling-restart-steps (count (get-in (first restart) [:value :rolling :steps]))
          :movement-gate-starvation (when (not= :unknown (:valid? starvation-check))
