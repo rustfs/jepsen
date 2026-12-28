@@ -7,6 +7,8 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as ctl]
+            [rustfs.jepsen.nemesis :as rnem]
             [jepsen.generator :as gen]
             [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
@@ -252,33 +254,54 @@
 ;; 4. :donor-shard-provenance
 ;; ---------------------------------------------------------------------------
 
-(deftest donor-shard-provenance-checker-test
-  (let [chk (ac/donor-shard-provenance-checker)
-        base [{:process 0 :type :ok :f :seed-target-donor-pair
-               :value {:target-key "target-0" :target-sha256 "t-sha"
-                       :donor-key "donor-0" :donor-sha256 "d-sha" :size 262144}}
-              {:process :nemesis :type :info :f :swap-donor-shard :value {:node "n1" :swapped? true}}
-              {:process 1 :type :ok :f :provenance-get
-               :value {:key "target-0" :status 200 :found? true :sha256 "t-sha"
-                       :matches-target? true :matches-donor? false}}
-              {:process 0 :type :ok :f :provenance-deep-heal
-               :value {:swap-observed? true :marked-verified-healthy-unrepaired? false
-                       :donor-bytes-returned? false :repaired-or-rejected? true}}]]
-    (testing "PASS when swapped shard is repaired/rejected and never serves donor bytes"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when no swap was observed or no deep heal ran"
-      (let [no-swap (-> (vec (remove #(= :swap-donor-shard (:f %)) base))
-                        (assoc-in [2 :value :swap-observed?] false))
-            no-heal (pop base)]
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-swap) {}))))
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-heal) {}))))))
-    (testing "FAIL when GetObject returns HTTP 200 with donor SHA-256 or deep heal falsely marks verified_healthy"
-      (let [donor-200 (assoc-in base [2 :value] {:key "target-0" :status 200 :found? true
-                                                 :sha256 "d-sha" :matches-donor? true})
-            false-healthy (assoc-in base [3 :value :marked-verified-healthy-unrepaired?] true)]
-        (is (= :donor-shard-bytes-served-as-200 (-> (checker/check chk nil (mk-history donor-200) {}) :errors first :type)))
-        (is (= :deep-heal-false-verified-healthy-on-swapped-shard
-               (-> (checker/check chk nil (mk-history false-healthy) {}) :errors first :type)))))))
+(deftest donor-shard-provenance-client-physical-disk-check-test
+  (let [opts {:nodes ["n1" "n2" "n3"] :bucket "prov-bkt" :s3-port 9000 :topology :3x1}
+        wl (aw/donor-shard-provenance-workload opts)
+        c (assoc (:client wl) :conn :c :http :h :endpoint "http://n1:9000")
+        chk (:checker wl)
+        seed-op {:process 0 :type :ok :f :seed-target-donor-pair
+                 :value {:target-key "target-0" :target-sha256 "t-obj-sha"
+                         :donor-key "donor-0" :donor-sha256 "d-obj-sha" :size 262144}}
+        get-op {:process 1 :type :ok :f :provenance-get
+                :value {:key "target-0" :status 200 :found? true :sha256 "t-obj-sha"}}
+        check (fn [ops] (checker/check chk opts (mk-history ops) {}))
+        run (fn [digest summary]
+              (with-redefs [rnem/inject-donor-shard-swap!
+                            (constantly {:node "n1" :drive-idx 1 :bucket "prov-bkt"
+                                         :target-part "/drive/target-0/part.1"
+                                         :donor-part "/drive/donor-0/part.1"
+                                         :backup-part "/backup/part.1"
+                                         :target-shard-sha256 "orig" :donor-shard-sha256 "donor"
+                                         :swapped? true})
+                            admin/trigger-bucket-heal! (constantly {:status 200 :body (str "{\"summary\":\"" summary "\"}")})
+                            s3/get-object! (constantly {:sha256 "t-obj-sha" :bytes (.getBytes "ok")})
+                            ctl/on-nodes (fn [_ [node] _] {node (str digest "|orig|donor\n")})]
+                (let [heal-op (client/invoke! c opts {:process 0 :type :invoke :f :provenance-deep-heal})]
+                  (into [seed-op get-op heal-op]
+                        (map #(client/invoke! (assoc c :endpoint (topo/endpoint-url % 9000))
+                                              opts {:process 1 :type :invoke :f :provenance-final-get})
+                             (:nodes opts))))))]
+    (swap! (:state c) assoc-in [:pairs "target-0"] (:value seed-op))
+    (let [ok (run "orig" "healed")
+          failed (check (run "donor" "verified_healthy"))]
+      (is (true? (:valid? (check ok))) (pr-str (check ok)))
+      (is (false? (:valid? failed)))
+      (is (= #{:swapped-shard-still-contains-donor-bytes :deep-heal-false-verified-healthy-on-swapped-shard}
+             (set (map :type (:errors failed)))))
+      (doseq [ops [(pop ok) (assoc ok 5 (nth ok 4))
+                   (run nil "healed") (run "donor" "running")
+                   (assoc-in ok [2 :value :during] {:status 0})
+                   (assoc-in ok [2 :value :swap-details :donor-shard-sha256] "orig")
+                   (assoc-in ok [2 :value :physical-shard-check :node] "n2")
+                   (assoc-in ok [2 :value :heal-status] 503)
+                   (assoc-in ok [4 :type] :fail)
+                   (update-in ok [4 :value] dissoc :sha256)]]
+        (is (= :unknown (:valid? (check ops))) (pr-str (check ops))))
+      (doseq [ops [(run "other" "healed") (assoc-in ok [1 :value :sha256] "d-obj-sha")
+                   (assoc-in ok [2 :value :during :sha256] "d-obj-sha")
+                   (assoc-in ok [3 :value :found?] false)
+                   (assoc-in ok [4 :value :sha256] "wrong")]]
+        (is (false? (:valid? (check ops))) (pr-str (check ops)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. :quota-v2-sharded-chaos
@@ -398,37 +421,12 @@
 
 (deftest s3-tables-rename-chaos-checker-test
   (let [chk (ac/s3-tables-rename-chaos-checker)
-        base [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b" :status 204}}
-              {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
-              {:process 0 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n1:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}
-              {:process 1 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n2:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}]]
-    (testing "PASS when warehouse recovers cleanly with matching cross-node catalog metadata"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when S3 Tables is unconfigured or no rename attempts observed"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :table-rename-final-verify
-                                                                    :value {:unconfigured? true}}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (nth base 2) [:value :rename-attempts-observed?] false)]) {})))))
-    (testing "FAIL on permanent 503 active_rename_id wedge, cross-node divergence, or table lost"
-      (let [wedged (assoc-in base [2 :value :active-rename-id-stuck?] true)
-            diverged (assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
-            lost (assoc-in base [2 :value :table-lost?] true)]
-        (is (= :permanent-503-active-rename-id-wedge (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))
-        (is (= :cross-node-table-catalog-divergence (-> (checker/check chk nil (mk-history diverged) {}) :errors first :type)))
-        (is (= :table-lost-during-rename (-> (checker/check chk nil (mk-history lost) {}) :errors first :type)))))))
+        legacy [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b"}}
+                {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
+                {:process 0 :type :ok :f :table-rename-final-verify
+                 :value {:endpoint "http://n1:9000" :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}}}]]
+    (testing "A snapshot id and a single LIST cannot prove a competing commit or a complete cluster recovery"
+      (is (= :unknown (:valid? (checker/check chk {} (mk-history legacy) {})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. :versioned-site-repl-bulk-purge

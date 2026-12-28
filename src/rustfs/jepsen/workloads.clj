@@ -24,12 +24,14 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
+            [rustfs.jepsen.suspended-versioning :as suspended]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.replacement-timeout :as replacement-timeout]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
@@ -996,6 +998,7 @@
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
    :availability availability/workload
    :expansion-gate expansion/workload
+   :list-pressure lp/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
@@ -1004,6 +1007,7 @@
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
    :scanner-local-checkpoint-retry swork/scanner-local-checkpoint-retry-workload
    :replacement-heal-delete awork/replacement-heal-delete-workload
+   :suspended-versioning suspended/workload
    :replacement-timeout replacement-timeout/workload
    :replacement-delete-remnant replacement-timeout/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
