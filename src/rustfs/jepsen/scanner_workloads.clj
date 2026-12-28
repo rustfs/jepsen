@@ -318,6 +318,27 @@
 (defn- usage-wait-sec [test]
   (or (:scanner-usage-wait-sec test) (:usage-wait-sec test) 30))
 
+(defn- wait-for-usage-leader
+  "S3 readiness can precede scanner election after a full restart.
+  Only an active leader with a publication epoch can establish the fence."
+  [http test]
+  (let [nodes (topo/site-a-nodes test)
+        deadline (+ (System/nanoTime) (* 1000000000 (long (usage-wait-sec test))))
+        probe (fn [member]
+                (let [resp (probe-admin http test (topo/endpoint-url member (:s3-port test))
+                                        (:scanner-status admin/paths))
+                      metrics (get (admin/response-json resp) "metrics")
+                      epoch (get-in metrics ["usage_publication" "scanner_epoch"])
+                      cycle (get metrics "current_cycle")]
+                  (when (and (true? (get metrics "leader_lock_held_by_this_process"))
+                             (number? epoch) (number? cycle))
+                    {:node member :epoch epoch :cycle cycle})))]
+    (loop []
+      (or (some probe nodes)
+          (when (and (seq nodes) (< (System/nanoTime) deadline))
+            (Thread/sleep 500)
+            (recur))))))
+
 (defn- wait-for-certified-usage
   "Poll `/v3/datausageinfo` until a fenced certified snapshot arrives or timeout."
   [http test endpoint bucket fence]
@@ -328,7 +349,7 @@
       (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
             doc (admin/response-json resp)
             measured (verified-bucket-usage doc bucket fence)]
-        (if (or measured (not live?) (>= (System/currentTimeMillis) deadline))
+        (if (or measured (nil? fence) (not live?) (>= (System/currentTimeMillis) deadline))
           {:resp resp :doc doc :measured measured}
           (do
             (Thread/sleep 1000)
@@ -853,16 +874,7 @@
                       (when (pos? active)
                         (Thread/sleep 500)
                         (recur)))))
-              leader (some (fn [member]
-                             (let [resp (probe-admin http test (topo/endpoint-url member (:s3-port test))
-                                                     (:scanner-status admin/paths))
-                                   metrics-doc (get (admin/response-json resp) "metrics")
-                                   epoch (get-in metrics-doc ["usage_publication" "scanner_epoch"])
-                                   cycle (get metrics-doc "current_cycle")]
-                               (when (and (true? (get metrics-doc "leader_lock_held_by_this_process"))
-                                          (number? epoch) (number? cycle))
-                                 {:node member :epoch epoch :cycle cycle})))
-                           (topo/site-a-nodes test))]
+              leader (wait-for-usage-leader http test)]
           (swap! state assoc :usage-fence leader)
           (if leader (assoc op :type :ok :value leader) (assoc op :type :fail :error :scanner-leader-unobserved)))
 

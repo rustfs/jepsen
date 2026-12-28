@@ -1560,3 +1560,20 @@
           (is (false? (:valid? res)) (str "expected failure for " expected-err))
           (is (some #(= expected-err (:type %)) (:errors res))
               (str "missing error " expected-err " in " (:errors res))))))))
+
+(deftest scanner-election-can-follow-s3-readiness
+  (let [calls (atom 0)
+        probe (fn [_]
+                (if (< (swap! calls inc) 3)
+                  {:status 503 :body "{}"}
+                  {:status 200
+                   :body "{\"metrics\":{\"leader_lock_held_by_this_process\":true,\"current_cycle\":7,\"usage_publication\":{\"scanner_epoch\":2}}}"}))
+        opts {:nodes ["n1" "n2"] :topology :4x4 :s3-port 9000}]
+    (with-redefs [admin/admin-request! probe]
+      (let [fence (#'sw/wait-for-usage-leader nil (assoc opts :scanner-usage-wait-sec 2))]
+        (is (= "n1" (:node fence)))
+        (is (== 2 (:epoch fence)))
+        (is (== 7 (:cycle fence)))
+        (is (= 3 @calls))))
+    (with-redefs [admin/admin-request! (constantly {:status 200 :body "{\"metrics\":{\"current_cycle\":3}}"})]
+      (is (nil? (#'sw/wait-for-usage-leader nil (assoc opts :scanner-usage-wait-sec 0)))))))
