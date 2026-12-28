@@ -904,6 +904,7 @@
                         (admin/response-json (probe-admin http test endpoint (:ilm-expiry-status admin/paths))))
               freshness (get-in scan-doc ["metrics" "usage_freshness"])
               dirty (get freshness "dirty_pending_buckets")
+              debt (get freshness "bucket_failure_debt")
               save-res (get freshness "last_usage_save_result")
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
@@ -969,7 +970,8 @@
                                  :incarnation-fence-mode fence-mode}
                                 (dissoc measured :certified-at)
                                 quiet-triad)
-                   (number? dirty) (assoc :bucket-failure-debt dirty)
+                   (some? dirty) (assoc :dirty-pending-buckets dirty)
+                   (some? debt) (assoc :bucket-failure-debt debt)
                    (and (:scanner-append-only? test) (some? visible))
                    (assoc :listed-keys (mapv :key listed))
                    (number? expected-live) (assoc :expected-objects expected-live)
