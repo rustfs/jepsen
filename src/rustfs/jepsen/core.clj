@@ -423,7 +423,9 @@
                                 (and (= :scanner-usage-convergence (:workload opts'))
                                      (:scanner-append-only? opts'))
                                 (assoc :temporal (temporal/non-quiescent-temporal-checker
-                                                  {:require-monotonic-evidence? true}))))
+                                                  {:require-monotonic-evidence? true
+                                                   :scanner-nodes (topo/site-a-nodes opts')
+                                                   :bucket (:bucket opts' "jepsen")}))))
                     :generator full-gen}
              (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
                                        (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
