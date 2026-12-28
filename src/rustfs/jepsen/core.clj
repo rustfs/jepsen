@@ -236,7 +236,7 @@
    [nil "--expansion-smoke" "Permit directory-only drives and label the expansion evidence smoke."
     :default false]
 
-   [nil "--upgrade-from-binary PATH" "Optional second Linux rustfs binary path for :rolling-upgrade / rollback nemesis cycles."
+   [nil "--upgrade-from-binary PATH" "Second Linux binary for rolling upgrades or rollback. Mixed-version replication requires the 1.0.3 source here and --candidate-sha256 for the target."
     :default nil]
 
    [nil "--slow-lock-delay-ms MS" "Target latency in milliseconds for :slow-lock-peer selective S3/RPC netem delay."
@@ -336,7 +336,11 @@
   constructor exactly once)."
   [opts]
   (let [expansion? (= :expansion-gate (:workload opts))
-        opts (if expansion? (expansion-options opts) opts)
+        opts (cond
+               expansion? (expansion-options opts)
+               (and (= :mixed-version-replication (:workload opts)) (:upgrade-from-binary opts))
+               (assoc opts :source-sha256 (file-sha256 (:upgrade-from-binary opts)))
+               :else opts)
         expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
         pools (if expand-single?
                 (max 2 (long (:pools opts 2)))

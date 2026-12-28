@@ -1,0 +1,93 @@
+(ns rustfs.jepsen.mixed-replication-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [jepsen.checker :as checker]
+            [jepsen.generator.test :as gt]
+            [rustfs.jepsen.db :as db]
+            [rustfs.jepsen.mixed-replication :as mixed]
+            [rustfs.jepsen.workloads :as workloads]))
+
+(def nodes ["a1" "a2" "a3" "b1" "b2" "b3"])
+(def opts {:nodes nodes :topology :dual-3x2 :faults #{:kill} :pools 1
+           :workload :mixed-version-replication :upgrade-from-binary "legacy" :local-binary "new"
+           :source-sha256 "legacy-sha" :candidate-sha256 "candidate-sha"})
+(def binaries
+  (merge (zipmap (take 3 nodes) (repeat {:process {:pid 123 :start-ticks "1234"} :version "rustfs 1.0.3" :sha256 "legacy-sha"}))
+         (zipmap (drop 3 nodes) (repeat {:process {:pid 123 :start-ticks "1234"} :version "rustfs 1.0.7" :sha256 "candidate-sha"}))))
+(defn version [k id] {:key k :version-id id :sha256 (str "sha" id)})
+(def seed {:old (version "wal/archive" "old") :new (version "wal/archive" "new")
+           :on (version "wal/marker" "m") :off (version "keep/marker" "n")
+           :soft (version "soft/archive" "s") :soft-marker "sm"})
+(def deletion {:outage [{"b3" :down} {"b3" :down}] :removed "old" :removed-soft ["s" "sm"] :on-marker "on" :off-marker "off"
+               :wal-control (version "wal/later" "wc") :keep-control (version "keep/later" "kc")
+               :soft-control (version "soft/later" "sc")})
+(defn inventory [deleted]
+  (into {} (for [n nodes] [n (#'mixed/expected seed deleted (.startsWith n "a"))])))
+(defn done [f v] {:process 0 :f f :type :ok :value v})
+(defn nem [f v] {:process :nemesis :f f :type :info :value v})
+(def complete
+  [(done :mixed-prepare {:binaries binaries :seed seed :rows (inventory nil)
+                          :baseline (zipmap nodes (repeat (#'mixed/expected (dissoc seed :soft-marker) nil true)))})
+   (nem :kill {"b3" :killed})
+   (done :mixed-delete deletion)
+   (nem :start {"b3" :started})
+   (nem :wait-cluster-ready :all-nodes-ready)
+   (done :mixed-converged (inventory deletion))
+   (done :mixed-final {:binaries (assoc-in binaries ["b3" :process :pid] 456) :rows (inventory deletion)})])
+
+(deftest source-binary-and-target-binary-are-independent
+  (is (contains? workloads/explicitly-configured-workloads :mixed-version-replication))
+  (is (some? (:phased-generator-fn (mixed/workload opts))))
+  (doseq [n (take 3 nodes)]
+    (is (= ["legacy" "legacy-sha"] ((juxt :local-binary :candidate-sha256) (db/release-for-node opts n)))))
+  (doseq [n (drop 3 nodes)] (is (= opts (db/release-for-node opts n))))
+  (is (thrown? Exception (mixed/workload (assoc opts :source-sha256 "candidate-sha"))))
+  (is (thrown? Exception (mixed/workload (assoc opts :faults #{}))))
+  (let [xml (#'mixed/config-xml "arn:rustfs:replication::test:target")]
+    (is (= 2 (count (re-seq #"<DeleteReplication><Status>Enabled" xml))))
+    (is (= 1 (count (re-seq #"<DeleteMarkerReplication><Status>Disabled" xml))))
+    (is (= 2 (count (re-seq #"<DeleteMarkerReplication><Status>Enabled" xml))))
+    (is (= 1 (count (re-seq #"<DeleteReplication><Status>Disabled" xml))))))
+
+(deftest cross-version-evidence
+  (let [check #(:valid? (checker/check (mixed/replication-checker) opts % {}))]
+    (is (true? (check complete)))
+    (is (= {["wal/marker" "on" true] 1 ["soft/archive" "sm" true] 1}
+           (get-in complete [6 :value :rows "b2" :markers])))
+    (is (= ["n" "shan"] (get-in complete [6 :value :rows "b2" :current "keep/marker"])))
+    (is (= ["s" "shas"] (get-in complete [6 :value :rows "b2" :soft])))
+    (is (= :absent (get-in complete [6 :value :rows "a2" :soft])))
+    (is (= :absent (get-in complete [6 :value :rows "b2" :current "soft/archive"])))
+    (testing "no proof of version skew, active outage or complete verification"
+      (doseq [h [(pop complete)
+                 (assoc-in complete [0 :value :binaries "a1" :version] "rustfs 1.0.30")
+                 (assoc-in complete [6 :value :binaries "b2" :sha256] "legacy-sha")
+                 (assoc-in complete [6 :value :binaries] binaries)
+                 (assoc-in complete [2 :value :outage] [{"b3" :down}])
+                 (assoc-in complete [2 :value :removed] "new")
+                 (assoc-in complete [2 :value :removed-soft] ["s"])
+                 (update-in complete [0 :value :baseline] dissoc "b2")
+                 (assoc-in complete [1 :value] {"a1" :killed})
+                 (update-in complete [6 :value :rows] dissoc "b1")
+                 (update-in complete [0 :value :rows] dissoc "b3")]]
+        (is (= :unknown (check h)))))
+    (testing "hanging old-version DELETE, disabled marker leak, later resurrection and failed final"
+      (doseq [h [(assoc-in complete [5 :value "b2" :older] ["old" "shaold"])
+                 (assoc-in complete [6 :value :rows "b3" :soft] :absent)
+                 (assoc-in complete [6 :value :rows "a3" :soft] ["s" "shas"])
+                 (update-in complete [6 :value :rows "b1" :markers] dissoc ["soft/archive" "sm" true])
+                 (update-in complete [0 :value :rows "b1" :markers] dissoc ["soft/archive" "sm" true])
+                 (assoc-in complete [6 :value :rows "b1" :versions ["wal/archive" "old" false]] 1)
+                 (assoc-in complete [6 :value :rows "b1" :markers ["keep/marker" "off" true]] 1)
+                 (assoc-in complete [6 :value :rows "b2" :markers] {})
+                 (assoc-in complete [6 :value :rows "a1" :markers] {})
+                 (assoc-in complete [6 :value :rows "b3" :current "wal/marker"] ["m" "sham"])
+                 (assoc-in complete [0 :value :rows "b1" :older] :absent)
+                 (assoc-in complete [6 :type] :fail)]]
+        (is (false? (check h)))))))
+
+(deftest kill-and-restart-bracket-source-delete
+  (let [gen ((:phased-generator-fn (mixed/workload opts)) opts nil nil)
+        scheduled (vec (take-nth 2 (gt/perfect* opts (gt/n+nemesis-context 6) gen)))]
+    (is (= (mapv :f complete) (mapv :f scheduled)))
+    (is (= [["b3"] ["b3"]] (mapv :value (filter #(#{:kill :start} (:f %)) scheduled))))
+    (is (= [:kill :start :wait-cluster-ready] (mapv :f (filter #(= :nemesis (:process %)) scheduled))))))
