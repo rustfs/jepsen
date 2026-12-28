@@ -15,6 +15,7 @@
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-checkers :as scheck]
+            [rustfs.jepsen.scanner-hdd-debt :as hdd-debt]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- node-client
@@ -1511,9 +1512,17 @@
                                             (future [n (hdd-replica http test bucket written fence n)]))
                                           (topo/site-a-nodes test))]
                            (into {} (map deref jobs))))
-              leader (hdd-leader http test)
+              before (hdd-leader http test)
+              point (when (and before (= (set (:nodes test)) (set (keys replicas)))
+                               (every? #(= :certified (:usage-state %)) (vals replicas)))
+                      (hdd-debt/read-sample! test fence before))
+              leader (if point (hdd-leader http test) before)
+              sample (when (= (select-keys before [:node :epoch]) (select-keys leader [:node :epoch]))
+                       point)
               freshness (:freshness leader)
-              debt (get freshness "bucket_failure_debt")
+              debt (if (:scanner-hdd-debt-log test)
+                     (:value sample)
+                     (get freshness "bucket_failure_debt"))
               timeouts (map :bkp-timeouts (vals replicas))
               row (get replicas (:node leader))]
           (assoc op :type :ok
@@ -1525,6 +1534,8 @@
                                                        (boolean (seq (:part-path orphan-residue))))
                          :final-cycle (:cycle leader)
                          :final-epoch (:epoch leader)
+                         :final-leader (:node leader)
+                         :debt-sample sample
                          :usage-state (:usage-state row)
                          :expected-objects (count written)
                          :observed-objects (:observed-objects row)
@@ -1679,6 +1690,8 @@
   (when-not (and (= #{:slow-disk} (:faults opts))
                  (>= (count (:nodes opts)) 3) (not (topo/dual-site? (:topology opts))))
     (throw (ex-info "Requires one site, >=3 nodes and --faults slow-disk" {})))
+  (when (and (:scanner-hdd-debt-log opts) (not (hdd-debt/supported? opts)))
+    (throw (ex-info "--scanner-hdd-debt-log requires one 4x1 pool" {})))
   (let [n (atom 0)
         seed-count (max 4 (:key-count opts 4))
         stream (fn [phase seconds]
