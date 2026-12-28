@@ -399,6 +399,10 @@
                    (concat [start] during [(assoc end :value []) final-ok])
                    (concat [start] during [end (assoc-in final-ok [:value :objects] {})])]]
         (is (= :unknown (:valid? (run ops))) (pr-str ops)))
+      (is (true? (:valid? (run (concat [start] during [end start end final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [end start final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [start end final-ok])))))
+      (is (= :unknown (:valid? (run (concat [start] during [end start final-ok end])))))
       (let [res (run (concat [start] during [end final-ok]))]
         (is (true? (:valid? res)))
         (is (= 42.5 (get-in res [:put-latency-ms :p50])))))

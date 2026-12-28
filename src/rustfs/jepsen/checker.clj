@@ -1670,21 +1670,26 @@
                                     false))) history)
         windows (for [{:keys [index value]} injections
                       :let [target [(:node value) (:dir value)]
-                            tail (drop-while #(<= (:index %) index) history)
+                            ;; Never borrow a restoration from the next injection.
+                            tail (->> history (drop-while #(<= (:index %) index))
+                                      (take-while #(not (and (= :nemesis (:process %))
+                                                             (= :slow-disk (:f %))))))
                             stop (first (filter #(and (= :nemesis (:process %))
                                                       (= :restore-slow-disk (:f %))) tail))
                             restored (first (filter #(and (nemesis-result? :restore-slow-disk %)
                                                           (sequential? (:value %))
                                                           (some #{target} (:value %))) tail))
-                            during? (fn [op] (< index (:start op) (:index op) (:index stop)))]
-                      :when (and stop restored (some during? writes) (some during? reads))]
-                  {:start index :restore (:index restored) :target target})
-        last-window (last windows)
+                            during? (fn [op] (and stop (< index (:start op) (:index op) (:index stop))))]]
+                  {:start index :restore (:index restored) :target target
+                   :traffic? (boolean (and (some during? writes) (some during? reads)))})
+        witness (last (filter :traffic? windows))
+        final-restore (:restore (last windows))
         acked (set (map #(get-in % [:value :key]) writes))]
-    (when (and last-window
-               (>= (:restore last-window) (:index (last injections)))
-               (complete-readbacks? test verifies (:restore last-window) acked false))
-      last-window)))
+    ;; A short last window can be closed before a PUT completes. It cannot
+    ;; witness traffic, but it must still be restored before final reads.
+    (when (and witness (every? :restore windows)
+               (complete-readbacks? test verifies final-restore acked false))
+      (assoc witness :final-restore final-restore :restored-windows (count windows)))))
 
 (defn crash-recovery-checker
   "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
