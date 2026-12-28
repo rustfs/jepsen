@@ -10,6 +10,7 @@
             [jepsen.control :as ctl]
             [rustfs.jepsen.nemesis :as rnem]
             [jepsen.generator :as gen]
+            [jepsen.generator.context :as gctx]
             [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
@@ -310,32 +311,117 @@
 (deftest quota-v2-sharded-chaos-checker-test
   (let [chk (ac/quota-v2-sharded-chaos-checker)
         lim (* 16 1024 1024)
+        cluster-test {:bucket "q" :nodes ["n1" "n2" "n3"] :s3-port 9000}
         base [{:process 0 :type :ok :f :qv2-put
                :value {:key "qv2/k1" :write-bytes 131072 :live-bytes-before 0 :live-bytes-after 131072 :limit-bytes lim}}
               {:process 1 :type :ok :f :qv2-trailing-slash-put
                :value {:key "qv2/dir/" :write-bytes 65536 :live-bytes-before 131072 :live-bytes-after 196608 :limit-bytes lim}}
               {:process 2 :type :ok :f :qv2-upload-part
                :value {:key "qv2/mpu" :write-bytes 5242880 :aborted? true :live-bytes-before 196608 :live-bytes-after 196608 :limit-bytes lim}}
+              {:process 0 :type :fail :f :qv2-put
+               :value {:key "qv2/over-quota-post-heal" :write-bytes (+ lim 65536) :live-bytes-before 196608
+                       :limit-bytes lim :over-quota-probe? true :quota-exceeded? true :code "QuotaExceeded"}
+               :error [:definite-fail 403 "QuotaExceeded" "Bucket quota exceeded"]}
               {:process 0 :type :ok :f :qv2-final-verify
-               :value {:limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}]]
-    (testing "PASS when all low-water writes succeed and usage stays within hard quota"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when quota unconfigured or no writes verified"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (last base) [:value :unconfigured?] true)]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (pop base)) {})))))
-    (testing "FAIL on false QuotaExceeded below 50% limit or admitted over-quota write"
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n1:9000" :limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}
+              {:process 1 :type :ok :f :qv2-final-verify
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n2:9000" :limit-bytes lim :reported-used-bytes 196608 :live-committed-bytes 196608}}
+              {:process 2 :type :ok :f :qv2-final-verify
+               :value {:bucket "q" :stats-bucket "q" :config-status 200 :stats-status 200
+                       :protocol 2 :config-limit-bytes lim :mode :hard
+                       :endpoint "http://n3:9000" :limit-bytes lim :reported-used-bytes 200704 :live-committed-bytes 196608}}]]
+    (testing "PASS when low-water writes succeed, over-quota probe is rejected, and all nodes converge within drift bound"
+      (let [res (checker/check chk cluster-test (mk-history base) {})]
+        (is (true? (:valid? res)))
+        (is (= 3 (:verified-endpoints res)))
+        (is (= 4096 (:max-observed-drift-bytes res)))
+        (is (= (* 256 1024) (:drift-bound-bytes res)))))
+    (testing "A quota service outage is not a low-water quota rejection"
+      (let [unavailable {:process 0 :type :info :f :qv2-put
+                         :value {:key "qv2/k2" :write-bytes 131072 :live-bytes-before 196608
+                                 :limit-bytes lim :quota-exceeded? false}
+                         :error [:indeterminate 503 "ServiceUnavailable" "quota service unavailable"]}]
+        (is (true? (:valid? (checker/check chk cluster-test (mk-history (conj base unavailable)) {}))))))
+    (testing ":unknown when quota unconfigured, over-quota probe never rejected, or fewer than all cluster nodes verified"
+      (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history [(assoc-in (last base) [:value :unconfigured?] true)]) {}))))
+      (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history (subvec base 0 4)) {}))))
+      (doseq [history [(assoc-in base [6 :value :endpoint] "http://unrelated:9000")
+                       (assoc-in base [6 :value :endpoint] "http://n1:9000")
+                       (assoc-in base [6 :value :reported-used-bytes] -1)
+                       (assoc-in base [6 :value :reported-used-bytes] nil)
+                       (assoc-in base [6 :value :stats-status] 503)
+                       (assoc-in base [6 :value :config-status] 503)
+                       (assoc-in base [6 :value :stats-bucket] "another")
+                       (assoc-in base [6 :value :config-limit-bytes] 1000)
+                       (assoc-in base [6 :value :protocol] 1)
+                       (assoc-in base [5 :value :protocol] nil)
+                       (assoc-in base [3 :value :quota-exceeded?] false)
+                       (assoc-in base [3 :error] [:indeterminate 503 "ServiceUnavailable" "quota service unavailable"])
+                       (assoc-in base [3 :type] :info)
+                       (assoc-in base [3 :value :key] "qv2/over-quota-during")
+                       (conj base (last base))]]
+        (is (not= true (:valid? (checker/check chk cluster-test (mk-history history) {})))))
+      ;; Missing over-quota probe rejection -> :unknown (anti-vacuous)
+      (let [no-over-probe (vec (concat (subvec base 0 3) (subvec base 4)))]
+        (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history no-over-probe) {})))))
+      ;; Only 1 of 3 nodes verified -> :unknown
+      (let [one-node-only (subvec base 0 5)]
+        (is (= :unknown (:valid? (checker/check chk cluster-test (mk-history one-node-only) {}))))))
+    (testing "FAIL on false QuotaExceeded below 50% limit, admitted over-quota probe, |reported - live| drift exceeded, or cross-node divergence"
       (let [false-qe (conj base {:process 1 :type :fail :f :qv2-put
                                  :value {:key "qv2/k2" :write-bytes 131072 :live-bytes-before 196608
                                          :limit-bytes lim :quota-exceeded? true}
                                  :error [:definite-fail 403 "QuotaExceeded" "quota exceeded"]})
-            over-admitted (conj base {:process 1 :type :ok :f :qv2-put
-                                      :value {:key "qv2/big" :write-bytes 1048576
-                                              :live-bytes-before lim :live-bytes-after (+ lim 1048576)
-                                              :limit-bytes lim}})
-            over-final (assoc-in base [3 :value :reported-used-bytes] (+ lim 4096))]
-        (is (= :false-quota-exceeded-below-half-limit (-> (checker/check chk nil (mk-history false-qe) {}) :errors first :type)))
-        (is (= :over-quota-write-admitted (-> (checker/check chk nil (mk-history over-admitted) {}) :errors first :type)))
-        (is (= :post-heal-usage-exceeds-hard-quota (-> (checker/check chk nil (mk-history over-final) {}) :errors first :type)))))))
+            over-probe-admitted (conj base {:process 1 :type :ok :f :qv2-put
+                                            :value {:key "qv2/over-quota-admitted" :write-bytes (+ lim 65536)
+                                                    :live-bytes-before 196608 :live-bytes-after (+ 196608 lim 65536)
+                                                    :limit-bytes lim :over-quota-probe? true}})
+            over-final (assoc-in base [4 :value :reported-used-bytes] (+ lim 4096))
+            drift-exceeded (assoc-in base [4 :value :reported-used-bytes] (+ 196608 (* 512 1024)))
+            reported-diverge (-> base
+                                 (assoc-in [4 :value :reported-used-bytes] 196608)
+                                 (assoc-in [5 :value :reported-used-bytes] (+ 196608 (* 512 1024))))
+            live-diverge (assoc-in base [5 :value :live-committed-bytes] (+ 196608 131072))]
+        (is (= :false-quota-exceeded-below-half-limit (-> (checker/check chk cluster-test (mk-history false-qe) {}) :errors first :type)))
+        (is (= :over-quota-write-admitted (-> (checker/check chk cluster-test (mk-history over-probe-admitted) {}) :errors first :type)))
+        (is (= :post-heal-usage-exceeds-hard-quota (-> (checker/check chk cluster-test (mk-history over-final) {}) :errors first :type)))
+        (is (= :quota-reported-live-drift-exceeded (-> (checker/check chk cluster-test (mk-history drift-exceeded) {}) :errors first :type)))
+        (is (some #(= :quota-cross-node-reported-divergence (:type %))
+                  (:errors (checker/check chk cluster-test (mk-history reported-diverge) {}))))
+        (is (= :quota-cross-node-live-divergence (-> (checker/check chk cluster-test (mk-history live-diverge) {}) :errors first :type)))
+        ;; Tight explicit drift bound catches small 4 KiB drift on node 3
+        (is (= :quota-reported-live-drift-exceeded
+               (-> (checker/check chk cluster-test (mk-history base) {:max-quota-drift-bytes 1024}) :errors first :type)))))))
+
+(deftest quota-v2-workload-emits-over-quota-probes-and-verifies-all-nodes-test
+  (let [opts {:bucket "qv2-bkt" :quota-limit-bytes 65536 :nodes ["n1" "n2" "n3"] :s3-port 9000}
+        wl (aw/quota-v2-sharded-chaos-workload opts)
+        c (assoc (:client wl) :conn :c :http :h :endpoint "http://n1:9000")
+        test-map (merge opts {:concurrency 3})
+        ctx (gctx/context test-map)
+        complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 1000000)))
+        final-ops (gtest/invocations (gtest/simulate test-map ctx (gen/clients (:final-generator wl)) complete))
+        main-ops (gtest/invocations (gtest/simulate test-map ctx (gen/clients (gen/limit 200 (:generator wl))) complete))
+        over-ops (filter #(true? (get-in % [:value :over-quota-probe?])) final-ops)
+        main-over-ops (filter #(true? (get-in % [:value :over-quota-probe?])) main-ops)
+        verify-ops (filter #(= :qv2-final-verify (:f %)) final-ops)]
+    (is (= 1 (count over-ops)))
+    (is (> (get-in (first over-ops) [:value :size]) 65536))
+    (is (pos? (count main-over-ops)))
+    (is (every? #(> (get-in % [:value :size]) 65536) main-over-ops))
+    (is (= 3 (count verify-ops)))
+    (is (= #{0 1 2} (set (map :process verify-ops))))
+    (testing "client preserves :over-quota-probe? true on QuotaExceeded rejection"
+      (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "quota exceeded" {:class :definite-fail :status 403 :code "QuotaExceeded" :message "Bucket quota exceeded"})))
+                    s3/classify-exception ex-data]
+        (let [res (client/invoke! c opts (first over-ops))]
+          (is (= :fail (:type res)))
+          (is (true? (get-in res [:value :over-quota-probe?])))
+          (is (true? (get-in res [:value :quota-exceeded?]))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. :slow-lock-rpc-h2-chaos
@@ -1432,3 +1518,43 @@
                (-> (checker/check chk nil (mk-history dup-sched) {}) :errors first :type)))
         (is (= :mrf-responsibility-not-cleared-after-recheck
                (-> (checker/check chk nil (mk-history not-cleared) {}) :errors first :type)))))))
+
+(deftest quota-v2-wire-evidence-per-endpoint
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0 :quota-limit-bytes 1024}
+        c (:client (aw/quota-v2-sharded-chaos-workload opts))
+        reqs (atom [])
+        samples (atom [])
+        invoke (fn [node]
+                 (:value (client/invoke! (assoc c :endpoint (str "http://" node ":9100"))
+                                         opts {:type :invoke :f :qv2-final-verify})))
+        response (fn [{:keys [method path] :as req}]
+                   (swap! reqs conj req)
+                   (cond
+                     (= "PUT" method) {:status 200}
+                     (= "/rustfs/admin/v3/quota/q" path)
+                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":1024,\"quota_type\":\"HARD\",\"reservation_protocol\":2}"}
+                     (= "/rustfs/admin/v3/quota-stats/q" path)
+                     (let [doc (first @samples)]
+                       (swap! samples rest) doc)))
+        no-usage {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":null,\"size\":0}"}
+        measured {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":0}"}]
+    (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
+                  admin/make-http-client (constantly :h) admin/close-http-client! (constantly nil)
+                  s3/ensure-bucket! (constantly nil) s3/list-objects! (constantly [])
+                  admin/admin-request! response]
+      (client/setup! c opts)
+      (is (== 2 (get (admin/parse-json-body (first @reqs)) "reservation_protocol")))
+      (reset! samples [no-usage {:status 503} measured])
+      (let [missing (invoke "n1") failed (invoke "n2") zero (invoke "n2")]
+        (is (nil? (:reported-used-bytes missing)))
+        (is (= :quota-unmeasured (:reason missing)))
+        (is (= 503 (:stats-status failed)))
+        (is (= :quota-stats-unavailable (:reason failed)))
+        (is (admin/quota-evidence? "q" 2 1024 zero))
+        (is (= 0 (:reported-used-bytes zero)))
+        (is (= ["http://n2:9100" "http://n2:9100"] (mapv :endpoint (take-last 2 @reqs)))))
+      (reset! samples [no-usage measured])
+      (let [v (admin/await-quota-evidence! {:endpoint "http://n1:9100" :bucket "q" :protocol 2
+                                          :limit-bytes 1024 :quota-wait-ms 2000 :live-bytes 0})]
+        (is (= 0 (:reported-used-bytes v)))
+        (is (empty? @samples))))))

@@ -1611,6 +1611,86 @@
       versions (assoc :version-batch-acknowledged? (:acked? versions)
                       :version-errors (vec version-errors)))))
 
+(defn- nemesis-result? [f op]
+  (and (= :nemesis (:process op)) (= f (:f op)) (= :info (:type op))
+       (not (:error op)) (not (:exception op)) (some? (:value op))))
+
+(defn- complete-object? [obs]
+  (or (false? (:found? obs))
+      (and (true? (:found? obs)) (string? (:sha256 obs)) (seq (:sha256 obs)))))
+
+(defn- complete-readbacks? [test verifies after keys list?]
+  (let [expected (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
+        recovered (filter #(and after (> (:start %) after)) verifies)]
+    (and (seq expected)
+         (= (frequencies expected) (frequencies (map #(get-in % [:value :endpoint]) recovered)))
+         (every? (fn [{:keys [value]}]
+                   (and (or (not list?) (sequential? (:listed-keys value)))
+                        (every? #(complete-object? (get-in value [:objects %])) keys)))
+                 recovered))))
+
+(defn- crash-window [test history by-key verifies]
+  (let [nodes (map topo/node-name (:nodes test))
+        stopped (zipmap nodes (repeat :killed))
+        started (zipmap nodes (repeat :started))
+        receipt? (fn [f expected op]
+                   (and (seq nodes) (nemesis-result? f op) (map? (:value op))
+                        (= expected (into {} (map (fn [[n status]] [(topo/node-name n) status]))
+                                          (:value op)))))
+        crash (last (filter #(receipt? :crash-all stopped %) history))
+        restart (when crash (first (filter #(and (> (:index %) (:index crash))
+                                                 (receipt? :restart-all started %)) history)))
+        acked (for [[k intervals] by-key :when (some #(= :ok (:type %)) intervals)] k)
+        witnessed? (fn [k]
+                     (let [candidates (:candidates (terminal-candidates (get by-key k)))]
+                       (and crash (seq candidates)
+                            (every? #(and (= :durable-put (:f %)) (= :ok (:type %))
+                                          (< (:end %) (:index crash))) candidates))))
+        witness-keys ["crash-witness-inline" "crash-witness-striped"]
+        wrote? (if (= :crash-recovery (:workload test))
+                 (every? witnessed? witness-keys)
+                 (some witnessed? acked))]
+    {:crash-completed? (boolean crash)
+     :restart-completed? (boolean restart)
+     :covered? (boolean (and wrote? restart
+                             (complete-readbacks? test verifies (:index restart) acked true)))}))
+
+(defn- slow-disk-window [test history by-key verifies]
+  (let [nodes (set (map topo/node-name (:nodes test)))
+        drives (get-in topo/topologies [(:topology test) :drives-per-node])
+        dirs (set (map topo/data-dir (range 1 (inc (or drives 0)))))
+        writes (paired-ok-ops history #{:hdd-put})
+        reads (filter #(true? (get-in % [:value :found?])) (paired-ok-ops history #{:hdd-get}))
+        injections (filter (fn [{:keys [value] :as op}]
+                             (and (nemesis-result? :slow-disk op) (map? value)
+                                  (nodes (topo/node-name (:node value))) (dirs (:dir value))
+                                  (case (:mode value)
+                                    "io-stress" true
+                                    "cgroup-v2" (boolean (re-matches #"[0-9]+:[0-9]+" (str (:maj-min value))))
+                                    false))) history)
+        windows (for [{:keys [index value]} injections
+                      :let [target [(:node value) (:dir value)]
+                            ;; Never borrow a restoration from the next injection.
+                            tail (->> history (drop-while #(<= (:index %) index))
+                                      (take-while #(not (and (= :nemesis (:process %))
+                                                             (= :slow-disk (:f %))))))
+                            stop (first (filter #(and (= :nemesis (:process %))
+                                                      (= :restore-slow-disk (:f %))) tail))
+                            restored (first (filter #(and (nemesis-result? :restore-slow-disk %)
+                                                          (sequential? (:value %))
+                                                          (some #{target} (:value %))) tail))
+                            during? (fn [op] (and stop (< index (:start op) (:index op) (:index stop))))]]
+                  {:start index :restore (:index restored) :target target
+                   :traffic? (boolean (and (some during? writes) (some during? reads)))})
+        witness (last (filter :traffic? windows))
+        final-restore (:restore (last windows))
+        acked (set (map #(get-in % [:value :key]) writes))]
+    ;; A short last window can be closed before a PUT completes. It cannot
+    ;; witness traffic, but it must still be restored before final reads.
+    (when (and witness (every? :restore windows)
+               (complete-readbacks? test verifies final-restore acked false))
+      (assoc witness :final-restore final-restore :restored-windows (count windows)))))
+
 (defn crash-recovery-checker
   "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
   metadata/tags) survive simultaneous full-cluster power-loss kills with bit-exact
@@ -1621,12 +1701,11 @@
   (reify checker/Checker
     (check [_ test history _opts]
       (let [by-key (mutation-intervals history #{:durable-put :durable-delete})
-            crashes (filter #(and (= :nemesis (:process %))
-                                  (#{:crash-all :kill} (:f %)))
-                            history)
+            crashes (filter #(nemesis-result? :crash-all %) history)
             verifies (paired-ok-ops history #{:crash-final-verify})
-            evidence (when delete-log-witnesses
-                       (crash-recovery-evidence test history by-key verifies delete-log-witnesses))
+            evidence (if delete-log-witnesses
+                       (crash-recovery-evidence test history by-key verifies delete-log-witnesses)
+                       (crash-window test history by-key verifies))
             errors
             (vec
              (concat
@@ -1645,7 +1724,7 @@
                                      obs (get objects k)
                                      found? (boolean (:found? obs))]
                                :let [e (cond
-                                         (and (not found?) (not can-be-absent?))
+                                         (and (false? (:found? obs)) (not can-be-absent?))
                                          {:type :acknowledged-write-lost-after-crash
                                           :endpoint endpoint :key k :expected-shas valid-shas}
 
@@ -1657,11 +1736,11 @@
                                          {:type :deleted-key-listed-after-crash
                                           :endpoint endpoint :key k}
 
-                                         (and found? (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                         (and found? (:sha256 obs) (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
                                          {:type :payload-corrupted-after-crash
                                           :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)}
 
-                                         (and (not can-be-absent?) (not (contains? listed-set k)))
+                                         (and (sequential? listed-keys) (not can-be-absent?) (not (contains? listed-set k)))
                                          {:type :committed-key-missing-from-list-after-crash
                                           :endpoint endpoint :key k})]
                                :when e]
@@ -1670,7 +1749,8 @@
               (:version-errors evidence)
               (when (> (count verifies) 1)
                 (let [obs-sets (mapv #(get-in % [:value :objects]) verifies)]
-                  (when-not (apply = obs-sets)
+                  (when (and (every? (fn [obs] (every? #(complete-object? (get obs %)) (keys by-key))) obs-sets)
+                             (not (apply = obs-sets)))
                     [{:type :cross-node-divergence-after-crash
                       :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))]
         (cond-> {:valid? (cond
@@ -2121,7 +2201,8 @@
                                  :key key :expected valid-shas :actual actual-sha256}))]
                   :when err]
               err)
-            verifies (filter #(= :hdd-final-verify (:f %)) ok-ops)
+            verifies (paired-ok-ops history #{:hdd-final-verify})
+            fault (slow-disk-window test history by-key verifies)
             final-errors
             (concat
              (for [op verifies
@@ -2137,10 +2218,10 @@
                                     found? (boolean (:found? obs))]
                               :when (seq acked)
                               :let [e (cond
-                                        (not found?)
+                                        (false? (:found? obs))
                                         {:type :hdd-slow-disk-lost-acknowledged-write :endpoint endpoint :key k}
 
-                                        (and (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                        (and (:sha256 obs) (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
                                         {:type :hdd-slow-disk-corrupt-or-stale-value
                                          :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)})]
                               :when e]
@@ -2148,14 +2229,16 @@
                err)
              (when (> (count verifies) 1)
                (let [obs (mapv #(get-in % [:value :objects]) verifies)]
-                 (when-not (apply = obs)
+                 (when (and (every? (fn [v] (every? #(complete-object? (get v %)) (keys by-key))) obs)
+                            (not (apply = obs)))
                    [{:type :hdd-cross-node-divergence
                      :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
             errors (vec (concat mid-read-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? puts) (empty? reads) (empty? verifies)) :unknown
+                   (or (empty? puts) (empty? reads) (empty? verifies) (nil? fault)) :unknown
                    :else true)
+         :slow-disk-window fault
          :tracked-keys (count by-key)
          :ok-puts (count puts)
          :ok-reads (count reads)
