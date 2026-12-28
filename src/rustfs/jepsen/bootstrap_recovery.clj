@@ -82,6 +82,31 @@
                  :matches? (= digest (:sha256 (s3/get-object! conn bucket marker)))
                  :listed? (= [marker] (mapv :key (s3/list-objects! conn bucket :prefix "bootstrap/")))})))))))
 
+(defn- complete? [nodes snapshots]
+  (let [rows (vals snapshots)
+        sets (get (first rows) :sets)
+        ids (set (map :drive rows))]
+    (and (= 4 (count nodes) (count (set nodes)))
+         (= (set nodes) (set (keys snapshots)))
+         (every? #(and (true? (:matches? %)) (true? (:listed? %))
+                       (not (str/blank? (:deployment %))) (not (str/blank? (:drive %)))) rows)
+         (= 1 (count (set (map :deployment rows))) (count (set (map :sets rows))) (count sets))
+         (= 4 (count ids) (count (first sets)))
+         (= ids (set (first sets))))))
+
+(defn- wait-for-members! [test digest]
+  ;; A coordinator can serve S3 requests using its peers while its own
+  ;; replacement format is still being populated.
+  (let [deadline (+ (System/nanoTime) (* 1000000000 (:ready-timeout-sec test 90)))]
+    (loop []
+      (let [result (try {:after (cluster-io! test digest)}
+                        (catch Exception e
+                          {:failure (str (class e)) :message (.getMessage e)}))]
+        (if (or (complete? (:nodes test) (:after result))
+                (>= (System/nanoTime) deadline))
+          result
+          (do (Thread/sleep 1000) (recur)))))))
+
 (defn- exercise! [{:keys [nodes bucket workload] :as test}]
   (let [fresh? (= :interrupted-first-format workload)
         plan (when fresh? (layout nodes))
@@ -100,18 +125,6 @@
         (assoc receipt :ready ready :after (cluster-with-s3-client! test digest)))
       (catch Exception e
         (assoc receipt :failure (str (class e)) :message (.getMessage e))))))
-
-(defn- complete? [nodes snapshots]
-  (let [rows (vals snapshots)
-        sets (get (first rows) :sets)
-        ids (set (map :drive rows))]
-    (and (= 4 (count nodes) (count (set nodes)))
-         (= (set nodes) (set (keys snapshots)))
-         (every? #(and (true? (:matches? %)) (true? (:listed? %))
-                       (not (str/blank? (:deployment %))) (not (str/blank? (:drive %)))) rows)
-         (= 1 (count (set (map :deployment rows))) (count (set (map :sets rows))) (count sets))
-         (= 4 (count ids) (count (first sets)))
-         (= ids (set (first sets))))))
 
 (defn verdict [{:keys [nodes workload]} {:keys [stage before after ready failure]}]
   (let [fresh? (= :interrupted-first-format workload)
