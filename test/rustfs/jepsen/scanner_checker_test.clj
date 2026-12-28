@@ -1461,6 +1461,14 @@
         run (fn [& finals] (check-usage {:nodes [:n1 :n2]}
                                         (into [poll n2 restart poll] finals)))]
     (is (true? (:valid? (run n1 n2))))
+    (testing "live evidence and recovered coordinator coverage are independent"
+      (let [regression (run (usage-sample :initial) n1 n2)
+            uncovered (check-usage {:nodes [:n1 :n2]} [n1 n2])]
+        (is (false? (:valid? regression)))
+        (is (empty? (:missing-nodes regression)))
+        (is (= :unknown (:valid? uncovered)))
+        (is (seq (:missing-evidence uncovered)))
+        (is (empty? (:missing-nodes uncovered)))))
     (doseq [res [(run n1) (run n1 n1) (run n1 (final "other"))
                  (run n1 (assoc n2 :type :fail)) (run n1 (assoc n2 :type :info))
                  (run n1 (assoc-in n2 [:value :admin-unavailable?] true))

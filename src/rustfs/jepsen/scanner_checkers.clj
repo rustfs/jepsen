@@ -893,7 +893,10 @@
       (let [legacy? (and (:legacy-usage-poll? test) (not (:scanner-append-only? test)))
             polls (usage-poll-analysis test history legacy?)
             nodes (set (topo/site-a-nodes test))
-            check-final (partial check-usage-final test history polls)]
+            ;; A live regression invalidates the run, but does not turn a
+            ;; successful post-heal LIST into a missing coordinator.
+            check-final (partial check-usage-final test history
+                                 (if (seq nodes) (select-keys polls [:poll-counts]) polls))]
         (if (empty? nodes)
           ;; Offline histories without a configured cluster use a single final.
           (check-final (last-verification history :scanner-usage-verify))
@@ -916,7 +919,8 @@
                          (seq divergent) (conj {:type :usage-final-disagreement :fields divergent}))]
             {:valid? (cond
                        (seq errors) false
-                       (or (seq missing) (not= counts (zipmap nodes (repeat 1)))) :unknown
+                       (or (seq (:missing-evidence polls)) (seq missing)
+                           (not= counts (zipmap nodes (repeat 1)))) :unknown
                        :else true)
              :incarnation-fence-mode (:incarnation-fence-mode (first checks))
              :poll-counts (:poll-counts polls)
