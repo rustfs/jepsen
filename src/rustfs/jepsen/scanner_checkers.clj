@@ -6,7 +6,8 @@
   evidence as `:valid? :unknown` (never a vacuous `true`!), while failing closed
   (`:valid? false`) on any observed invariant violation."
   (:require [clojure.string :as str]
-            [jepsen.checker :as checker]))
+            [jepsen.checker :as checker]
+            [rustfs.jepsen.topology :as topo]))
 
 (def ^:private required-evidence
   {:scanner-checkpoint-verify [:cycle-state :checkpoint-resumed-after-failover? :checkpoint-advanced-after-fault?
@@ -780,66 +781,103 @@
       {:errors errors
        :missing-evidence (vec missing)})))
 
+(defn- check-usage-final
+  [test history poll-analysis final-op]
+  (let [raw-v (when (= :ok (:type final-op)) (:value final-op))
+        v (when (= :ok (:type final-op)) (measured final-op))
+        target-bucket (or (non-blank-str (key-name-str (map-field raw-v :bucket "bucket")))
+                          (non-blank-str (key-name-str (:bucket test))))
+        legacy-mode? (and (true? (:legacy-usage-poll? test)) (not (:scanner-append-only? test)))
+        allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
+                                     (true? (:legacy-account-info-incarnation? test)))
+        {poll-errors :errors poll-missing :missing-evidence counts :poll-counts} poll-analysis
+        append-only? (:scanner-append-only? test)
+        inventory (when append-only? (append-only-analysis history raw-v))
+        {quiet-errors :errors quiet-missing :missing-evidence}
+        (quiet-triad-verify-analysis raw-v target-bucket legacy-mode? allow-unincarnated-acct?)
+        errors
+        (cond-> (into (vec poll-errors) (:errors inventory))
+          (#{:usage-not-durable :partial} (:usage-state v))
+          (conj {:type :usage-not-durable-or-partial :state (:usage-state v)})
+
+          (and (= :certified (:usage-state v)) (number? (:expected-objects v))
+               (number? (:observed-objects v)) (not (== (:expected-objects v) (:observed-objects v))))
+          (conj {:type :usage-count-mismatch :expected (:expected-objects v) :observed (:observed-objects v)})
+
+          (and v (pos? (or (:bucket-failure-debt v) 0)))
+          (conj {:type :uncleared-bucket-failure-debt :debt (:bucket-failure-debt v)})
+
+          (and v (false? (:readonly-tmp-restore-ok? v)))
+          (conj {:type :readonly-tmp-usage-restore-failed})
+
+          (and v (false? (:legacy-floor-self-healed? v)))
+          (conj {:type :usage-floor-load-failed-deadlock})
+
+          (and v (false? (:ilm-decrement-reflected? v)))
+          (conj {:type :usage-did-not-decrement-after-ilm-expiry})
+
+          (and v (pos? (or (:certified-bucket-quota-503s v) 0)))
+          (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)})
+
+          (seq quiet-errors)
+          (into quiet-errors))
+        base-verdict (verdict :scanner-usage-verify final-op v errors
+                              (when append-only? #{:ilm-decrement-reflected? :certified-bucket-quota-503s}))
+        missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing
+                                 (:missing-evidence inventory)))
+        fence-mode (cond
+                     legacy-mode? :legacy-usage-poll
+                     allow-unincarnated-acct? :account-info-unincarnated-compat
+                     :else :strict-two-sided)]
+    {:valid? (cond
+               (seq errors) false
+               (seq missing) :unknown
+               :else (:valid? base-verdict))
+     :incarnation-fence-mode fence-mode
+     :poll-counts counts
+     :missing-evidence missing
+     :errors errors}))
+
 (defn scanner-usage-convergence-checker
   []
   (reify checker/Checker
     (check [_ test history _opts]
-      (let [final-op (last-verification history :scanner-usage-verify)
-            raw-v (when (= :ok (:type final-op)) (:value final-op))
-            v (when (= :ok (:type final-op)) (measured final-op))
-            target-bucket (or (non-blank-str (key-name-str (map-field raw-v :bucket "bucket")))
-                              (non-blank-str (key-name-str (:bucket test))))
-            legacy-mode? (and (true? (:legacy-usage-poll? test)) (not (:scanner-append-only? test)))
-            allow-unincarnated-acct? (or (true? (:allow-unincarnated-account-info? test))
-                                         (true? (:legacy-account-info-incarnation? test)))
-            {poll-errors :errors poll-missing :missing-evidence counts :poll-counts}
-            (usage-poll-analysis test history legacy-mode?)
-            append-only? (:scanner-append-only? test)
-            inventory (when append-only? (append-only-analysis history raw-v))
-            {quiet-errors :errors quiet-missing :missing-evidence}
-            (quiet-triad-verify-analysis raw-v target-bucket legacy-mode? allow-unincarnated-acct?)
-            errors
-            (cond-> (into (vec poll-errors) (:errors inventory))
-              (#{:usage-not-durable :partial} (:usage-state v))
-              (conj {:type :usage-not-durable-or-partial :state (:usage-state v)})
+      (let [legacy? (and (:legacy-usage-poll? test) (not (:scanner-append-only? test)))
+            polls (usage-poll-analysis test history legacy?)
+            nodes (set (topo/site-a-nodes test))
+            check-final (partial check-usage-final test history polls)]
+        (if (empty? nodes)
+          ;; Offline histories without a configured cluster use a single final.
+          (check-final (last-verification history :scanner-usage-verify))
+          (let [recovered (reduce (fn [ops op]
+                                    (cond
+                                      (usage-reset-ops (:f op)) []
+                                      (and (= :scanner-usage-verify (:f op))
+                                           (#{:ok :fail :info} (:type op))) (conj ops op)
+                                      :else ops)) [] history)
+                node-of #(some-> (get-in % [:value :node]) topo/node-name)
+                checks (mapv #(assoc (check-final %) :node (node-of %)) recovered)
+                valid-nodes (set (keep #(when (true? (:valid? %)) (:node %)) checks))
+                missing (set (remove valid-nodes nodes))
+                counts (frequencies (map :node checks))
+                errors (vec (distinct (concat (:errors polls) (mapcat :errors checks))))
+                values (keep #(when (= :ok (:type %)) (:value %)) recovered)
+                divergent (filterv #(> (count (set (keep % values))) 1)
+                                   [:bucket-incarnation :expected-objects :expected-bytes])
+                errors (cond-> errors
+                         (seq divergent) (conj {:type :usage-final-disagreement :fields divergent}))]
+            {:valid? (cond
+                       (seq errors) false
+                       (or (seq missing) (not= counts (zipmap nodes (repeat 1)))) :unknown
+                       :else true)
+             :incarnation-fence-mode (:incarnation-fence-mode (first checks))
+             :poll-counts (:poll-counts polls)
+             :final-counts counts
+             :missing-nodes missing
+             :missing-evidence (vec (distinct (concat (:missing-evidence polls)
+                                                      (mapcat :missing-evidence checks))))
+             :errors errors}))))))
 
-              (and (= :certified (:usage-state v)) (number? (:expected-objects v))
-                   (number? (:observed-objects v)) (not (== (:expected-objects v) (:observed-objects v))))
-              (conj {:type :usage-count-mismatch :expected (:expected-objects v) :observed (:observed-objects v)})
-
-              (and v (pos? (or (:bucket-failure-debt v) 0)))
-              (conj {:type :uncleared-bucket-failure-debt :debt (:bucket-failure-debt v)})
-
-              (and v (false? (:readonly-tmp-restore-ok? v)))
-              (conj {:type :readonly-tmp-usage-restore-failed})
-
-              (and v (false? (:legacy-floor-self-healed? v)))
-              (conj {:type :usage-floor-load-failed-deadlock})
-
-              (and v (false? (:ilm-decrement-reflected? v)))
-              (conj {:type :usage-did-not-decrement-after-ilm-expiry})
-
-              (and v (pos? (or (:certified-bucket-quota-503s v) 0)))
-              (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)})
-
-              (seq quiet-errors)
-              (into quiet-errors))
-            base-verdict (verdict :scanner-usage-verify final-op v errors
-                                  (when append-only? #{:ilm-decrement-reflected? :certified-bucket-quota-503s}))
-            missing (into [] (concat (:missing-evidence base-verdict) poll-missing quiet-missing
-                                     (:missing-evidence inventory)))
-            fence-mode (cond
-                         legacy-mode? :legacy-usage-poll
-                         allow-unincarnated-acct? :account-info-unincarnated-compat
-                         :else :strict-two-sided)]
-        {:valid? (cond
-                   (seq errors) false
-                   (seq missing) :unknown
-                   :else (:valid? base-verdict))
-         :incarnation-fence-mode fence-mode
-         :poll-counts counts
-         :missing-evidence missing
-         :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; S3. Scanner MRF Discharge & Anti-Starvation Checker
