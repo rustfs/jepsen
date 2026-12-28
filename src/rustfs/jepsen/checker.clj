@@ -151,6 +151,61 @@
          :conflict-rejected? (boolean rejected?)
          :replacement-succeeded? replaced?}))))
 
+(defn register-cold-key-checker
+  "Check a conditionally overwritten key left untouched by register writers.
+  Keep each node's first final GET, including a failed attempt."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [probes (filter #(and (:cold-probe %) (not= :invoke (:type %))) history)
+            created (first (filter #(and (= :create (:cold-probe %)) (= :cas (:f %)) (= :ok (:type %))) probes))
+            written (when created
+                      (first (filter #(and (= :replace (:cold-probe %)) (= :cas (:f %)) (= :ok (:type %))
+                                           (some? (:register-key created))
+                                           (= (:register-key created) (:register-key %))
+                                           (= (second (:value created)) (first (:value %)))
+                                           (not= (first (:value %)) (second (:value %)))
+                                           (< (:index created) (:index %))) probes)))
+            reads (when written
+                    (filter #(and (= :read (:f %)) (= (:register-key written) (:register-key %))
+                                  (< (:index written) (:index %))) probes))
+            samples (filter #(= :sample (:cold-probe %)) reads)
+            nodes (set (:nodes test))
+            faulted? (seq (:faults test))
+            barrier (first (filter #(and (= :nemesis (:process %)) (= :wait-cluster-ready (:f %))
+                                         (= :info (:type %)) (= :all-nodes-ready (:value %))
+                                         (not (:error %)) (not (:exception %))) history))
+            finals (for [op reads
+                         :when (and (= :final (:cold-probe op)) (nodes (:node op)))
+                         :let [start (h/invocation history op)]
+                         :when (and start (< (:index written) (:index start))
+                                    (or (not faulted?) (and barrier (< (:index barrier) (:index start)))))]
+                     op)
+            first-finals (update-vals (group-by :node finals) first)
+            checked (concat samples (vals first-finals))
+            expected (second (:value written))
+            digest (when-not (str/blank? (:sha256 written)) (:sha256 written))
+            wrong-value? (fn [op] (and (= :ok (:type op))
+                                        (or (not= expected (:value op))
+                                            (and digest (:sha256 op) (not= digest (:sha256 op))))))
+            failed-reads (remove #(= :ok (:type %)) (if faulted? (vals first-finals) checked))
+            violations (filter wrong-value? checked)
+            verified? (fn [op] (and digest (= :ok (:type op)) (= digest (:sha256 op))
+                                     (= expected (:value op))))]
+        {:valid? (cond
+                   (or (seq violations) (seq failed-reads)) false
+                   (and (seq nodes) (= nodes (set (keys first-finals)))
+                        (some verified? samples) (every? verified? (vals first-finals))) true
+                   :else :unknown)
+         :register-key (:register-key written)
+         :acknowledged-sha256 digest
+         :sample-outcomes (frequencies (map #(if (sequential? (:error %))
+                                               (vec (take 3 (:error %))) (:type %)) samples))
+         :missing-final-nodes (set/difference nodes (set (keys first-finals)))
+         :first-final-reads (update-vals first-finals #(select-keys % [:index :type :value :sha256 :error]))
+         :violations (mapv #(select-keys % [:index :node :type :value :sha256 :error])
+                           (take 10 (concat violations failed-reads)))}))))
+
 (defn nemesis-exceptions-checker
   "Mark a campaign inconclusive when Jepsen records a fault or heal exception."
   []

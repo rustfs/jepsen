@@ -96,7 +96,8 @@
 
   (invoke! [this test op]
     (let [key (get op :register-key key)
-          op (assoc op :coordinator (:coordinator this))]
+          op (cond-> (assoc op :coordinator (:coordinator this))
+               (:cold-probe op) (assoc :node (:coordinator this)))]
       (case (:f op)
         :await-mrf-drain
         (try
@@ -117,7 +118,8 @@
             (let [{:keys [body sha256]} (:resp fetched)
                   parsed (s3/parse-strict-edn body)]
               (if (:ok? parsed)
-                (assoc op :type :ok :value (:value parsed))
+                (cond-> (assoc op :type :ok :value (:value parsed))
+                  (:cold-probe op) (assoc :sha256 sha256))
                 (assoc op :type :ok :value (assoc parsed :sha256 sha256))))
             (let [e (:error fetched)
                   {:keys [class]} (s3/classify-exception e)]
@@ -178,9 +180,10 @@
 
                 :else
                 (try
-                  (s3/put-object! conn bucket key (pr-str replacement)
-                                  :if-match (str "\"" (:etag observed) "\""))
-                  (assoc op :type :ok)
+                  (let [written (s3/put-object! conn bucket key (pr-str replacement)
+                                                :if-match (str "\"" (:etag observed) "\""))]
+                    (cond-> (assoc op :type :ok)
+                      (:cold-probe op) (assoc :sha256 (:sha256 written))))
                   (catch Throwable e
                     (handle-write-err op e))))))))))
 
@@ -210,16 +213,30 @@
   [opts]
   (let [first-key "jepsen-register"
         keys (cons first-key (map #(str first-key "-" %) (range 1 (:key-count opts 4))))
+        cold-key (str "jepsen-register-cold-" (random-uuid))
+        cold-read {:type :invoke :f :read :register-key cold-key}
         choices (for [key keys f [:read :read :write :cas :delete]]
-                  (fn [_ _] {:type :invoke :f f :register-key key}))]
+                  (fn [_ _] {:type :invoke :f f :register-key key}))
+        ;; One cold read every 20 operations, independent of the hot key count.
+        ops (cycle [(gen/once (assoc cold-read :cold-probe :sample))
+                    (gen/limit 19 (gen/mix choices))])]
     {:client (RegisterClient. nil (:bucket opts) first-key)
      :warmup-generator (gen/phases
                         (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -1] :register-probe :create})
                         (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -2] :register-probe :conflict})
-                        (gen/once {:type :invoke :f :cas :register-key first-key :value [-1 -3] :register-probe :replace}))
-     :generator (->RegisterGenerator (gen/mix choices) 0 {first-key -3})
+                        (gen/once {:type :invoke :f :cas :register-key first-key :value [-1 -3] :register-probe :replace})
+                        (gen/once {:type :invoke :f :cas :register-key cold-key :value [nil -4] :cold-probe :create})
+                        (gen/once {:type :invoke :f :cas :register-key cold-key :value [-4 -5] :cold-probe :replace}))
+     :generator (->RegisterGenerator ops 0 {first-key -3})
+     ;; Every worker thread is bound to node (thread mod node-count).
+     ;; With fewer workers than nodes, emit the reachable probes and let
+     ;; the checker report :unknown for the missing endpoints.
+     :final-generator (gen/on-threads
+                       #(and (integer? %) (< % (count (:nodes opts))))
+                       (gen/each-thread (gen/once (assoc cold-read :cold-probe :final))))
      :checker (checker/compose
-               {:linearizable (rcheck/linearizable-register-checker)
+               {:cold-key (rcheck/register-cold-key-checker)
+                :linearizable (rcheck/linearizable-register-checker)
                 :conditional-coverage (rcheck/register-conditional-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :cas)})}))
 

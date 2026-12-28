@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [knossos.linear :as linear]
             [knossos.search :as search]
@@ -116,6 +118,125 @@
       (is (= [{:index 1 :f :restore-drive :error "cannot change drive mode"}]
              (:errors result)))
       (is (false? (checker/merge-valid [false (:valid? result)]))))))
+
+(deftest register-cold-key-first-reads
+  (let [create {:process 0 :type :ok :f :cas :register-key "cold" :cold-probe :create :value [nil -4]}
+        replace (assoc create :cold-probe :replace :value [-4 -5] :sha256 "overwritten")
+        sample {:process 1 :type :ok :f :read :node "n1" :register-key "cold"
+                :cold-probe :sample :value -5 :sha256 "overwritten"}
+        barrier {:process :nemesis :type :info :f :wait-cluster-ready :value :all-nodes-ready}
+        n1 (assoc sample :cold-probe :final)
+        n2 (assoc n1 :node "n2" :process 2)
+        slowdown (assoc n1 :type :fail :value nil :error [:unavailable 503 "SlowDown" "try again"])
+        raw-check (fn [faults ops]
+                    (checker/check (rcheck/register-cold-key-checker)
+                                   {:nodes ["n1" "n2"] :faults faults} (mk-history ops) {}))
+        pair (fn [op]
+               [(if (= :nemesis (:process op))
+                  (assoc op :value nil)
+                  (assoc op :type :invoke))
+                op])
+        check (fn [faults ops] (raw-check faults (mapcat pair ops)))
+        good [create replace sample barrier n1 n2]]
+    (is (true? (:valid? (check #{:kill} good))))
+    (is (true? (:valid? (check #{} [create replace sample n1 n2]))))
+    (testing "a later good result cannot mask the first post-recovery 503 on that node"
+      (let [result (check #{:kill} [create replace sample barrier slowdown n1 n2])]
+        (is (false? (:valid? result)))
+        (is (= (:error slowdown) (get-in result [:first-final-reads "n1" :error])))))
+    (testing "stale, missing and byte-different successful GETs are evidence of incorrect data"
+      (doseq [bad [(assoc n2 :value -4) (assoc n2 :value nil :sha256 nil)
+                   (assoc n2 :sha256 "different-bytes")]]
+        (is (false? (:valid? (check #{:kill} [create replace sample barrier n1 bad])))))
+      (is (false? (:valid? (check #{:kill} [create replace (assoc sample :value -4) barrier n1 n2])))))
+    (testing "fault-period read failures remain visible, availability after recovery is required"
+      (let [failed (assoc slowdown :cold-probe :sample)
+            result (check #{:kill} [create replace failed sample barrier n1 n2])]
+        (is (true? (:valid? result)))
+        (is (= 1 (get-in result [:sample-outcomes [:unavailable 503 "SlowDown"]])))
+        (is (false? (:valid? (check #{} [create replace failed sample n1 n2]))))))
+    (testing "a GET started before the successful barrier is ineligible even if it finishes later"
+      (let [ops (concat (mapcat pair [create replace sample])
+                        [(assoc n1 :type :invoke)] (pair barrier) [n1] (pair n2))]
+        (is (= :unknown (:valid? (raw-check #{:kill} ops))))))
+    (testing "missing write acknowledgments, load samples, recovery barrier and nodes cannot pass"
+      (doseq [hist [(subvec good 1) [create (assoc replace :type :info) sample barrier n1 n2]
+                    [create replace barrier n1 n2] [create replace sample n1 n2]
+                    [create replace sample (assoc barrier :type :fail) n1 n2]
+                    [create replace sample (assoc barrier :exception :timeout) n1 n2]
+                    (map #(assoc % :sha256 "") good)
+                    [create replace sample n1 n2 barrier] [create replace sample barrier n1 n1]
+                    [create replace sample barrier n1 (assoc n2 :register-key "hot")]
+                    [create replace sample barrier n1 (dissoc n2 :sha256)]]]
+        (is (= :unknown (:valid? (check #{:kill} hist))))))))
+
+(deftest register-cold-key-generator-coverage
+  (let [test {:nodes ["n1" "n2"] :concurrency 2 :bucket "b" :key-count 128}
+        workload (workloads/register-workload test)
+        run (fn [g] (gtest/invocations
+                     (gtest/simulate test gtest/default-context (gen/clients g)
+                                     (fn [_ op] (-> op (assoc :type :ok) (update :time inc))))))
+        warmup (run (:warmup-generator workload))
+        load-ops (run (gen/limit 41 (:generator workload)))
+        finals (run (:final-generator workload))
+        witness (:register-key (last warmup))]
+    (is (= [:create :replace] (keep :cold-probe warmup)))
+    (is (= [0 20 40] (keep-indexed (fn [i op] (when (= :sample (:cold-probe op)) i)) load-ops)))
+    (is (every? #(= :read (:f %)) (filter #(= witness (:register-key %)) load-ops)))
+    (is (= 2 (count (set (map :process finals)))))
+    (is (every? #(and (= :read (:f %)) (= :final (:cold-probe %)) (= witness (:register-key %))) finals))))
+
+(deftest register-cold-key-final-reads-terminate-with-limited-workers
+  (doseq [workers [2 3 6]]
+    (let [test {:nodes ["n1" "n2" "n3"] :concurrency workers :bucket "b"}
+          final (gen/clients (:final-generator (workloads/register-workload test)))
+          calls (gtest/perfect test (gtest/n+nemesis-context workers) final)]
+      (is (= (min workers 3) (count calls)))
+      (is (= (set (range (min workers 3))) (set (map #(mod (:process %) 3) calls))))
+      (is (every? #(= :final (:cold-probe %)) calls)))))
+
+(deftest register-first-reads-after-high-concurrency-load
+  ;; Match the 4x4 / 128-worker setup in rustfs/rustfs#9857.
+  (let [nodes ["n1" "n2" "n3" "n4"]
+        test (core/rustfs-test {:topology :4x4 :pools 1 :nodes nodes :bucket "test"
+                                :workload :register :concurrency 128 :key-count 128
+                                :rate 128 :time-limit 2 :faults #{:kill} :nemesis-interval 1})
+        complete (fn [ctx op]
+                   (let [thread (gen/process->thread ctx (:process op))]
+                     (cond-> (update op :time + 10000000)
+                       (integer? thread) (assoc :type :ok :node (nodes (mod thread 4)))
+                       (= :replace (:cold-probe op)) (assoc :sha256 "replacement")
+                       (= :read (:f op)) (assoc :value -5 :sha256 "replacement")
+                       (= :wait-cluster-ready (:f op)) (assoc :value :all-nodes-ready))))
+        ops (gtest/simulate test (gen/context test) (:generator test) complete)
+        check #(checker/check (rcheck/register-cold-key-checker) test (mk-history %) {})
+        final-n2? #(and (= :final (:cold-probe %)) (= :ok (:type %)) (= "n2" (:node %)))
+        failed (map #(if (final-n2? %) (assoc % :type :fail :error [:unavailable 503]) %) ops)]
+    (is (true? (:valid? (check ops))))
+    (is (= (set nodes) (set (keys (:first-final-reads (check ops))))))
+    (is (false? (:valid? (check failed))))
+    (is (= :unknown (:valid? (check (remove final-n2? ops)))))))
+
+(deftest register-cold-key-client-records-node-and-byte-digest
+  (let [calls (atom [])
+        checker-client (:client (workloads/register-workload {:bucket "b"}))
+        op {:process 0 :type :invoke :register-key "cold"}
+        old-body (atom "-4")]
+    (with-redefs [s3/make-client (fn [_] :node-client)
+                  s3/get-object! (fn [_ _ key]
+                                   (swap! calls conj [:get key])
+                                   {:etag "old-etag" :body @old-body
+                                    :sha256 (s3/sha256-hex (.getBytes ^String @old-body "UTF-8"))})
+                  s3/put-object! (fn [_ _ key body & headers]
+                                   (swap! calls conj [:put key headers])
+                                   (reset! old-body body)
+                                   {:sha256 (s3/sha256-hex (.getBytes ^String body "UTF-8"))})]
+      (let [c (client/open! checker-client {:s3-port 9000} "n2")
+            ack (client/invoke! c {} (assoc op :f :cas :cold-probe :replace :value [-4 -5]))
+            readback (client/invoke! c {} (assoc op :f :read :cold-probe :final))]
+        (is (= [[:get "cold"] [:put "cold" [:if-match "\"old-etag\""]] [:get "cold"]] @calls))
+        (is (= [:ok -5 "n2"] ((juxt :type :value :node) readback)))
+        (is (= (s3/sha256-hex (.getBytes "-5" "UTF-8")) (:sha256 ack) (:sha256 readback)))))))
 
 (deftest knossos-s3-register-linearizability-test
   (let [chk (rcheck/linearizable-register-checker)]
