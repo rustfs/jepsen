@@ -686,6 +686,48 @@
 ;; 4. Equal-Length Donor Shard Provenance Workload (`:donor-shard-provenance`)
 ;; ---------------------------------------------------------------------------
 
+(defn verify-swapped-shard-on-disk!
+  "Verify the physical on-disk swapped `part.1` shard on `(:node swap-res)` via
+  SSH using `sha256sum`, comparing it against the original target shard (backup
+  file or pre-swap digest) and the donor shard."
+  [test swap-res]
+  (let [{:keys [node target-part donor-part backup-part
+                target-shard-sha256 donor-shard-sha256]} swap-res]
+    (if-not (and node (seq target-part))
+      {:physical-shard-checked? false
+       :reason :missing-swap-target}
+      (try
+        (let [script (str "cur=$([ -f \"" target-part "\" ] && sha256sum \"" target-part "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "orig=$([ -n \"" (or backup-part "") "\" ] && [ -f \"" (or backup-part "") "\" ] && sha256sum \"" (or backup-part "") "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "don=$([ -n \"" (or donor-part "") "\" ] && [ -f \"" (or donor-part "") "\" ] && sha256sum \"" (or donor-part "") "\" 2>/dev/null | awk '{print $1}' || true); "
+                          "printf '%s|%s|%s\\n' \"$cur\" \"$orig\" \"$don\"")
+              res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+              raw (str/trim (str (get res node "")))
+              [cur-raw orig-raw don-raw] (str/split raw #"\|" 3)
+              cur (when-not (str/blank? cur-raw) (str/trim cur-raw))
+              orig (or (when-not (str/blank? orig-raw) (str/trim orig-raw))
+                       (when-not (str/blank? target-shard-sha256) target-shard-sha256))
+              don (or (when-not (str/blank? don-raw) (str/trim don-raw))
+                      (when-not (str/blank? donor-shard-sha256) donor-shard-sha256))
+              checked? (boolean (and (seq cur) (seq orig) (seq don) (not= orig don)
+                                     (= target-shard-sha256 orig)
+                                     (= donor-shard-sha256 don)))
+              still-donor? (boolean (and (seq cur) (seq don) (= cur don)))
+              repaired? (boolean (and (seq cur) (seq orig) (= cur orig) (not still-donor?)))]
+          {:physical-shard-checked? checked?
+           :node node
+           :target-part target-part
+           :current-shard-sha256 cur
+           :original-target-shard-sha256 orig
+           :donor-shard-sha256 don
+           :physical-shard-still-donor? still-donor?
+           :physical-shard-repaired? (when checked? repaired?)})
+        (catch Throwable e
+          {:physical-shard-checked? false
+           :node node
+           :target-part target-part
+           :error (.getMessage e)})))))
+
 (defrecord DonorShardProvenanceClient [conn http endpoint bucket obj-size state backups]
   client/Client
   (open! [this test node]
@@ -742,41 +784,42 @@
 
       :provenance-deep-heal
       (try
-        (let [pairs (vals (:pairs @state))
-              target-node (first (:nodes test))
-              swap-res (when (and (seq pairs) target-node)
-                         (rnem/inject-donor-shard-swap! test target-node 1 bucket "target-" "donor-" backups))
-              swapped? (boolean (:swapped? swap-res))
-              heal-resp (admin/trigger-bucket-heal! {:http http
-                                                     :endpoint endpoint
-                                                     :bucket bucket
-                                                     :scan-mode 2
-                                                     :recursive? true
-                                                     :access-key (:access-key test)
-                                                     :secret-key (:secret-key test)
-                                                     :timeout-ms 30000})
-              body-lc (str/lower-case (str (:body heal-resp)))
-              checks (for [{:keys [target-key target-sha256 donor-sha256]} pairs]
-                       (let [obs (try (observe-object conn bucket target-key)
-                                      (catch Throwable _ {:found? false :fail-closed? true}))]
-                         {:key target-key
-                          :donor-returned? (and (:found? obs) (= donor-sha256 (:sha256 obs)))
-                          :repaired? (and (:found? obs) (= target-sha256 (:sha256 obs)))
-                          :fail-closed? (not (:found? obs))}))
-              donor-returned? (boolean (some :donor-returned? checks))
-              repaired-or-rejected? (boolean (every? #(or (:repaired? %) (:fail-closed? %)) checks))
-              false-healthy? (and swapped?
-                                  (str/includes? body-lc "verified_healthy")
-                                  (not repaired-or-rejected?))]
+        (let [{:keys [target-key donor-key]} (first (sort-by :target-key (vals (:pairs @state))))
+              node (first (:nodes test))
+              swap-res (when (and target-key donor-key node)
+                         (rnem/inject-donor-shard-swap! test node 1 bucket
+                                                        (str target-key "/") (str donor-key "/") backups))
+              swapped? (true? (:swapped? swap-res))
+              _ (swap! state assoc :probe-key target-key)
+              ;; A successful read may be reconstructed from parity. Capture
+              ;; the response during substitution, before triggering the heal.
+              during (when swapped?
+                       (try {:status 200 :sha256 (:sha256 (s3/get-object! conn bucket target-key))}
+                            (catch Throwable e (select-keys (s3/classify-exception e) [:status :code]))))
+              heal-resp (when swapped?
+                          (try (admin/wait-bucket-heal! {:http http :endpoint endpoint :bucket bucket
+                                                         :scan-mode 2 :recursive? true
+                                                         :access-key (:access-key test) :secret-key (:secret-key test)
+                                                         :timeout-ms 30000 :wait-timeout-ms 45000})
+                               (catch Exception _ nil)))
+              summary (get (admin/response-json heal-resp) "summary")
+              completed? (and (number? (:status heal-resp)) (<= 200 (:status heal-resp) 299)
+                              (or (true? (:heal-complete? heal-resp))
+                                  (contains? #{"verified_healthy" "healed" "finished"} summary)))
+              physical (when swapped? (verify-swapped-shard-on-disk! test swap-res))]
           (assoc op :type :ok
-                 :value {:swap-observed? swapped?
-                         :swap-details swap-res
-                         :heal-status (:status heal-resp)
-                         :marked-verified-healthy-unrepaired? false-healthy?
-                         :donor-bytes-returned? donor-returned?
-                         :repaired-or-rejected? repaired-or-rejected?
-                         :checks (vec checks)}))
-        (catch Throwable e (read-err op e)))))
+                 :value {:key target-key :swap-observed? swapped? :swap-details swap-res
+                         :during during :heal-status (:status heal-resp) :heal-summary summary
+                         :heal-complete? (boolean completed?) :physical-shard-check physical}))
+        (catch Throwable e (read-err op e)))
+
+      :provenance-final-get
+      (if-let [k (:probe-key @state)]
+        (try
+          (let [obs (retry-transient-read! #(observe-object conn bucket k))]
+            (assoc op :type :ok :value (assoc (select-keys obs [:found? :sha256]) :key k :endpoint endpoint)))
+          (catch Throwable e (read-err op e)))
+        (assoc op :type :fail :error :no-probe-key))))
 
   (teardown! [_ test]
     (when (seq @backups)
@@ -801,7 +844,9 @@
     {:client (DonorShardProvenanceClient. nil nil nil (:bucket opts) obj-size state backups)
      :warmup-generator (apply gen/phases seed-ops)
      :generator get-gen
-     :final-generator (gen/once {:type :invoke :f :provenance-deep-heal})
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :provenance-deep-heal})
+                       (gen/each-node (gen/once {:type :invoke :f :provenance-final-get})))
      :checker (acheck/donor-shard-provenance-checker)}))
 
 ;; ---------------------------------------------------------------------------
