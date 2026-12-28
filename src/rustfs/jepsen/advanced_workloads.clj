@@ -872,7 +872,7 @@
           (try
             (s3/ensure-bucket! c bucket :versioned? false)
             (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
-                                                 :quota-bytes limit-bytes :quota-type "hard"
+                                                 :quota-bytes limit-bytes :quota-type "hard" :reservation-protocol 2
                                                  :access-key (:access-key test)
                                                  :secret-key (:secret-key test)})]
               (swap! state assoc
@@ -885,10 +885,10 @@
 
   (invoke! [_ test op]
     (let [live-bytes-now #(reduce + 0 (vals (:live @state)))
-          quota-err? (fn [{:keys [code message]}]
-                       (boolean
-                        (or (and code (str/includes? (str/lower-case code) "quota"))
-                            (and message (str/includes? (str/lower-case message) "quota")))))]
+          quota-err? (fn [{:keys [status code message]}]
+                       (boolean (and (#{400 403 413} status)
+                                     (re-find #"(?i)quota.?(exceeded|exceeds)|exceed(s|ed)?.*quota"
+                                              (str code " " message)))))]
       (case (:f op)
         (:qv2-put :qv2-trailing-slash-put)
         (let [{:keys [key seed size over-quota-probe?]} (:value op)
@@ -908,6 +908,7 @@
                     res (write-err op e)]
                 (assoc res :value {:key key :write-bytes size :live-bytes-before before
                                    :limit-bytes limit-bytes :quota-exceeded? q?
+                                   :over-quota-probe? (boolean over-quota-probe?)
                                    :code (:code cl) :message (:message cl)})))))
 
         :qv2-upload-part
@@ -949,24 +950,23 @@
             (catch Throwable e (write-err op e)))
           (assoc op :type :fail :error :no-live-keys-to-delete))
 
-        :qv2-final-verify
+        (:qv2-await-ready :qv2-final-verify)
         (if-not (:quota-configured? @state)
-          (assoc op :type :ok :value {:unconfigured? true :reason :quota-not-configured})
+          (assoc op :type :ok :value {:endpoint endpoint :unconfigured? true :reason :quota-not-configured})
           (try
-            (let [stats-resp (admin/get-bucket-quota-stats! {:http http :endpoint endpoint :bucket bucket
-                                                             :access-key (:access-key test)
-                                                             :secret-key (:secret-key test)})
-                  doc (admin/response-json stats-resp)
-                  reported-used (or (get doc "current_usage") (get doc "used") (get doc "size"))
-                  reported-limit (or (get doc "quota_limit") (get doc "quota") limit-bytes)
-                  objs (s3/list-objects! conn bucket)
-                  live-committed (reduce + 0 (map #(long (or (:size %) 0)) objs))]
+            (let [final? (= :qv2-final-verify (:f op))
+                  objs (when final? (s3/list-objects! conn bucket))
+                  live (when (and (sequential? objs)
+                                  (every? #(and (integer? (:size %)) (<= 0 (:size %))) objs))
+                         (reduce + 0 (map :size objs)))
+                  evidence (admin/await-quota-evidence!
+                            {:http http :endpoint endpoint :bucket bucket :protocol 2
+                             :access-key (:access-key test) :secret-key (:secret-key test)
+                             :quota-wait-ms (:quota-wait-ms test) :limit-bytes limit-bytes
+                             :live-bytes live})]
               (assoc op :type :ok
-                     :value {:endpoint endpoint
-                             :limit-bytes (long (or reported-limit limit-bytes))
-                             :reported-used-bytes (when (number? reported-used) (long reported-used))
-                             :live-committed-bytes live-committed
-                             :object-count (count objs)}))
+                     :value (cond-> evidence
+                              final? (assoc :live-committed-bytes live :object-count (count objs)))))
             (catch Throwable e (read-err op e)))))))
 
   (teardown! [_ _test])
@@ -976,9 +976,12 @@
 
 (defn quota-v2-sharded-chaos-workload
   "Configures sharded v2 hard bucket quota and drives concurrent PUTs,
-  `UploadPart`, trailing-slash keys, over-quota probes, and deletes under faults."
+  `UploadPart`, trailing-slash keys, explicit `:over-quota-probe? true` writes
+  exceeding bucket quota, and deletes under faults, verifying cross-node
+  convergence and `|reported - live|` drift across all nodes."
   [opts]
-  (let [limit-bytes (* 16 1024 1024)
+  (let [limit-bytes (long (:quota-limit-bytes opts (* 16 1024 1024)))
+        over-quota-size (+ limit-bytes (* 64 1024))
         seq-n (atom 0)
         state (atom {:live {} :quota-configured? false})
         put-gen (fn [_ _]
@@ -996,11 +999,28 @@
                     {:type :invoke :f :qv2-upload-part
                      :value {:key (str "qv2/mpu-" (mod i 4))
                              :seed i :part-size s3/s3-min-part-size :abort? true}}))
+        over-quota-gen (fn [_ _]
+                         (let [i (swap! seq-n inc)]
+                           {:type :invoke :f :qv2-put
+                            :value {:key (str "qv2/over-quota-" i)
+                                    :seed i :size over-quota-size
+                                    :over-quota-probe? true}}))
         del-gen (fn [_ _] {:type :invoke :f :qv2-delete})]
     {:client (QuotaV2ShardedClient. nil nil nil (:bucket opts) limit-bytes state)
-     :db-env {:RUSTFS_QUOTA_V2 "true"}
-     :generator (gen/mix [put-gen put-gen slash-gen mpu-gen del-gen del-gen])
-     :final-generator (gen/once {:type :invoke :f :qv2-final-verify})
+     :db-env {:RUSTFS_QUOTA_V2 "true" :RUSTFS_SCANNER_ENABLED "true"
+              :RUSTFS_SCANNER_START_DELAY_SECS "1" :RUSTFS_SCANNER_CYCLE "3"}
+     :generator (gen/mix [put-gen put-gen put-gen slash-gen mpu-gen del-gen del-gen over-quota-gen])
+     :final-generator (gen/phases
+                       ;; Process readiness can precede quota reconciliation. Wait
+                       ;; for an actual baseline before the single rejection probe.
+                       (gen/once {:type :invoke :f :qv2-await-ready})
+                       (gen/once {:type :invoke :f :qv2-put
+                                  :value {:key "qv2/over-quota-post-heal"
+                                          :seed 99999
+                                          :size over-quota-size
+                                          :over-quota-probe? true}})
+                       (gen/on-threads #(and (integer? %) (< % (count (:nodes opts))))
+                                       (gen/each-thread (gen/once {:type :invoke :f :qv2-final-verify}))))
      :checker (acheck/quota-v2-sharded-chaos-checker)}))
 
 ;; ---------------------------------------------------------------------------
