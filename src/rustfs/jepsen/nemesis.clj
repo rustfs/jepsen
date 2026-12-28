@@ -1180,7 +1180,9 @@
   (let [upgrade-from (:upgrade-from-binary test)
         local-bin (:local-binary test)
         two-bin? (boolean (and (string? upgrade-from) (not (str/blank? upgrade-from))))]
-    (let [sha-holder (atom nil)]
+    (let [sha-holder (atom nil)
+          log-start (atom nil)
+          capture? (and (= :express-rolling (:workload test)) (= :old target-version) two-bin?)]
       (c/on-nodes
        test [node]
        (fn [t n]
@@ -1205,8 +1207,19 @@
                 sha (first (str/split raw #"\s+"))]
             (when (seq sha)
               (reset! sha-holder sha)))
+          (when capture?
+            (reset! log-start (parse-long (str/trim (c/exec :stat :-c "%s" rdb/log-file)))))
           (rdb/start-node! t n))
-         (rdb/wait-ready! t n)))
+         (try
+           (rdb/wait-ready! t n)
+           (catch Exception e
+             ;; Only this branch proves the old binary was installed and
+             ;; launched. Never infer a format refusal from a failed upload.
+             (if (and capture? @log-start (seq @sha-holder))
+               (throw (ex-info "Old node did not become ready"
+                               {:swap-stage :readiness :binary-sha256 @sha-holder
+                                :log-start @log-start} e))
+               (throw e))))))
       {:node node
        :target-version target-version
        :two-binary? two-bin?

@@ -1,6 +1,7 @@
 (ns rustfs.jepsen.workloads-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.client :as client]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
@@ -74,3 +75,33 @@
                 (is (= (ex-message secondary) (:message value)))
                 (is (= (ex-data secondary) (:detail value)))
                 (is (nil? (:suppressed-errors value)))))))))))
+
+(deftest multipart-etag-probe-checks-successful-completion-attribution-on-peer
+  (doseq [[operation total expected] [["s3:CompleteMultipartUpload" 1M :ok]
+                                      ["unknown" 1M :fail]
+                                      ["s3:CompleteMultipartUpload" 2M :fail]]]
+    (let [events (atom [])]
+      (with-redefs [s3/make-client map->ProbePeer
+                    s3/close-client! (constantly nil)
+                    s3/create-multipart! (constantly "upload")
+                    s3/upload-part-http10! (constantly {:part-number 1 :etag "\"tag\""})
+                    s3/complete-multipart! (fn [& _] (swap! events conj :complete))
+                    s3/get-object! read-probe-object
+                    s3/delete-object! (fn [& _] (swap! events conj :delete))
+                    admin/make-http-client (constantly nil)
+                    admin/admin-request! (fn [{:keys [endpoint]}]
+                                           (is (= (topo/endpoint-url :n3 9000) endpoint))
+                                           (swap! events conj :metrics)
+                                           {:status 200})
+                    admin/response-json (fn [_]
+                                          {"errors" []
+                                           "aggregated"
+                                           {"http" {"requests" (if (some #{:complete} @events)
+                                                                [{"method" "POST" "outcome" "2xx"
+                                                                  "operation" operation "total" total}]
+                                                                [])}}})]
+        (let [result (client/invoke! (workloads/->MultipartClient :reader "bucket" :n1)
+                                     (assoc probe-options :verify-multipart-http-metrics true)
+                                     {:f :verify-http1-etag :type :invoke})]
+          (is (= expected (:type result))))
+        (is (= [:metrics :complete :metrics :delete] @events))))))

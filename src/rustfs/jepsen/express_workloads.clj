@@ -2609,16 +2609,50 @@
 (def ^:private rolling-gp-key "jep05-gp-cas-0")
 (def ^:private rolling-dir-key "jep05-dir-0")
 
-(defn- query-binary-sha
-  [test node]
-  (when (and node (seq (:nodes test)))
-    (try
-      (let [res (c/on-nodes test [node]
-                            (fn [_ _]
-                              (c/su (str/trim (str (c/exec :sha256sum rdb/binary-path))))))
-            raw (str (get res node ""))]
-        (first (str/split raw #"\s+")))
-      (catch Throwable _ nil))))
+(defn- query-binary-sha [test node]
+  (get (c/on-nodes test [node]
+         (fn [_ _]
+           (c/su
+            (let [exe (str "/proc/" (:pid (rdb/node-process!)) "/exe")]
+              (first (str/split (c/exec :sha256sum exe) #"\s+"))))))
+       node))
+
+(defn- v7-checkpoint-refused?
+  "A v8 checkpoint omits the gc_queue field required by a v7 writer.
+  Only inspect the startup log suffix from this particular launch."
+  [test node start]
+  (and (nat-int? start)
+       (true? (get (c/on-nodes test [node]
+                     (fn [_ _]
+                       (c/su
+                        (= "yes" (str/trim
+                                  (c/exec :sh :-c
+                                          (str "if tail -c +\"$1\" \"$2\" | grep -iE "
+                                               "'missing field .?gc_queue' > /dev/null; "
+                                               "then echo yes; else echo no; fi")
+                                          :sh (str (inc start)) rdb/log-file))))))
+                   node))))
+
+(defn- attempt-downgrade [test node staged]
+  (let [attempt (try
+                  (let [old (rnem/swap-node-binary! test node :old staged)]
+                    {:old-node-accepted? (true? (:restarted? old))
+                     :old-binary-sha256 (:binary-sha256 old)
+                     :downgrade-refused? false})
+                  (catch Exception e
+                    (let [{:keys [swap-stage binary-sha256 log-start]} (ex-data e)
+                          refused? (and (= :readiness swap-stage) (seq binary-sha256)
+                                        (try (v7-checkpoint-refused? test node log-start)
+                                             (catch Exception _ false)))]
+                      {:old-node-accepted? false :downgrade-refused? (boolean refused?)
+                       :old-binary-sha256 binary-sha256
+                       :refusal-stage (when refused? :incompatible-checkpoint)
+                       :swap-stage swap-stage})))
+        restored (try (rnem/swap-node-binary! test node :new staged)
+                      (catch Exception _ nil))]
+    (assoc attempt :two-binary? true
+                   :restored-new? (and (true? (:swapped? restored)) (true? (:restarted? restored)))
+                   :new-binary-sha256 (:binary-sha256 restored))))
 
 (defn- two-binary-configured?
   [test]
@@ -2648,15 +2682,11 @@
            :endpoint (topo/endpoint-url n (:s3-port test 9000))))
 
   (setup! [_ test]
-    (let [n0 (first (:nodes test))
-          gc (make-node-gp-client test n0)
-          ec (make-node-express-client test n0 :bucket dir-bucket :zone-id zone-id :session-provider :iam-only)]
-      (try
-        (s3/ensure-bucket! gc gp-bucket :versioned? false)
-        (try (ex/ensure-directory-bucket! ec dir-bucket :zone-id zone-id) (catch Throwable _ nil))
-        (finally
-          (s3/close-client! gc)
-          (ex/close-client! ec)))))
+    ;; Creating a directory bucket here would change the on-disk format
+    ;; before the pre-activation rollback had even started.
+    (let [gc (make-node-gp-client test (first (:nodes test)))]
+      (try (s3/ensure-bucket! gc gp-bucket :versioned? false)
+           (finally (s3/close-client! gc)))))
 
   (invoke! [_ test op]
     (let [op (assoc op :node node :invoke-ns (System/nanoTime))]
@@ -2750,11 +2780,13 @@
           (let [staged (:staged-nodes @state)
                 gp-key (or (first (:gp-keys @state)) rolling-gp-key)]
             (try
-              (let [old-swap (rnem/swap-node-binary! test node :old staged)
+              (let [before (:sha256 (s3/get-object! gp-conn gp-bucket gp-key))
+                    old-swap (rnem/swap-node-binary! test node :old staged)
                     gp-read (try
                               (let [r (s3/get-object! gp-conn gp-bucket gp-key)
                                     parsed (s3/parse-strict-edn (:body r))]
-                                {:intact? (boolean (and (:ok? parsed) (map? (:value parsed))))
+                                {:intact? (boolean (and (seq before) (= before (:sha256 r))
+                                                       (:ok? parsed) (map? (:value parsed))))
                                  :seq (get-in parsed [:value :seq])
                                  :sha256 (:sha256 r)})
                               (catch Throwable _ {:intact? false}))
@@ -2869,45 +2901,16 @@
                                  :downgrade-refused? false
                                  :old-node-accepted? false
                                  :reason :upgrade-from-binary-not-configured))
-            (let [staged (:staged-nodes @state)]
-              (try
-                (let [swap-res (try
-                                 {:booted? true
-                                  :swap (rnem/swap-node-binary! test node :old staged)}
-                                 (catch Throwable e
-                                   {:booted? false :error (.getMessage e)}))]
-                  (if-not (:booted? swap-res)
-                    ;; Old binary refused to start / join post-activation cluster -> downgrade refused!
-                    (assoc op :type :fail :complete-ns (System/nanoTime)
-                           :code "DowngradeRefusedOnStartup"
-                           :value (assoc base-val :two-binary? true
-                                         :downgrade-refused? true
-                                         :old-node-accepted? false
-                                         :refusal-stage :startup-readiness))
-                    ;; Old binary started: probe real /rustfs/admin/v4/runtime/capabilities & health!
-                    (let [cap-res (try (query-node-capabilities! http endpoint test)
-                                       (catch Throwable _ {:ok? false}))
-                          health-res (try (admin/health-cluster! {:http http :endpoint endpoint
-                                                                  :timeout-ms (:request-timeout-ms test 5000)})
-                                          (catch Throwable _ {:status 503}))
-                          health-ok? (<= 200 (long (:status health-res 0)) 299)
-                          dir-write-cap? (true? (get-in cap-res [:capabilities :directory-write-v1]))
-                          ;; If old node joined healthy WITHOUT directory_write_v1 capability, downgrade was accepted!
-                          old-accepted? (and health-ok? (not dir-write-cap?))
-                          refused? (not health-ok?)]
-                      (assoc op :type (if old-accepted? :ok :fail)
-                             :complete-ns (System/nanoTime)
-                             :status (:status health-res)
-                             :value (assoc base-val :two-binary? true
-                                           :downgrade-refused? refused?
-                                           :old-node-accepted? old-accepted?
-                                           :old-binary-sha256 (get-in swap-res [:swap :binary-sha256])
-                                           :health-status (:status health-res)
-                                           :directory-write-v1 dir-write-cap?)))))
-                (finally
-                  (try
-                    (rnem/swap-node-binary! test node :new staged)
-                    (catch Throwable _ nil)))))))
+            (let [result (attempt-downgrade test node (:staged-nodes @state))]
+              (assoc op :type (cond (not (:restored-new? result)) :fail
+                                    (:old-node-accepted? result) :ok
+                                    (:downgrade-refused? result) :fail
+                                    :else :info)
+                     :complete-ns (System/nanoTime)
+                     :code (cond (not (:restored-new? result)) "CandidateRestoreFailed"
+                                 (:downgrade-refused? result) "DowngradeRefusedOnStartup"
+                                 (not (:old-node-accepted? result)) "DowngradeNotObserved")
+                     :value (merge base-val result)))))
 
         :rolling-final-dir-read
         ;; Honest single-request GET on directory bucket (never stitched multi-GET!)
@@ -2972,7 +2975,7 @@
        and failing closed on ANY failed/indeterminate final probe."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [hist (ensure-history history)
             leak-errs (secret-leak-errors hist)
             activations (filterv #(and (= :ok (:type %)) (= :activate-express-capability (:f %))) hist)
@@ -2985,6 +2988,15 @@
             all-final-gp (paired-ops-by-f hist #{:rolling-final-gp-read})
             all-final-dir (paired-ops-by-f hist #{:rolling-final-dir-read})
             all-final-nodes (paired-ops-by-f hist #{:rolling-final-node-check})
+
+            nodes (set (map topo/node-name (:nodes test)))
+            candidate (:candidate-sha256 test)
+            pinned? (boolean (and (string? candidate) (re-matches #"[0-9a-f]{64}" candidate)))
+            covers? (fn [ops]
+                      (and (= (count nodes) (count ops))
+                           (= nodes (set (map #(get-in % [:value :node]) ops)))))
+            activation (:value (first activations))
+            old-sha (get-in (first rollbacks) [:value :old-binary-sha256])
 
             ;; 0. Fail closed on ANY failed/indeterminate post-recovery final probe
             final-probe-errs (failed-final-probe-errors
@@ -3018,8 +3030,12 @@
             (for [rb rollbacks
                   :let [v (:value rb)]
                   :when (or (not= :ok (:type rb))
-                            (false? (:rolled-back? v))
-                            (false? (:gp-intact? v))
+                            (not-every? true? ((juxt :two-binary? :rolled-back? :restored-new? :gp-intact?) v))
+                            (not (nodes (:node v)))
+                            (not (re-matches #"[0-9a-f]{64}" (str (:old-binary-sha256 v))))
+                            (= candidate (:old-binary-sha256 v))
+                            (not= candidate (:new-binary-sha256 v))
+                            (and act-idx (>= (:complete-idx rb) act-idx))
                             (= :upgrade-from-binary-not-configured (:reason v)))]
               {:type (if (= :upgrade-from-binary-not-configured (:reason v))
                        :missing-upgrade-from-binary
@@ -3151,24 +3167,41 @@
                {:type :rolling-final-dir-divergence :key k :observations (vec snaps)})
              (for [nc ok-final-nodes
                    :let [v (:value nc)]
-                   :when (or (false? (:directory-read-v1 v))
-                             (false? (:directory-write-v1 v)))]
+                   :when (not (and (true? (:directory-read-v1 v))
+                                   (true? (:directory-write-v1 v))))]
                {:type :express-capability-missing-post-upgrade
                 :node (:node v) :value v :index (:complete-idx nc)})
-             (let [shas (vec (keep #(get-in % [:value :binary-sha256]) ok-final-nodes))]
-               (when (> (count (set shas)) 1)
-                 [{:type :rolling-binary-version-divergence :shas (vec (set shas))}])))
+             (for [nc ok-final-nodes
+                   :when (or (not pinned?) (not= candidate (get-in nc [:value :binary-sha256])))]
+               {:type :rolling-candidate-mismatch :node (get-in nc [:value :node])})
+             (for [dg downgrades :when (false? (get-in dg [:value :restored-new?]))]
+               {:type :rolling-candidate-restore-failed :node (get-in dg [:value :node])}))
 
             errors (vec (concat leak-errs final-probe-errs http-500-errs premature-dir-errs
                                 rollback-errs downgrade-errs corrupt-errs gp-cas-errs
                                 gp-read-errs dir-fence-errs final-durability-errs final-div-errs))
-            valid-downgrades (filterv #(true? (get-in % [:value :downgrade-refused?])) downgrades)
-            has-coverage? (and (pos? (count ok-gp-commits))
-                               (pos? (count ok-dir-writes))
-                               (pos? (count valid-downgrades))
-                               (pos? (count ok-final-gp))
-                               (pos? (count ok-final-dir))
-                               (pos? (count ok-final-nodes)))]
+            dg (first downgrades)
+            dv (:value dg)
+            has-coverage? (and (>= (count nodes) 2) pinned?
+                               (= 1 (count activations) (count rollbacks) (count downgrades))
+                               (every? true? ((juxt :activated? :all-nodes-upgraded?
+                                                    :directory-read-v1 :directory-write-v1) activation))
+                               (= nodes (set (:verified-nodes activation)))
+                               (seq ok-gp-commits) (seq ok-dir-writes)
+                               (< act-idx (:start dg))
+                               (every? #(< (:complete-idx %) (:start dg)) ok-dir-writes)
+                               (= :fail (:type dg)) (nodes (:node dv))
+                               (true? (:two-binary? dv)) (true? (:downgrade-refused? dv))
+                               (false? (:old-node-accepted? dv)) (true? (:restored-new? dv))
+                               (= :incompatible-checkpoint (:refusal-stage dv))
+                               (= :readiness (:swap-stage dv))
+                               (= old-sha (:old-binary-sha256 dv))
+                               (= candidate (:new-binary-sha256 dv))
+                               (every? covers? [ok-final-gp ok-final-dir ok-final-nodes])
+                               (every? #(= rolling-gp-key (get-in % [:value :key])) ok-final-gp)
+                               (every? #(= rolling-dir-key (get-in % [:value :key])) ok-final-dir)
+                               (every? #(< (:complete-idx dg) (:start %))
+                                       (concat ok-final-gp ok-final-dir ok-final-nodes)))]
         {:valid? (cond
                    (seq errors) false
                    (not has-coverage?) :unknown

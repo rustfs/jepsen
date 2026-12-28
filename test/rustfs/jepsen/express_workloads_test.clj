@@ -724,6 +724,9 @@
 
 (deftest jep05-express-rolling-checker-positive-and-negative-test
   (let [chk (exw/express-rolling-checker)
+        old-sha (apply str (repeat 64 "a"))
+        candidate (apply str (repeat 64 "b"))
+        opts {:nodes ["n1" "n2"] :candidate-sha256 candidate}
         df1 (exw/encode-append-chunk 1 0)
         dl1 (count (.getBytes df1 StandardCharsets/UTF_8))
         dp1 (exw/parse-append-stream df1)]
@@ -737,10 +740,11 @@
                    {:process 1 :type :fail :f :dir-write :status 403 :code "FeatureNotActivated" :value {:key "jep05-dir-0" :cluster-phase :mixed}}
                    ;; Pre-activation real two-binary rollback succeeds cleanly
                    {:process 2 :type :invoke :f :pre-activation-rollback}
-                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n1" :two-binary? true :rolled-back? true :restored-new? true :gp-intact? true}}
+                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n1" :two-binary? true :rolled-back? true :restored-new? true
+                     :old-binary-sha256 old-sha :new-binary-sha256 candidate :gp-intact? true}}
                    ;; Activate Express capability via GET /rustfs/admin/v4/runtime/capabilities
                    {:process 2 :type :invoke :f :activate-express-capability}
-                   {:process 2 :type :ok :f :activate-express-capability :value {:all-nodes-upgraded? true :activated? true :directory-read-v1 true :directory-write-v1 true}}
+                   {:process 2 :type :ok :f :activate-express-capability :value {:verified-nodes ["n1" "n2"] :all-nodes-upgraded? true :activated? true :directory-read-v1 true :directory-write-v1 true}}
                    ;; Post-activation GP CAS + fenced dir write (including :info GP commit taking effect 1 time)
                    {:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
                    {:process 0 :type :info :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 1 :parent-seq 0 :sha256 "gp-sha-1" :lineage [0 1]}}
@@ -748,12 +752,14 @@
                    {:process 3 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :payload-len dl1 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
                    ;; Post-activation real two-binary downgrade refused
                    {:process 4 :type :invoke :f :post-activation-downgrade}
-                   {:process 4 :type :fail :f :post-activation-downgrade :code "DowngradeRefusedOnStartup" :value {:node "n2" :two-binary? true :downgrade-refused? true :old-node-accepted? false}}
+                   {:process 4 :type :fail :f :post-activation-downgrade :code "DowngradeRefusedOnStartup" :value {:node "n2" :two-binary? true :downgrade-refused? true :old-node-accepted? false
+                     :refusal-stage :incompatible-checkpoint :swap-stage :readiness :restored-new? true
+                     :old-binary-sha256 old-sha :new-binary-sha256 candidate}}
                    ;; Honest single-request per-node capability check + GP read + Dir read
                    {:process 5 :type :invoke :f :rolling-final-node-check}
-                   {:process 5 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                   {:process 5 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 candidate :directory-read-v1 true :directory-write-v1 true}}
                    {:process 6 :type :invoke :f :rolling-final-node-check}
-                   {:process 6 :type :ok :f :rolling-final-node-check :value {:node "n2" :binary-sha256 "newbin" :directory-read-v1 true :directory-write-v1 true}}
+                   {:process 6 :type :ok :f :rolling-final-node-check :value {:node "n2" :binary-sha256 candidate :directory-read-v1 true :directory-write-v1 true}}
                    {:process 5 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
                    {:process 5 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 1 :sha256 "gp-sha-1" :etag "gp-e1"}}
                    {:process 6 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
@@ -762,8 +768,24 @@
                    {:process 5 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}
                    {:process 6 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
                    {:process 6 :type :ok :f :rolling-final-dir-read :value {:node "n2" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}])
-            res (checker/check chk {} hist {})]
-        (is (true? (:valid? res)) (pr-str res))))
+            check #(checker/check chk opts (vec %) {})
+            res (check hist)]
+        (is (true? (:valid? res)) (pr-str res))
+        (doseq [f [:rolling-final-node-check :rolling-final-gp-read :rolling-final-dir-read]]
+          (is (not= true (:valid? (check (remove #(and (= f (:f %)) (= 6 (:process %))) hist))))))
+        (doseq [f [:pre-activation-rollback :activate-express-capability :post-activation-downgrade]]
+          (is (not= true (:valid? (check (remove #(= f (:f %)) hist))))))
+        (doseq [[f change] [[:rolling-final-node-check {:binary-sha256 nil}]
+                            [:rolling-final-node-check {:binary-sha256 old-sha}]
+                            [:rolling-final-node-check {:node "n1"}]
+                            [:rolling-final-node-check {:directory-read-v1 nil}]
+                            [:post-activation-downgrade {:swap-stage :upload}]
+                            [:post-activation-downgrade {:restored-new? false}]
+                            [:pre-activation-rollback {:old-binary-sha256 candidate}]
+                            [:activate-express-capability {:verified-nodes ["n1"]}]]]
+          (let [mutant (map #(if (and (= f (:f %)) (not= :invoke (:type %)))
+                               (update % :value merge change) %) hist)]
+            (is (not= true (:valid? (check mutant))) (str f " " change))))))
 
     (testing "REJECTS post-activation downgrade accepted and missing --upgrade-from-binary"
       (let [accepted-hist (mk-history
@@ -1213,11 +1235,11 @@
                             (fn [_ node target _]
                               (swap! swaps conj [node target])
                               (if (= :old target)
-                                (throw (ex-info "old binary refused post-activation cluster" {}))
+                                (throw (ex-info "upload failed before installation" {}))
                                 {:node node :target-version :new :two-binary? true :swapped? true :restarted? true :binary-sha256 "newsha"}))]
                 (let [dg (client/invoke! cl two-bin-test {:type :invoke :f :post-activation-downgrade})]
-                  (is (= :fail (:type dg)))
-                  (is (true? (get-in dg [:value :downgrade-refused?])))
+                  (is (= :info (:type dg)))
+                  (is (false? (get-in dg [:value :downgrade-refused?])))
                   (is (false? (get-in dg [:value :old-node-accepted?])))
                   (is (= [["127.0.0.1" :old] ["127.0.0.1" :new]] @swaps)))))
 
@@ -1225,6 +1247,33 @@
             (is (not-any? #(str/includes? (str (:path %)) "downgrade-check") @requests))
             (finally
               (client/close! cl base-test))))))))
+
+(deftest rolling-readiness-is-not-format-evidence
+  (let [test {:nodes ["n1" "n2"] :upgrade-from-binary "old"}
+        cl (assoc (:client (exw/express-rolling-workload test)) :node "n1")
+        invoke #(client/invoke! cl test {:type :invoke :f :post-activation-downgrade})]
+    (doseq [confirmed? [false true]]
+      (with-redefs-fn
+        {#'exw/v7-checkpoint-refused? (constantly confirmed?)
+         #'rnem/swap-node-binary!
+         (fn [_ _ target _]
+           (if (= :old target)
+             (throw (ex-info "readiness timeout" {:swap-stage :readiness
+                                                  :binary-sha256 "old" :log-start 10}))
+             {:swapped? true :restarted? true :binary-sha256 "new"}))}
+        (fn []
+          (let [result (invoke)]
+            (is (= (if confirmed? :fail :info) (:type result)))
+            (is (= confirmed? (get-in result [:value :downgrade-refused?])))
+            (is (true? (get-in result [:value :restored-new?])))))))
+    (with-redefs [rnem/swap-node-binary! (fn [_ _ target _]
+                                         (if (= :new target)
+                                           (throw (ex-info "restore failed" {}))
+                                           {:swapped? true :restarted? true :binary-sha256 "old"}))]
+      (let [result (invoke)]
+        (is (= :fail (:type result)))
+        (is (false? (get-in result [:value :restored-new?])))
+        (is (true? (get-in result [:value :old-node-accepted?])))))))
 
 (deftest jep-p0-3-zone-real-expansion-ops-and-cross-az-probes-test
   (let [exp-iso (str (.plusSeconds (Instant/now) 300))
