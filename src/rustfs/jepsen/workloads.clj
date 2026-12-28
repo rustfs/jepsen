@@ -25,6 +25,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
             [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
@@ -1000,6 +1001,8 @@
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
    :availability availability/workload
+   :ec1-small-put (partial fg/workload true)
+   :concurrent-list-ready (partial fg/workload false)
    :expansion-gate expansion/workload
    :list-pressure lp/workload
    :scanner-hot-observation hot/workload
