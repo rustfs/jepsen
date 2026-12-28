@@ -320,9 +320,20 @@
                     (when complete?
                       (for [[phase observations] (map vector [:baseline :before :recovered :final] rows)
                             [n row] observations
-                            :when (not= row (expected (if (= :baseline phase) (dissoc seed :soft-marker) seed)
-                                                        (when (#{:recovered :final} phase) deletion) (source n)))]
-                        {:type :replication-mismatch :phase phase :node n})))]
+                            :let [want (expected (if (= :baseline phase) (dissoc seed :soft-marker) seed)
+                                                 (when (#{:recovered :final} phase) deletion) (source n))]
+                            :when (not= row want)]
+                        {:type :replication-mismatch :phase phase :node n
+                         :site (if (source n) :source :target)
+                         ;; A source GET may read through to the remote. Keep
+                         ;; its failure separate from local version inventory.
+                         :differences
+                         (into {}
+                               (for [k (set (concat (keys want) (keys row)))
+                                     :let [a (get want k ::missing)
+                                           b (get row k ::missing)]
+                                     :when (not= a b)]
+                                 [k {:expected a :observed b}]))})))]
         {:valid? (cond (seq errors) false complete? true :else :unknown)
          :errors (vec errors)}))))
 

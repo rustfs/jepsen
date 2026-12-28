@@ -120,3 +120,17 @@
             (is (contains? seen [node "mirror/archive" nil]))
             (is (contains? seen [node "wal/archive" "old"]))
             (is (= (.startsWith node "b") (contains? seen [node "mirror/archive" "uuid"])))))))))
+
+(deftest distinguish-source-readback-from-target-marker-loss
+  (let [history (-> complete
+                    (assoc-in [6 :value :rows "a3" :current "mirror/archive"] ["uuid" "shanull"])
+                    (update-in [6 :value :rows "b2" :markers] dissoc ["soft/archive" "sm" true]))
+        result (checker/check (mixed/replication-checker) opts history {})
+        errors (into {} (map (juxt :node identity) (:errors result)))]
+    (is (false? (:valid? result)))
+    (is (= #{"a3" "b2"} (set (keys errors))))
+    (is (= :source (get-in errors ["a3" :site])))
+    (is (= [:current] (keys (get-in errors ["a3" :differences]))))
+    (is (= :absent (get-in errors ["a3" :differences :current :expected "mirror/archive"])))
+    (is (= :target (get-in errors ["b2" :site])))
+    (is (= [:markers] (keys (get-in errors ["b2" :differences]))))))
