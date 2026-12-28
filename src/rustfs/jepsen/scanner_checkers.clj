@@ -21,7 +21,8 @@
                            :infinite-retry-storm? :enospc-delete-succeeded? :sub-quorum-mp-cleaned?]
    :scanner-ilm-repl-verify [:deleted-rule-still-expiring? :already-deleted-error-storm :backfill-completed?
                              :site-repl-size-inflated? :head405-heal-retries :premature-restore-expiry?
-                             :tierless-bucket-walks :tier-corrupt-orphan-skipped?]
+                             :tierless-bucket-walks :tier-corrupt-orphan-skipped?
+                             :in-flight :repl-delete-converged?]
    :scanner-pool-fence-verify [:peak-cache-entries :cache-cap :concurrency-recovered? :drive-recovered-without-restart?
                                :status-read-lock-timeouts :over-64-parts-probed? :source-orphans-after-cleanup
                                :list-file-corrupt-errors :odm-resurrected-tombstones]})
@@ -250,7 +251,14 @@
               (conj {:type :tier-recovery-walked-tierless-cluster :walks (:tierless-bucket-walks v)})
 
               (and v (false? (:tier-corrupt-orphan-skipped? v)))
-              (conj {:type :tier-removal-wedged-by-file-corrupt}))]
+              (conj {:type :tier-removal-wedged-by-file-corrupt})
+
+              (and v (pos? (or (:in-flight v) 0)))
+              (conj {:type :replication-in-flight-leaked :in-flight (:in-flight v)})
+
+              (and v (false? (:repl-delete-converged? v)))
+              (conj {:type :replication-delete-convergence-failed
+                     :unconverged (get-in final-op [:value :repl-delete-unconverged-keys])}))]
         (verdict :scanner-ilm-repl-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------

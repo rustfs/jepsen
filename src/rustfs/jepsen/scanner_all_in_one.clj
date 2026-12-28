@@ -248,6 +248,7 @@
             res (s3/put-object! c-a (:usage-ilm all-in-one-buckets) ck payload)]
         (swap! state assoc-in [:propagated-keys [:tier ck]]
                {:kind :tier :bucket (:usage-ilm all-in-one-buckets) :key ck :sha256 (:sha256 res)
+                :allowed-shas #{(:sha256 res)}
                 :version-id (:version-id res)})
         (try
           (rnem/inject-silent-bitrot-on-node! test site-a-node 1 (:usage-ilm all-in-one-buckets))
@@ -263,7 +264,8 @@
                         (str "existing-repl-payload-" i))
               res (s3/put-object! c-a (:bucket-repl all-in-one-buckets) k payload)]
           (swap! state assoc-in [:propagated-keys [:bucket-repl k]]
-                 {:kind :bucket-repl :bucket (:repl-target all-in-one-buckets) :key k :sha256 (:sha256 res)})))
+                 {:kind :bucket-repl :bucket (:repl-target all-in-one-buckets) :key k
+                  :sha256 (:sha256 res) :allowed-shas #{(:sha256 res)}})))
       ;; Inject bounded silent bitrot on 1 shard of bkt-bucket-repl before replication starts (INV-1)
       (try
         (rnem/inject-silent-bitrot-on-node! test site-a-node 1 (:bucket-repl all-in-one-buckets))
@@ -299,7 +301,8 @@
         (let [k (str "prod/dyn-" i)
               res (s3/put-object! c-a (:bucket-repl all-in-one-buckets) k (str "seeded-repl-del-" i))]
           (swap! state assoc-in [:propagated-keys [:bucket-repl k]]
-                 {:kind :bucket-repl :bucket (:repl-target all-in-one-buckets) :key k :sha256 (:sha256 res)})))
+                 {:kind :bucket-repl :bucket (:repl-target all-in-one-buckets) :key k
+                  :sha256 (:sha256 res) :allowed-shas #{(:sha256 res)}})))
 
       ;; 3. bkt-site-repl: Site A <-> Site B active-active bucket
       (s3/ensure-bucket! c-a (:site-repl all-in-one-buckets) :versioned? true)
@@ -308,7 +311,8 @@
       (let [sk "site/seed-a-0"
             sres (s3/put-object! c-a (:site-repl all-in-one-buckets) sk "site-a-seed-payload")]
         (swap! state assoc-in [:propagated-keys [:site-repl sk]]
-               {:kind :site-repl :bucket (:site-repl all-in-one-buckets) :key sk :sha256 (:sha256 sres)}))
+               {:kind :site-repl :bucket (:site-repl all-in-one-buckets) :key sk
+                :sha256 (:sha256 sres) :allowed-shas #{(:sha256 sres)}}))
 
       ;; 4. bkt-bitrot-heal: non-inline objects for autonomous deep scan + unrecoverable isolation (INV-7)
       (s3/ensure-bucket! c-a (:bitrot-heal all-in-one-buckets) :versioned? true)
@@ -334,7 +338,7 @@
                               [n d]))]
           (doseq [[n d] targets]
             (try
-              (rnem/inject-silent-bitrot-on-node! test n d (str (:bitrot-heal all-in-one-buckets) "/unrecoverable"))
+              (rnem/inject-part-only-bitrot-on-node! test n d (str (:bitrot-heal all-in-one-buckets) "/unrecoverable"))
               (catch Throwable _)))
           (swap! state assoc :unrecoverable-key uk :unrecoverable-corrupted-drives (count targets)))
         (catch Throwable _))
@@ -555,8 +559,24 @@
             (catch Throwable _ nil)))
         (topo/site-a-nodes test)))
 
+(defn- count-fg-usage-objects
+  "Count `xl.meta` object entries visible in `bucket` so `INV-5` matches RustFS
+  `BucketUsageInfo.objects_count` both on unversioned buckets and when Site
+  Replication auto-enables bucket versioning (where top-level delete markers
+  retain an `xl.meta` entry alongside live keys). Returns `nil` when
+  `list-objects!` fails so list errors never mask divergence."
+  [conn bucket]
+  (when-let [live-objs (try (s3/list-objects! conn bucket) (catch Throwable _ nil))]
+    (let [live-cnt (count live-objs)
+          vers (try (s3/list-versions! conn bucket) (catch Throwable _ nil))
+          ver-keys (when (map? vers)
+                     (distinct (map :key (concat (:versions vers) (:delete-markers vers)))))]
+      (if (seq ver-keys)
+        (max live-cnt (count ver-keys))
+        live-cnt))))
+
 (defn- wait-fenced-usage-doc
-  [http test endpoint fence timeout-sec]
+  [http test endpoint site-a-conn fence timeout-sec]
   (let [deadline (+ (System/currentTimeMillis) (* 1000 (long timeout-sec)))
         checked-bkts [(:usage-ilm all-in-one-buckets)
                       (:bucket-repl all-in-one-buckets)
@@ -583,12 +603,40 @@
                                        (and (= "certified" (get e "usage_value_state"))
                                             (or (nil? fence)
                                                 (and (number? ep) (number? cy)
-                                                     (>= ep (:epoch fence))
-                                                     (> cy (:cycle fence)))))))
-                                   checked-bkts))]
-        (if (or all-cert? (>= (System/currentTimeMillis) deadline))
+                                                     (or (> ep (:epoch fence))
+                                                         (and (== ep (:epoch fence))
+                                                              (> cy (:cycle fence)))))))))
+                                   checked-bkts))
+            fg-settled? (or (<= (long timeout-sec) 0)
+                            (nil? site-a-conn)
+                            (let [fg-live (count-fg-usage-objects site-a-conn (:fg-traffic all-in-one-buckets))
+                                  fg-rep (get-in doc ["buckets_usage" (:fg-traffic all-in-one-buckets) "objects_count"])]
+                              (and (number? fg-live) (number? fg-rep) (== fg-live fg-rep))))]
+        (if (or (and all-cert? fg-settled?) (>= (System/currentTimeMillis) deadline))
           {:doc doc :all-certified? (boolean all-cert?)}
           (do (Thread/sleep 1500) (recur)))))))
+
+(defn- next-prop-seq!
+  [state]
+  (:prop-seq (swap! state update :prop-seq (fnil inc 0))))
+
+(defn- terminal-prop-candidates
+  "Compute `{:must-exist? bool, :valid-shas #{...}}` from a propagated-key entry.
+  Uses write operation intervals (`:writes` with `:start`, `:end`, `:type`, `:sha256`)
+  so non-overlapping acknowledged overwrites supersede older digests, while
+  concurrent or indeterminate (`:info`) writes remain valid candidates. An entry
+  with only indeterminate writes allows consistent absence (`:must-exist? false`)."
+  [{:keys [sha256 allowed-shas writes]}]
+  (if (seq writes)
+    (let [acked (filter #(= :ok (:type %)) writes)
+          cutoff (if (seq acked) (apply max (map :start acked)) -1)
+          cands (filter #(>= (long (:end % Long/MAX_VALUE)) cutoff) writes)]
+      {:must-exist? (boolean (seq acked))
+       :valid-shas (set (keep :sha256 cands))})
+    (let [shas (cond-> (set allowed-shas)
+                 sha256 (conj sha256))]
+      {:must-exist? (boolean (or sha256 (seq shas)))
+       :valid-shas shas})))
 
 (defrecord AllInOneScannerClient [site-a-conn local-conn http site-a-node node state]
   client/Client
@@ -689,16 +737,48 @@
             (catch Throwable e (write-err op e))))
 
         :repl-put
-        (let [{:keys [key body]} (:value op)]
+        (let [{:keys [key body]} (:value op)
+              cand-sha (s3/sha256-hex body)
+              start-seq (next-prop-seq! state)]
           (try
-            (let [res (s3/put-object! site-a-conn (:bucket-repl bkts) key body)]
+            (let [res (s3/put-object! site-a-conn (:bucket-repl bkts) key body)
+                  end-seq (next-prop-seq! state)
+                  final-sha (or (:sha256 res) cand-sha)]
               (swap! state (fn [s]
-                             (-> s
-                                 (assoc-in [:propagated-keys [:bucket-repl key]]
-                                           {:kind :bucket-repl :bucket (:repl-target bkts) :key key :sha256 (:sha256 res)})
-                                 (update :repl-deleted (fnil disj #{}) key))))
-              (assoc op :type :ok :value {:key key :sha256 (:sha256 res)}))
-            (catch Throwable e (write-err op e))))
+                             (let [prev (get-in s [:propagated-keys [:bucket-repl key]]
+                                                {:kind :bucket-repl :bucket (:repl-target bkts) :key key :writes []})
+                                   prev-writes (vec (or (:writes prev)
+                                                        (when-let [ps (:sha256 prev)]
+                                                          [{:type :ok :start 0 :end 0 :sha256 ps}])))]
+                               (-> s
+                                   (assoc-in [:propagated-keys [:bucket-repl key]]
+                                             (assoc prev
+                                                    :kind :bucket-repl
+                                                    :bucket (:repl-target bkts)
+                                                    :key key
+                                                    :sha256 final-sha
+                                                    :writes (conj prev-writes
+                                                                  {:type :ok :start start-seq :end end-seq :sha256 final-sha})))
+                                   (update :repl-deleted (fnil disj #{}) key)
+                                   (update :maybe-repl-deleted (fnil disj #{}) key)))))
+              (assoc op :type :ok :value {:key key :sha256 final-sha}))
+            (catch Throwable e
+              (let [err-op (write-err op e)]
+                (when (= :info (:type err-op))
+                  (swap! state (fn [s]
+                                 (let [prev (get-in s [:propagated-keys [:bucket-repl key]]
+                                                    {:kind :bucket-repl :bucket (:repl-target bkts) :key key :writes []})
+                                       prev-writes (vec (or (:writes prev)
+                                                            (when-let [ps (:sha256 prev)]
+                                                              [{:type :ok :start 0 :end 0 :sha256 ps}])))]
+                                   (assoc-in s [:propagated-keys [:bucket-repl key]]
+                                             (assoc prev
+                                                    :kind :bucket-repl
+                                                    :bucket (:repl-target bkts)
+                                                    :key key
+                                                    :writes (conj prev-writes
+                                                                  {:type :info :start start-seq :end Long/MAX_VALUE :sha256 cand-sha})))))))
+                err-op))))
 
         :repl-delete
         (let [{:keys [key]} (:value op)]
@@ -707,24 +787,60 @@
             (swap! state (fn [s]
                            (-> s
                                (update :propagated-keys dissoc [:bucket-repl key])
+                               (update :maybe-repl-deleted (fnil disj #{}) key)
                                (update :repl-deleted (fnil conj #{}) key))))
             (assoc op :type :ok :value {:key key})
-            (catch Throwable e (write-err op e))))
+            (catch Throwable e
+              (let [err-op (write-err op e)]
+                (when (= :info (:type err-op))
+                  (swap! state update :maybe-repl-deleted (fnil conj #{}) key))
+                err-op))))
 
         :site-repl-put
         (let [{:keys [key body]} (:value op)
+              cand-sha (s3/sha256-hex body)
+              start-seq (next-prop-seq! state)
               use-local? (and (:site-repl-configured? @state) (some? local-conn))
               write-conn (if use-local? local-conn site-a-conn)
               write-node (if use-local? node target-a)]
           (try
-            (let [res (s3/put-object! write-conn (:site-repl bkts) key body)]
+            (let [res (s3/put-object! write-conn (:site-repl bkts) key body)
+                  end-seq (next-prop-seq! state)
+                  final-sha (or (:sha256 res) cand-sha)]
               (swap! state (fn [s]
-                             (-> s
-                                 (update :site-repl-writes (fnil inc 0))
-                                 (assoc-in [:propagated-keys [:site-repl key]]
-                                           {:kind :site-repl :bucket (:site-repl bkts) :key key :sha256 (:sha256 res)}))))
-              (assoc op :type :ok :value {:key key :node write-node :sha256 (:sha256 res)}))
-            (catch Throwable e (write-err op e))))
+                             (let [prev (get-in s [:propagated-keys [:site-repl key]]
+                                                {:kind :site-repl :bucket (:site-repl bkts) :key key :writes []})
+                                   prev-writes (vec (or (:writes prev)
+                                                        (when-let [ps (:sha256 prev)]
+                                                          [{:type :ok :start 0 :end 0 :sha256 ps}])))]
+                               (-> s
+                                   (update :site-repl-writes (fnil inc 0))
+                                   (assoc-in [:propagated-keys [:site-repl key]]
+                                             (assoc prev
+                                                    :kind :site-repl
+                                                    :bucket (:site-repl bkts)
+                                                    :key key
+                                                    :sha256 final-sha
+                                                    :writes (conj prev-writes
+                                                                  {:type :ok :start start-seq :end end-seq :sha256 final-sha})))))))
+              (assoc op :type :ok :value {:key key :node write-node :sha256 final-sha}))
+            (catch Throwable e
+              (let [err-op (write-err op e)]
+                (when (= :info (:type err-op))
+                  (swap! state (fn [s]
+                                 (let [prev (get-in s [:propagated-keys [:site-repl key]]
+                                                    {:kind :site-repl :bucket (:site-repl bkts) :key key :writes []})
+                                       prev-writes (vec (or (:writes prev)
+                                                            (when-let [ps (:sha256 prev)]
+                                                              [{:type :ok :start 0 :end 0 :sha256 ps}])))]
+                                   (assoc-in s [:propagated-keys [:site-repl key]]
+                                             (assoc prev
+                                                    :kind :site-repl
+                                                    :bucket (:site-repl bkts)
+                                                    :key key
+                                                    :writes (conj prev-writes
+                                                                  {:type :info :start start-seq :end Long/MAX_VALUE :sha256 cand-sha})))))))
+                err-op))))
 
         :bitrot-put
         (let [{:keys [key seed size]} (:value op)
@@ -762,72 +878,138 @@
               site-repl-expected? (boolean (or (topo/dual-site? (:topology test))
                                                (seq (str (:site-peer-endpoint test)))))
               tel-test (assoc test :telemetry-bucket (:bucket-repl bkts))
+              verify-timeout-ms (max 15000 (long (:request-timeout-ms test 15000)))
+              c-a (s3/make-client {:endpoint site-a-ep
+                                   :access-key (:access-key test)
+                                   :secret-key (:secret-key test)
+                                   :timeout-ms verify-timeout-ms})
               c-b (s3/make-client {:endpoint site-b-ep
                                    :access-key (:access-key test)
                                    :secret-key (:secret-key test)
-                                   :timeout-ms (:request-timeout-ms test 10000)})]
+                                   :timeout-ms verify-timeout-ms})]
           (try
             ;; Wait for fenced usage cycle convergence across all 5 buckets
             (let [{:keys [doc all-certified?]} (wait-fenced-usage-doc
-                                                http test site-a-ep (:usage-fence @state)
-                                                (:usage-wait-sec test 45))
+                                                http test site-a-ep c-a (:usage-fence @state)
+                                                (:usage-wait-sec test 65))
                   ;; Capture final telemetry snapshot and stop sampler
                   final-snap (metrics/collect-cluster-telemetry tel-test {:phase :active :http http})
                   samples (conj (vec (metrics/stop-telemetry-sampler! (:sampler @state))) final-snap)
                   _ (swap! state dissoc :sampler)
                   tel-summary (metrics/telemetry-delta-summary samples)
 
-                  ;; INV-1: Heal-Before-Propagate (never silently drop :site-repl when expected!)
-                  active-prop-entries (filter (fn [{:keys [kind]}]
-                                                (case kind
-                                                  :tier true
-                                                  :bucket-repl true
-                                                  :site-repl (or site-repl-expected?
-                                                                 (boolean (:site-repl-configured? @state)))
-                                                  true))
-                                              (vals (:propagated-keys @state)))
-                  prop-checks (mapv (fn [{:keys [kind bucket key sha256]}]
-                                      (if (and (= :site-repl kind) (not= site-a-ep site-b-ep))
-                                        (let [obs-a (observe-sha256 site-a-conn bucket key)
-                                              obs-b (observe-sha256 c-b bucket key)
-                                              err-n (+ (if (= :error (:found? obs-a)) 1 0)
-                                                       (if (= :error (:found? obs-b)) 1 0))]
-                                          {:bucket bucket :key key
-                                           :errors err-n
-                                           :corrupt? (or (not (:site-repl-configured? @state))
-                                                         (not= true (:found? obs-a))
-                                                         (not= sha256 (:sha256 obs-a))
-                                                         (not= true (:found? obs-b))
-                                                         (not= sha256 (:sha256 obs-b)))})
-                                        (let [target-conn (if (= bucket (:usage-ilm bkts)) site-a-conn c-b)
-                                              obs (observe-sha256 target-conn bucket key)]
-                                          {:bucket bucket :key key
-                                           :errors (if (= :error (:found? obs)) 1 0)
-                                           :corrupt? (or (and (= :bucket-repl kind)
-                                                              (not (:bucket-repl-configured? @state)))
-                                                         (not= true (:found? obs))
-                                                         (not= sha256 (:sha256 obs)))})))
-                                    active-prop-entries)
+                  ;; INV-1 & INV-4: Wait up to :repl-wait-sec (defaults to :usage-wait-sec) for
+                  ;; post-chaos replication MRF, propagated keys, and delete markers to drain.
+                  active-prop-entries (vec (filter (fn [{:keys [kind]}]
+                                                     (case kind
+                                                       :tier true
+                                                       :bucket-repl true
+                                                       :site-repl (or site-repl-expected?
+                                                                      (boolean (:site-repl-configured? @state)))
+                                                       true))
+                                                   (vals (:propagated-keys @state))))
+                  check-props-fn (fn []
+                                   (mapv (fn [{:keys [kind bucket key] :as entry}]
+                                           (let [{:keys [must-exist? valid-shas]} (terminal-prop-candidates entry)]
+                                             (cond
+                                               (and (= :site-repl kind) (not= site-a-ep site-b-ep))
+                                               (let [obs-a (observe-sha256 c-a bucket key)
+                                                     obs-b (observe-sha256 c-b bucket key)
+                                                     err-n (+ (if (= :error (:found? obs-a)) 1 0)
+                                                              (if (= :error (:found? obs-b)) 1 0))]
+                                                 {:bucket bucket :key key
+                                                  :errors err-n
+                                                  :corrupt? (or (not (:site-repl-configured? @state))
+                                                                (if (and (not must-exist?)
+                                                                         (false? (:found? obs-a))
+                                                                         (false? (:found? obs-b)))
+                                                                  false
+                                                                  (or (not= true (:found? obs-a))
+                                                                      (not= true (:found? obs-b))
+                                                                      (not= (:sha256 obs-a) (:sha256 obs-b))
+                                                                      (not (contains? valid-shas (:sha256 obs-a))))))})
+
+                                               (= :bucket-repl kind)
+                                               (let [obs-a (observe-sha256 c-a (:bucket-repl bkts) key)
+                                                     obs-b (observe-sha256 c-b bucket key)
+                                                     maybe-del? (contains? (:maybe-repl-deleted @state) key)
+                                                     allow-absent? (or maybe-del? (not must-exist?))
+                                                     err-n (+ (if (= :error (:found? obs-a)) 1 0)
+                                                              (if (= :error (:found? obs-b)) 1 0))]
+                                                 {:bucket bucket :key key
+                                                  :errors err-n
+                                                  :corrupt? (or (not (:bucket-repl-configured? @state))
+                                                                (if (and allow-absent?
+                                                                         (false? (:found? obs-a))
+                                                                         (false? (:found? obs-b)))
+                                                                  false
+                                                                  (or (not= true (:found? obs-a))
+                                                                      (not= true (:found? obs-b))
+                                                                      (not= (:sha256 obs-a) (:sha256 obs-b))
+                                                                      (not (contains? valid-shas (:sha256 obs-b))))))})
+
+                                               :else
+                                               (let [target-conn (if (= bucket (:usage-ilm bkts)) c-a c-b)
+                                                     obs (observe-sha256 target-conn bucket key)]
+                                                 {:bucket bucket :key key
+                                                  :errors (if (= :error (:found? obs)) 1 0)
+                                                  :corrupt? (if (and (not must-exist?) (false? (:found? obs)))
+                                                              false
+                                                              (or (not= true (:found? obs))
+                                                                  (not (contains? valid-shas (:sha256 obs)))))}))))
+                                         active-prop-entries))
+                  check-dms-fn (fn []
+                                 (mapv (fn [k]
+                                         (let [obs (observe-sha256 c-b (:repl-target bkts) k)]
+                                           {:key k
+                                            :errors (if (= :error (:found? obs)) 1 0)
+                                            :missing-dm? (not (false? (:found? obs)))}))
+                                       (:repl-deleted @state)))
+                  repl-wait-sec (long (:repl-wait-sec test (:usage-wait-sec test 90)))
+                  repl-mrf-deadline (+ (System/currentTimeMillis) (* 1000 repl-wait-sec))
+                  mrf-pending-fn (fn [c] (+ (max (long (:pending c 0)) (long (:queued c 0)))
+                                            (long (:in-flight c 0))))
+                  [repl-mrf-resp repl-mrf-counts prop-checks dm-checks]
+                  (loop []
+                    (let [r (try
+                              (admin/replication-mrf! {:http http
+                                                       :endpoint site-a-ep
+                                                       :bucket (:bucket-repl bkts)
+                                                       :aggregate? true
+                                                       :access-key (:access-key test)
+                                                       :secret-key (:secret-key test)})
+                              (catch Throwable e {:status 0 :body (or (.getMessage e) "")}))
+                          c (admin/parse-replication-mrf-counts r)
+                          pcs (check-props-fn)
+                          dms (check-dms-fn)
+                          settled? (and (some? c)
+                                        (zero? (mrf-pending-fn c))
+                                        (not-any? :corrupt? pcs)
+                                        (not-any? :missing-dm? dms))]
+                      (if (or settled?
+                              (>= (System/currentTimeMillis) repl-mrf-deadline))
+                        [r c pcs dms]
+                        (do (Thread/sleep 1000) (recur)))))
                   inv1-corrupt (count (filter :corrupt? prop-checks))
 
                   ;; INV-2: No Tombstone Resurrection (foreground deletes + repl deletes + ILM expired keys)
                   ;; Note: only `:found? false` (confirmed HTTP 404) counts as cleanly deleted;
                   ;; both `:found? true` and `:found? :error` fail INV-2!
                   fg-del-checks (mapv (fn [k]
-                                        (let [obs (observe-sha256 site-a-conn (:fg-traffic bkts) k)]
+                                        (let [obs (observe-sha256 c-a (:fg-traffic bkts) k)]
                                           {:bucket (:fg-traffic bkts) :key k
                                            :errors (if (= :error (:found? obs)) 1 0)
                                            :resurrected? (not (false? (:found? obs)))}))
                                       (:fg-deleted @state))
                   repl-del-checks (mapv (fn [k]
-                                          (let [obs (observe-sha256 site-a-conn (:bucket-repl bkts) k)]
+                                          (let [obs (observe-sha256 c-a (:bucket-repl bkts) k)]
                                             {:bucket (:bucket-repl bkts) :key k
                                              :errors (if (= :error (:found? obs)) 1 0)
                                              :resurrected? (not (false? (:found? obs)))}))
                                         (:repl-deleted @state))
                   ilm-del-checks (if (:ilm-configured? @state)
                                    (mapv (fn [[k _meta]]
-                                           (let [obs (observe-sha256 site-a-conn (:usage-ilm bkts) k)]
+                                           (let [obs (observe-sha256 c-a (:usage-ilm bkts) k)]
                                              {:bucket (:usage-ilm bkts) :key k
                                               :errors (if (= :error (:found? obs)) 1 0)
                                               :resurrected? (not (false? (:found? obs)))}))
@@ -839,7 +1021,7 @@
                   ;; INV-3: WORM Supremacy
                   worm-entries (vals (:worm-keys @state))
                   worm-checks (mapv (fn [{:keys [bucket key version-id sha256]}]
-                                      (let [obs (observe-sha256 site-a-conn bucket key :version-id version-id)]
+                                      (let [obs (observe-sha256 c-a bucket key :version-id version-id)]
                                         {:key key
                                          :errors (if (= :error (:found? obs)) 1 0)
                                          :intact? (and (= true (:found? obs)) (= sha256 (:sha256 obs)))}))
@@ -847,43 +1029,28 @@
                   inv3-violations (count (remove :intact? worm-checks))
 
                   ;; INV-4: ILM-Repl Convergence & Zero Loop
-                  repl-mrf-resp (try
-                                  (admin/replication-mrf! {:http http
-                                                           :endpoint site-a-ep
-                                                           :bucket (:bucket-repl bkts)
-                                                           :aggregate? true
-                                                           :access-key (:access-key test)
-                                                           :secret-key (:secret-key test)})
-                                  (catch Throwable e {:status 0 :body (or (.getMessage e) "")}))
-                  repl-mrf-counts (admin/parse-replication-mrf-counts repl-mrf-resp)
                   repl-bootstrap-failed? (or (not (:bucket-repl-configured? @state))
                                              (and site-repl-expected?
                                                   (not (:site-repl-configured? @state))))
                   repl-stalled (cond
                                  repl-bootstrap-failed?
-                                 (inc (long (:total repl-mrf-counts 0)))
+                                 (inc (if (some? repl-mrf-counts) (mrf-pending-fn repl-mrf-counts) 0))
                                  (some? repl-mrf-counts)
-                                 (long (:total repl-mrf-counts))
+                                 (mrf-pending-fn repl-mrf-counts)
                                  :else nil)
-                  dm-checks (mapv (fn [k]
-                                    (let [obs (observe-sha256 c-b (:repl-target bkts) k)]
-                                      {:key k
-                                       :errors (if (= :error (:found? obs)) 1 0)
-                                       :missing-dm? (not (false? (:found? obs)))}))
-                                  (:repl-deleted @state))
                   missing-dms (count (filter :missing-dm? dm-checks))
-                  site-vers (try (s3/list-versions! site-a-conn (:site-repl bkts)) (catch Throwable _ nil))
+                  site-vers (try (s3/list-versions! c-a (:site-repl bkts)) (catch Throwable _ nil))
                   site-put-count (max 1 (long (:site-repl-writes @state 1)))
                   repl-loop? (if (nil? site-vers)
                                true
                                (> (count (:versions site-vers)) (* 10 (+ 4 site-put-count))))
 
                   ;; INV-5: Certified Usage Ground-Truth Convergence (list failure is never masked as 0!)
-                  fg-live (try (count (s3/list-objects! site-a-conn (:fg-traffic bkts))) (catch Throwable _ nil))
+                  fg-live (count-fg-usage-objects c-a (:fg-traffic bkts))
                   fg-reported (get-in doc ["buckets_usage" (:fg-traffic bkts) "objects_count"])
                   site-usage-sz (get-in doc ["buckets_usage" (:site-repl bkts) "size"])
                   site-live-sz (try (reduce + 0 (map #(long (:size % 0))
-                                                     (s3/list-objects! site-a-conn (:site-repl bkts))))
+                                                     (s3/list-objects! c-a (:site-repl bkts))))
                                     (catch Throwable _ nil))
                   usage-mismatches (+ (if (and (number? fg-live) (number? fg-reported)
                                                (== fg-live fg-reported))
@@ -908,7 +1075,7 @@
                   mrf-pending (or (admin/extract-mrf-pending-count mrf-resp)
                                   (admin/extract-mrf-pending-count mrf-resp-list))
                   bitrot-checks (mapv (fn [{:keys [bucket key version-id sha256]}]
-                                        (let [obs (observe-sha256 site-a-conn bucket key :version-id version-id)]
+                                        (let [obs (observe-sha256 c-a bucket key :version-id version-id)]
                                           {:key key
                                            :errors (if (= :error (:found? obs)) 1 0)
                                            :intact? (and (= true (:found? obs)) (= sha256 (:sha256 obs)))}))
@@ -917,7 +1084,7 @@
 
                   ;; INV-8: Post-recovery foreground probe + S3 verify errors + budget/pacing/concurrency
                   fg-probe-err (try
-                                 (s3/list-objects! site-a-conn (:fg-traffic bkts) :prefix "fg/")
+                                 (s3/list-objects! c-a (:fg-traffic bkts) :prefix "fg/")
                                  0
                                  (catch Throwable _ 1))
                   s3-verify-errors (+ (reduce + 0 (map :errors prop-checks))
@@ -955,8 +1122,11 @@
                       :inv8-post-recovery-errors (+ fg-probe-err s3-verify-errors)
                       :inv8-disk-io-budget-ok? (true? (get-in tel-summary [:disk-io-budget :within-budget?]))
                       :inv8-pacing-engaged? (pos? pacing-total)
-                      :inv8-concurrency-recovered? (and (number? conc-last) (> (long conc-last) 1))}))
+                      :inv8-concurrency-recovered? (and (number? conc-last)
+                                                        (>= (long conc-last)
+                                                            (long (topo/expected-min-set-concurrency test))))}))
             (finally
+              (s3/close-client! c-a)
               (s3/close-client! c-b)))))))
 
   (teardown! [_ _test]
@@ -1031,7 +1201,13 @@
                        (gen/once {:type :invoke :f :all-in-one-fence})
                        (gen/sleep 5)
                        (gen/once {:type :invoke :f :all-in-one-verify}))
-     :checker (scanner-all-responsibilities-checker)}))
+     :checker (scanner-all-responsibilities-checker
+               {:required-work-sources
+                (or (:required-work-sources opts)
+                    (cond-> [:usage :lifecycle :heal :bucket-replication :bitrot]
+                      (or (topo/dual-site? opts)
+                          (seq (str (:site-peer-endpoint opts))))
+                      (conj :site-replication)))})}))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload 2: :scanner-foreground-sla (4-Phase Foreground SLA Isolation)
@@ -1101,6 +1277,14 @@
           ;; Reconfigure cluster in-place with all 6 duties active & default production speed
           (let [reconf (rdb/reconfigure-and-restart-cluster! test all-six-scanner-env)
                 tel-test (assoc test :telemetry-bucket (:bucket-repl all-in-one-buckets))]
+            ;; Warm internode gRPC & bucket metadata caches across Site A nodes before Phase 2 SLA timing
+            (doseq [n (topo/site-a-nodes test)]
+              (let [wc (make-node-s3 test n)]
+                (try
+                  (dotimes [i 4]
+                    (try (s3/get-object! wc fg-bkt (str "sla/k-" i)) (catch Throwable _)))
+                  (finally
+                    (s3/close-client! wc)))))
             ;; Capture the initial boundary snapshot for target-phase FIRST, then switch @phase-atom
             (when-let [s (:sampler @state)]
               (let [snap (metrics/collect-cluster-telemetry tel-test {:phase target-phase :http http})]
@@ -1268,7 +1452,13 @@
           (gen/log "Collecting final per-phase telemetry summary")
           (gen/clients (gen/once {:type :invoke :f :telemetry-summary})))))
      :checker (sla/foreground-sla-checker
-               (select-keys opts [:sla-p99-ratio :sla-p99-ms :sla-min-tput-ratio]))}))
+               (assoc (select-keys opts [:sla-p99-ratio :sla-p99-ms :sla-min-tput-ratio :required-work-sources])
+                      :required-work-sources
+                      (or (:required-work-sources opts)
+                          (cond-> [:usage :lifecycle :heal :bucket-replication :bitrot]
+                            (or (topo/dual-site? opts)
+                                (seq (str (:site-peer-endpoint opts))))
+                            (conj :site-replication)))))}))
 
 (def scanner-all-in-one-workloads
   {:scanner-all-responsibilities scanner-all-responsibilities-workload

@@ -17,7 +17,8 @@
     3. Disk I/O budget adherence and active pacing/throttling engagement under load
     4. Post-fault recovery SLA and scanner concurrency limit recovery (`> 1`)."
   (:require [jepsen.checker :as checker]
-            [rustfs.jepsen.metrics :as metrics]))
+            [rustfs.jepsen.metrics :as metrics]
+            [rustfs.jepsen.topology :as topo]))
 
 (def ^:private control-ops
   #{:phase-marker
@@ -409,7 +410,8 @@
 
                    (and (or recovery-present? (some? recovery-tel))
                         (not (and (number? rec-concurrency)
-                                  (> (long rec-concurrency) 1))))
+                                  (>= (long rec-concurrency)
+                                      (long (topo/expected-min-set-concurrency test))))))
                    (conj {:type :scanner-concurrency-not-recovered
                           :concurrency-limit rec-concurrency}))
                  primary-reason (cond

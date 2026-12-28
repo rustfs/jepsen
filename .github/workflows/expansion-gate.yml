@@ -1,0 +1,91 @@
+name: Jepsen Expansion Release Gate
+
+on:
+  workflow_call:
+    inputs:
+      jepsen_ref:
+        description: Commit SHA of rustfs/Jepsen containing this gate
+        required: true
+        type: string
+      candidate_url:
+        description: HTTPS URL of the Linux RustFS candidate binary or Debian package
+        required: true
+        type: string
+      candidate_sha256:
+        description: Lowercase SHA-256 of the exact downloaded candidate
+        required: true
+        type: string
+      candidate_kind:
+        description: Artifact format (binary or deb)
+        default: binary
+        type: string
+  workflow_dispatch:
+    inputs:
+      candidate_url:
+        description: HTTPS URL of the Linux RustFS candidate binary or Debian package
+        required: true
+        type: string
+      candidate_sha256:
+        description: Lowercase SHA-256 of the exact downloaded candidate
+        required: true
+        type: string
+      candidate_kind:
+        description: Artifact format
+        type: choice
+        default: binary
+        options: [binary, deb]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jepsen-expansion-lab
+  cancel-in-progress: false
+
+jobs:
+  expansion-gate:
+    name: RustFS Hot/Cold Expansion and Retirement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: rustfs/Jepsen
+          ref: ${{ inputs.jepsen_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Fetch pinned candidate and run live gate
+        env:
+          EXPANSION_CANDIDATE_URL: ${{ inputs.candidate_url }}
+          EXPANSION_CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          EXPANSION_CANDIDATE_KIND: ${{ inputs.candidate_kind }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPANSION_CANDIDATE_URL" == https://* ]]
+          [[ "$EXPANSION_CANDIDATE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          candidate_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$candidate_dir"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$candidate_dir/artifact" -- "$EXPANSION_CANDIDATE_URL"
+          printf '%s  %s\n' "$EXPANSION_CANDIDATE_SHA256" "$candidate_dir/artifact" | sha256sum --check --status
+          case "$EXPANSION_CANDIDATE_KIND" in
+            binary) mv "$candidate_dir/artifact" "$candidate_dir/rustfs" ;;
+            deb) dpkg-deb --fsys-tarfile "$candidate_dir/artifact" | tar -xOf - ./usr/bin/rustfs > "$candidate_dir/rustfs" ;;
+            *) echo "Unsupported candidate archive format" >&2; exit 2 ;;
+          esac
+          binary_sha256="$(sha256sum "$candidate_dir/rustfs" | cut -d ' ' -f 1)"
+          gate_evidence="expansion-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gate_exit=0
+          ./scripts/run-hosted-expansion-gate.sh "$candidate_dir/rustfs" "$binary_sha256" "$gate_evidence" || gate_exit=$?
+          mkdir -p "$gate_evidence"
+          printf 'artifact_format=%s\nartifact_sha256=%s\nbinary_sha256=%s\n' \
+            "$EXPANSION_CANDIDATE_KIND" "$EXPANSION_CANDIDATE_SHA256" "$binary_sha256" > "$gate_evidence/candidate.txt"
+          exit "$gate_exit"
+
+      - name: Upload expansion checker results and history
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jepsen-expansion-evidence
+          path: expansion-evidence-*/
+          if-no-files-found: error

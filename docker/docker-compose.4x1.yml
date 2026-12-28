@@ -1,4 +1,4 @@
-# SNSD / EC:0 topology (1 node x 1 drive). Missing data shards must fail closed.
+# Official 4x1 RustFS Jepsen topology (4 nodes x 1 drive = 4 drives, EC:2, data=2, R=2, W=3).
 
 x-rustfs-node: &rustfs-node
   build:
@@ -23,6 +23,27 @@ services:
     volumes:
       - n1-data:/var/lib/rustfs
 
+  n2:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n2
+    hostname: n2
+    volumes:
+      - n2-data:/var/lib/rustfs
+
+  n3:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n3
+    hostname: n3
+    volumes:
+      - n3-data:/var/lib/rustfs
+
+  n4:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n4
+    hostname: n4
+    volumes:
+      - n4-data:/var/lib/rustfs
+
   control:
     build:
       context: ..
@@ -31,6 +52,9 @@ services:
     hostname: control
     depends_on:
       - n1
+      - n2
+      - n3
+      - n4
     volumes:
       - ..:/jepsen
       - ${JEPSEN_SSH_KEY_DIR:-~/.ssh}:/root/.ssh:ro
@@ -43,3 +67,6 @@ networks:
 
 volumes:
   n1-data:
+  n2-data:
+  n3-data:
+  n4-data:

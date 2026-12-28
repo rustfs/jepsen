@@ -659,6 +659,11 @@
           (is (= {:queue-length 2 :active-tasks 1 :operations 9
                   :healed-items nil :read-repair-count nil :eexist-failures nil}
                  parsed))))
+      (is (= {:queue-length 0 :active-tasks 0 :operations 14
+              :healed-items nil :read-repair-count nil :eexist-failures nil}
+             (admin/parse-background-heal-status
+              {:status 200
+               :body "{\"healQueueLength\":0,\"healActiveTasks\":0,\"healOperations\":{\"totalTasks\":14,\"completedTasks\":14}}"})))
       (is (nil? (admin/parse-background-heal-status {:status 405 :body "Method Not Allowed"})))
       (is (nil? (admin/parse-background-heal-status {:status 200 :body "{}"})))
       (is (nil? (admin/parse-background-heal-status {:status 500 :body "err"})))))
@@ -763,4 +768,58 @@
           (is (pos? (:inv8-post-recovery-errors v)))
           (is (false? (:inv8-concurrency-recovered? v)) "nil concurrency must NOT default to true")
           (is (false? (:valid? chk-res)))
-          (is (every? false? (vals (:invariants chk-res)))))))))
+          (is (every? false? (vals (:invariants chk-res))))))))
+
+  (testing "wait-fenced-usage-doc compares (epoch, cycle) lexicographically across leader failover"
+    (let [mk-doc (fn [ep cy]
+                   {"usage_snapshot_complete" true
+                    "usage_snapshot_converged" true
+                    "buckets_usage"
+                    (into {}
+                          (for [b ["bkt-usage-ilm" "bkt-bucket-repl" "bkt-site-repl" "bkt-bitrot-heal" "bkt-fg-traffic"]]
+                            [b {"usage_value_state" "certified"
+                                "objects_count" 2
+                                "usage_certification" {"epoch" ep "cycle" cy}}]))})
+          fence {:node "a2" :epoch 1 :cycle 3}]
+      (with-redefs [admin/data-usage! (constantly {:status 200 :body (metrics/->json (mk-doc 2 0))})]
+        (is (true? (:all-certified? (#'saio/wait-fenced-usage-doc :http {} "http://a1:9000" nil fence 0)))
+            "cycle 0 of a newer scanner epoch must satisfy a prior epoch's fence"))
+      (with-redefs [admin/data-usage! (constantly {:status 200 :body (metrics/->json (mk-doc 1 3))})]
+        (is (false? (:all-certified? (#'saio/wait-fenced-usage-doc :http {} "http://a1:9000" nil fence 0)))
+            "same epoch and equal cycle must not satisfy fence"))))
+
+  (testing "terminal-prop-candidates supersedes non-overlapping writes and allows absence on indeterminate-only writes"
+    (let [seq-overwritten (#'saio/terminal-prop-candidates
+                           {:writes [{:type :ok :start 1 :end 2 :sha256 "sha-v1"}
+                                     {:type :ok :start 3 :end 4 :sha256 "sha-v2"}]})
+          indet-only (#'saio/terminal-prop-candidates
+                      {:writes [{:type :info :start 1 :end Long/MAX_VALUE :sha256 "sha-indet"}]})
+          concurrent (#'saio/terminal-prop-candidates
+                      {:writes [{:type :info :start 1 :end Long/MAX_VALUE :sha256 "sha-indet"}
+                                {:type :ok :start 2 :end 3 :sha256 "sha-v2"}]})]
+      (is (true? (:must-exist? seq-overwritten)))
+      (is (= #{"sha-v2"} (:valid-shas seq-overwritten))
+          "non-overlapping v2 must supersede v1")
+      (is (false? (:must-exist? indet-only))
+          "indeterminate-only first write must allow consistent 404 on both sites")
+      (is (= #{"sha-indet"} (:valid-shas indet-only)))
+      (is (true? (:must-exist? concurrent)))
+      (is (= #{"sha-indet" "sha-v2"} (:valid-shas concurrent)))))
+
+  (testing "first indeterminate :repl-put initializes full :bucket-repl metadata entry"
+    (let [dual-test {:topology :dual-3x2 :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]
+                     :s3-port 9000 :access-key "k" :secret-key "s"}
+          w (saio/scanner-all-responsibilities-workload dual-test)
+          st (:state (:client w))]
+      (with-redefs [s3/make-client (constantly :fake-s3)
+                    admin/make-http-client (constantly :fake-http)
+                    s3/put-object! (fn [& _] (throw (RuntimeException. "Client execution did not complete before the specified timeout")))]
+        (let [cl (client/open! (:client w) dual-test "a1")
+              res (client/invoke! cl dual-test {:type :invoke :process 0 :f :repl-put
+                                                :value {:key "prod/first-indet" :body "payload-1"}})
+              entry (get-in @st [:propagated-keys [:bucket-repl "prod/first-indet"]])]
+          (is (= :info (:type res)))
+          (is (= :bucket-repl (:kind entry)))
+          (is (= "bkt-bucket-repl-replica" (:bucket entry)))
+          (is (= "prod/first-indet" (:key entry)))
+          (is (false? (:must-exist? (#'saio/terminal-prop-candidates entry)))))))))

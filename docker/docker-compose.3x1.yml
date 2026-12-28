@@ -1,4 +1,4 @@
-# 3-node EC:1 topology (3 nodes x 1 drive = 3 drives, R=2, W=2).
+# Official 3x1 RustFS Jepsen topology (3 nodes x 1 drive = 3 drives, EC:1, data=2, R=2, W=2).
 
 x-rustfs-node: &rustfs-node
   build:

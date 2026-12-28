@@ -1,12 +1,15 @@
 (ns rustfs.jepsen.enterprise-checker-test
   "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
-  Jepsen checkers and workload registry completeness (41 total workloads)."
+  Jepsen checkers and workload registry completeness (51 total workloads)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.composite-workloads :as cw]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.enterprise-workloads :as ew]
             [rustfs.jepsen.s3 :as s3]
@@ -18,15 +21,17 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 61 (count workloads/workloads)))
-  (is (= 20 (count workloads/gap-workloads)))
+  (is (= 62 (count workloads/workloads)))
+  (is (= 3 (count workloads/ephyra-workloads)))
   (is (= 5 (count workloads/core-workloads)))
-  (is (= 6 (count workloads/storage-workloads)))
+  (is (= 7 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
   (is (= 9 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
+  (is (= 14 (count workloads/advanced-workloads)))
+  (is (= 2 (count workloads/upgrade-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
@@ -87,13 +92,53 @@
 (deftest movement-requires-a-correlated-terminal-state-and-object-progress
   (let [state (fn [id status progress]
                 (admin/movement-state :rebalance "run-1"
-                                      {"id" id "pools" [{"status" status "progress" progress}]}))]
+                                      {"id" id "pools" [{"status" status "progress" progress}]}))
+        decomm (fn [status pool-status complete? obj-count]
+                 (admin/movement-state :decommission 0
+                                       [{"id" 0
+                                         "status" status
+                                         "poolStatus" pool-status
+                                         "decommissionInfo" {"complete" complete?
+                                                             "failed" false
+                                                             "canceled" false
+                                                             "queued" false
+                                                             "queuedBuckets" []
+                                                             "objectsDecommissioned" obj-count}}]))]
     (is (= :unknown (admin/movement-state :rebalance "run-1" (admin/response-json {:status 200 :body "{}"}))))
     (is (= :unknown (state "other-run" "Completed" {"objects" 1})))
     (is (= :active (state "run-1" "Started" {"objects" 1})))
     (is (= :unknown (state "run-1" "Completed" {"elapsed" 20})))
     (is (= :completed (state "run-1" "Completed" {"objects" 1})))
-    (is (= :failed (state "run-1" "Stopped" {"objects" 1})))))
+    (is (= :failed (state "run-1" "Stopped" {"objects" 1})))
+
+    (testing "rebalance status normalization matches PascalCase and lowercase payloads identically"
+      (is (= :active (state "run-1" "started" {"objects" 0})))
+      (is (= :active (state "run-1" "running" {"objects" 0})))
+      (is (= :active (state "run-1" "inprogress" {"objects" 0})))
+      (is (= :active (state "run-1" "in_progress" {"objects" 0})))
+      (is (= :completed (state "run-1" "completed" {"objects" 3})))
+      (is (= :completed (admin/movement-state :rebalance "run-1"
+                                              {"id" "run-1"
+                                               "pools" [{"status" "completed" "progress" {"objects" 3}}
+                                                        {"status" "none" "progress" {"objects" 0}}]})))
+      (is (= :completed (admin/movement-state :rebalance "run-1"
+                                              {"id" "run-1"
+                                               "pools" [{"status" "Completed" "progress" {"objects" 3}}
+                                                        {"status" "None" "progress" {"objects" 0}}]})))
+      (is (= :failed (state "run-1" "failed" {"objects" 1})))
+      (is (= :failed (state "run-1" "stopped" {"objects" 1}))))
+
+    (testing "decommission status normalization matches PascalCase and lowercase RustFS responses identically"
+      (is (= :completed (decomm "Complete" "Decommissioned" true 4)))
+      (is (= :completed (decomm "complete" "decommissioned" true 4)))
+      (is (= :active (decomm "Running" "Decommissioning" false 0)))
+      (is (= :active (decomm "running" "decommissioning" false 0)))
+      (is (= :active (decomm "started" "decommissioning" false 0)))
+      (is (= :active (decomm "inprogress" "decommissioning" false 0)))
+      (is (= :active (decomm "in_progress" "decommissioning" false 0)))
+      (is (= :failed (decomm "failed" "decommissioning" false 0)))
+      (is (= :failed (decomm "stopped" "decommissioning" false 0)))
+      (is (= :unknown (decomm "none" "active" false 0))))))
 
 (deftest composite-first-ambiguous-write-may-remain-absent
   (let [opts {:bucket "fixture" :s3-port 9000}
@@ -371,17 +416,16 @@
 
   (testing "#18 quota rejects over-limit HARD bucket and FIFO WORM eviction"
     (let [chk (ec/quota-checker)
-          good (mk-history [{:process 0 :type :ok :f :quota-concurrency :value {:attempts 8 :ok 8 :timeouts 0}}
-                            {:process 0 :type :ok :f :quota-release :value {:deleted-bytes 200 :bucket "b" :mode :hard :live-bytes 0 :limit-bytes 1000 :payload-bytes 8 :leaked-bytes 0 :put-ok? true}}
-                            {:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
+          good (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? false}}])
           over (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 1200 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
-          worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])]
+          worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])
+          incomplete-body (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "IncompleteBody" :extract-partial-stored? false}}])
+          partial-stored (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? true}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil over {}))))
       (is (false? (:valid? (checker/check chk nil worm {}))))
-      (let [release-missing (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}
-                                         {:process 0 :type :ok :f :quota-release :value {:unconfigured? true :reason :quota-stats-unavailable}}])]
-        (is (= :unknown (:valid? (checker/check chk nil release-missing {})))))))
+      (is (false? (:valid? (checker/check chk nil incomplete-body {}))))
+      (is (false? (:valid? (checker/check chk nil partial-stored {}))))))
 
   (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
     (let [chk (ec/on-demand-migration-checker)
@@ -501,11 +545,23 @@
                                {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
                                {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? true :status :replica}}}])
           missing-dm (mk-history [{:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
-                                  {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? false :status :replica}}}])]
+                                  {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? false :status :replica}}}])
+          reload-churn-ok (mk-history [{:process 0 :type :ok :f :source-put :value {:key "prod/a" :generation 1 :sha256 "h1" :matches-rule? true}}
+                                       {:process 1 :type :ok :f :reload-replication-config :value {:rule-id "jepsen-repl-churn" :priority 2 :reloaded? true}}
+                                       {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                                       {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                                       {:process 1 :type :ok :f :target-snapshot :in-flight 0 :config-reloads 1
+                                        :value {"prod/a" {:delete-marker? true :status :replica}}}])
+          reload-leaked (assoc-in (vec reload-churn-ok) [4 :in-flight] 2)
+          reload-unobserved (update (vec reload-churn-ok) 4 dissoc :in-flight)]
       (is (= :unknown (:valid? (checker/check chk nil empty-repl {}))))
       (is (= :unknown (:valid? (checker/check nchk nil empty-notif {}))))
       (is (true? (:valid? (checker/check chk nil ok-hist {}))))
-      (is (false? (:valid? (checker/check chk nil missing-dm {}))))))
+      (is (false? (:valid? (checker/check chk nil missing-dm {}))))
+      (is (true? (:valid? (checker/check chk nil reload-churn-ok {}))))
+      (is (= :replication-in-flight-nonzero
+             (-> (checker/check chk nil (mk-history reload-leaked) {}) :errors first :type)))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history reload-unobserved) {}))))))
 
   (testing "EnterpriseS3Client setup! and teardown! execute once across concurrent workers"
     (let [opts {:nodes ["n1"] :bucket "once-bkt" :s3-port 9000}
@@ -530,16 +586,45 @@
         (is (= 1 @setup-calls))
         (client/teardown! c1 opts)
         (client/teardown! c2 opts)
-        (is (= 1 @stop-calls))))))
+        (is (= 1 @stop-calls)))))
 
-(deftest quota-burst-puts-overlap
-  (let [opts {:nodes ["n1"] :bucket "q" :s3-port 9000}
-        c (:client (ew/quota-workload opts))
-        arrived (java.util.concurrent.CountDownLatch. 8)]
-    (with-redefs [s3/put-object! (fn [& _]
-                                   (.countDown arrived)
-                                   (when-not (.await arrived 2 java.util.concurrent.TimeUnit/SECONDS)
-                                     (throw (ex-info "PUTs did not overlap" {}))))]
-      (let [result (client/invoke! c opts {:type :invoke :f :quota-concurrency})]
-        (is (= 8 (get-in result [:value :ok])))
-        (is (= 0 (get-in result [:value :timeouts])))))))
+  (testing "quota-workload retries q-seed PUT during setup and warms up :put q-seed before :copy"
+    (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000 :quota-limit-bytes 4096}
+          wl (ew/quota-workload opts)
+          attempts (atom 0)
+          seeded (atom [])]
+      (with-redefs [s3/make-client (constantly :c)
+                    s3/close-client! (constantly nil)
+                    s3/ensure-bucket! (constantly :ok)
+                    s3/put-object! (fn [_ b k body & _]
+                                     (if (< (swap! attempts inc) 3)
+                                       (throw (RuntimeException. "transient startup jitter"))
+                                       (do (swap! seeded conj [b k (count body)])
+                                           {:etag "e" :sha256 "s"})))
+                    admin/make-http-client (constantly :h)
+                    admin/close-http-client! (constantly nil)
+                    admin/set-bucket-quota! (constantly {:status 200 :body "{}"})]
+        (client/setup! (:client wl) opts)
+        (is (= 3 @attempts))
+        (is (= [["q-bkt" "q-seed" 64]] @seeded))))
+
+    (let [opts {:workload :quota :topology :1x4 :host-template "n%d" :pools 1
+                :nodes ["n1"] :concurrency 1 :rate 100 :time-limit 0 :faults #{} :bucket "q-bkt"
+                :s3-port 9000 :access-key "k" :secret-key "s"}
+          test (core/rustfs-test opts)
+          complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 10000000)))
+          events (gtest/simulate test (gen/context test) (:generator test) complete)
+          invokes (vec (gtest/invocations events))
+          put-seed-idx (first (keep-indexed (fn [i op]
+                                              (when (and (= :put (:f op))
+                                                         (= "q-seed" (get-in op [:value :key])))
+                                                i))
+                                            invokes))
+          copy-seed-idx (first (keep-indexed (fn [i op]
+                                               (when (and (= :copy (:f op))
+                                                          (= "q-seed" (get-in op [:value :src-key])))
+                                                 i))
+                                             invokes))]
+      (is (number? put-seed-idx))
+      (is (number? copy-seed-idx))
+      (is (< put-seed-idx copy-seed-idx)))))

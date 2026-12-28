@@ -1,8 +1,17 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 59 workloads: core (5), storage (6), enterprise (19), scanner (7), composite (2), and gap (20). The tables describe checker targets. A result of `:unknown` is not coverage. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 59 workloads across core (5), storage (7), enterprise (19), scanner (9), composite (2), advanced/upgrade (14), and identity/encryption (3) checks (plus `--suite cert` for Gate 3 certification). The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
-`crash-recovery` induces a full-cluster `SIGKILL` before its final reads, and the checker stays `:unknown` if that crash (or `--faults crash-all`) never happened. `hdd-slow-disk` induces `:slow-disk` for the client window and stays `:unknown` without it. `quota` computes leaked bytes from reported usage minus listed object bytes, and its final phase checks that a delete frees a HARD quota (`#9425`) and that a quiet burst of PUTs is not systematic `namespace_lock_timeout` (`#9690`).
+## Identity and encryption histories (`--suite identity-encryption`)
+
+| Workload | Required observations |
+|---|---|
+| `encrypted-version-history` | Two acknowledged SSE-KMS versions, a load sample, and exact full/range/current reads on every configured node after recovery. |
+| `sse-s3-without-kms-default` | A running KMS without a service default on every node, two acknowledged SSE-S3 versions, and exact encrypted full/range/current reads from every node after recovery. |
+| `encrypted-tier-history` | The old version is observed on the named remote tier before overwrite, the transition is retried, and post-recovery historical reads still return those bytes. |
+| `oidc-jwks-rotation` | Per-node issuance checks across JWKS rotation, discovery outage and recovery. |
+
+See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](oidc-rotation.md).
 
 ## Core Workloads (`--suite core`)
 
@@ -51,7 +60,7 @@ The suite registers 59 workloads: core (5), storage (6), enterprise (19), scanne
 
 ## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)
 
-The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair. S1–S7 still return `:unknown` unless every required evidence field is present. This change records the fields a live client can actually see: physical shard restoration and a delete-marker that stays deleted after heal (S4), and a bucket deleted in the same process that must not reappear in `ListBuckets` (S5, `#9647`). It does not invent the remaining scanner, ENOSPC, or migration counters. `bitrot-heal` remains the check that can pass or fail from on-disk bytes alone.
+The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair.
 
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
@@ -61,39 +70,36 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | S4 | `scanner-deep-bitrot` | `scanner-deep-bitrot-checker` | `#5821`, `#5837`, `#8005`, `#8007`, `#5863`, `#8015`, `#8377`, `#8764`: in-place bitrot heal without `EEXIST`, `xl.meta` corruption & 1-byte tail truncation repair, stale delete-marker rejoin reconciliation, bounded Deep cadence |
 | S5 | `scanner-delete-recovery` | `scanner-delete-recovery-checker` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`: zero phantom keys or resurrected buckets, outdated-gen heal, ignores `.rustfs`, bounded legacy-residue quarantine, `DeleteObject` succeeds under `ENOSPC`, cleans sub-quorum MPUs |
 | S6 | `scanner-ilm-repl-coupling` | `scanner-ilm-repl-coupling-checker` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`: deleted ILM stays stopped after restart, benign already-deleted expiry, replication backfill & zero HEAD-405 heal loops, atomic restore copy-back, tierless no-op & corrupt skip |
-| S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `#2147`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
+| S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
+| S8 | `scanner-all-responsibilities` | `scanner-all-responsibilities-checker` | Concurrent all-6 `ScannerWorkSource` duties on `dual-3x2` (usage, ILM, bucket replication, site replication, autonomous bitrot heal, foreground traffic) |
+| S9 | `scanner-foreground-sla` | `foreground-sla-checker` | 4-phase foreground latency/throughput isolation (`baseline` -> `scanner-active` -> `scanner-fault` -> `recovery`) |
 
-## Gap workloads (`--suite gap`)
+## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade` / `--suite cert`, 14 Workloads)
 
-These names exist because a registered workload that cannot return true or false is not coverage. Open `rustfs/rustfs` bugs keep the failing assertion. A 1.0.7 cluster run is expected to fail those rows; that failure is the result, not a reason to weaken the checker. This repository's CI does not start a cluster, so none of these rows have a live 1.0.7 result from this change.
+| # | Workload | Checker | Upstream Issues & Verified Invariants |
+|---:|---|---|---|
+| 1 | `rolling-upgrade-rollback` (`--suite upgrade`) | `rolling-upgrade-rollback-checker` | `#6747`, `#5922`, `#8003`, `#9815`: continuous GET/PUT/DELETE + `/minio/health/cluster` probes across mixed-version `old -> new -> old` rolling transitions; 0 GET 503 on surviving nodes, 100% SHA-256 preservation, health 200 while quorum holds |
+| 2 | `rolling-upgrade-cas` (`--suite upgrade`, `--suite cert`) | `rolling-upgrade-cas-checker` | `backlog#3491`, `backlog#3489`: 1-by-1 mixed-version rolling upgrade (`--upgrade-from-binary` -> `--local-binary`) under continuous conditional CAS and versioned read/write traffic; 0 CAS linearizability regressions, 0 HTTP 500 `InternalError` spikes on mixed-version RPC, full cluster target-version convergence, and post-upgrade `/v3/scanner/status` + `/v3/datausageinfo` valid state guard (never deadlocked `Unknown`) |
+| 3 | `conditional-cas` (`--suite cert`) | `conditional-cas-checker` | `backlog#3491` (Data-Lake / Apache Iceberg atomic commit linearizability): concurrent `If-None-Match: *` genesis race + monotonic `If-Match: "<etag>"` CAS transitions (`v0 -> v1 -> v2 ...`) under `partition`, `asymmetric-partition`, `pause`, `kill`; at most 1 genesis winner per table, zero forked dual CAS winners on the same parent ETag/seq, gap-free lineage with zero lost updates, byte-exact SHA-256 on every committed snapshot across all surviving endpoints, and anti-vacuous minimum CAS transition guard |
+| 4 | `repl-delete-marker-chaos` (`--suite cert`) | `repl-delete-marker-checker` | `backlog#3478`, `backlog#3485`: multi-pool / dual-site replication with concurrent versioned PUTs, DeleteMarkers, and unversioned read-proxy GETs under chaos; zero stale-version resurrection past an acknowledged source DeleteMarker (`#3478`), zero sustained HTTP 503 read lock wedges during replication status write-back (`#3485`), zero orphan locks, and post-heal target DeleteMarker convergence |
+| 5 | `cross-pool-lock-and-dual-commit` | `cross-pool-lock-and-dual-commit-checker` | `#9081`, multi-pool (`--pools 2`): concurrent cross-pool PUT, `If-Match` Multipart Complete, and WORM + Rebalance under partitions/kills; 0 orphan WRITE/READ locks in `/rustfs/admin/v3/top/locks` and 0 duplicate `(key, version-id)` entries across pools |
+| 6 | `ec1-rejoin-and-double-fault` | `ec1-rejoin-and-double-fault-checker` | `#9480`, `#8953`, `#9474`, `#9815`: `3x1` degraded non-existent `DELETE` never returns 500, `/minio/health/cluster` returns 200 during 1-node loss, stale `pool.bin` rejoin + second drive replacement recovery, bit-exact post-heal readback |
+| 7 | `donor-shard-provenance` | `donor-shard-provenance-checker` | Equal-length (>=256 KiB) non-inline target/donor `part.1` swap at identical coding index; `GetObject` never returns HTTP 200 with donor bytes and deep heal (`scanMode=2`) never marks swapped shards `verified_healthy` without repairing them |
+| 8 | `quota-v2-sharded-chaos` | `quota-v2-sharded-chaos-checker` | `#9807`: sharded v2 hard quota under high-concurrency PUT + `UploadPart` + trailing-slash keys + deletes; 0 false `QuotaExceeded` when live committed bytes < 50% of limit and 0 over-quota writes admitted |
+| 9 | `slow-lock-rpc-h2-chaos` | `slow-lock-rpc-h2-chaos-checker` | `#7962`, `#9811`, `#8843`. Concurrent 4 KiB PUTs, exact seeded-object listings, and 16 MiB streaming GETs. With `:slow-lock-peer`, checks for 0 `ENHANCE_YOUR_CALM` GOAWAY and stalled internode bodies, bounded lock timeouts, and quorum progress. With `:crash-all`, requires a successful workload PUT and exact LIST after a witnessed full restart and before the next crash. With `:crash-all` alone, waits for each restarted node's `/health/ready` within the existing readiness budget, then requires its first signed LIST to succeed. |
+| 10 | `s3-tables-rename-chaos` | `s3-tables-rename-chaos-checker` | `#9421`, `#8993`: concurrent cross-namespace `RenameTable` + snapshot commits under kills; clean restart recovery without permanent 503 `active_rename_id` wedge and matching cross-node catalog metadata |
+| 11 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) + force-delete under WAN faults; 0 `ServiceUnavailable` batch failures, identical `ListObjectVersions` on Site A & Site B, and Site B disk space reclamation |
+| 12 | `worm-adversarial-chaos` | `worm-adversarial-chaos-checker` | S3 Object Lock immutability under chaos against forged replication headers, multipart overwrites, self-`CopyObject`, batch null-version deletes, and `PutObjectRetention` downgrades; 0 unauthorized mutations/deletes and intact retention/bytes |
+| 13 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: fresh cluster under write stalls and `.usage-cache.bin.bkp` corruption. Use non-inline writes with shard-integrity witnesses disabled to exercise held legacy replay. After recovery, pick a held key, acknowledge its delete, require HEAD 404 through every peer, and query each witnessed ID on its owner once active replay is idle. Check scanner progress independently. |
+| 14 | `bulk-delete-windowed-s3c1307` | `bulk-delete-windowed-s3c1307-checker` | `#9707`, `#9893`, `#9892-B4`: windowed 32-key & 128-key `DeleteObjects` across `Enabled`, `Suspended`, WORM, and multi-pool buckets under concurrent overlapping PUTs, conditional duplicate pairs, degraded WORM isolation, restart reconciliation, and `/top/locks` leak checks |
 
-| Workload | Issues | What a live run decides | When it stays `:unknown` |
-|---|---|---|---|
-| `ec0-fail-closed` | `#9764` | On `1x1` (parity 0), GET and Range GET after the only `part.*` is deleted must not be 200 or 206 | Any topology with parity > 0, or no `part.*` file was found |
-| `post-object` | `#1073`, `#9730` | Presigned POST with `success_action_status=204` returns 204 and the bytes; a bad signature is 403; `success_action_redirect` is 301/302/303 | One of those three observations is missing |
-| `post-object-sts` | `#9730` | AssumeRole, then a browser POST whose session token is only the form field `x-amz-security-token`, returns 204. A 400 (`invalid token1`) fails | AssumeRole does not return a session token |
-| `suspended-versioning` | `#9713` | After enable → suspend → null version → delete marker → newer null version → DELETE, default GET is absent and the only `isLatest` is the delete marker. Expected to fail on 1.0.7 | A final endpoint observation is missing or GET did not establish presence or absence |
-| `multipart-memory-bound` | `#8271`, `#9145`, `#9413` | RSS after multipart create/complete/abort/delete stays within 50% or 128 MiB of the baseline. The default window is a few cycles, not a 5-minute soak | Fewer than 3 RSS samples or no reclaim sample. Use a longer process only by extending the probe; DST cannot see RSS |
-| `availability` | `#9329`, `#8822`, `#9586`, `#9518`, `#9028` | Head 200 must not be followed by GET 503; six Create/Abort multipart calls must not sit at ~5s or 503; with one node in SIGTERM and write quorum still held, PUT p99 stays under 4s and lock timeouts are not the majority. Expected to fail on 1.0.7 where those bugs are open | Topology cannot lose one node and keep write quorum (so the graceful half does not apply), or fewer than four multipart samples |
-| `bootstrap-recovery` | `#9270`, `#9509`, `#9511`, `#9553`, `#9627` | Rebuild a wiped node, spoof its hostname off-box, and truncate the first `format.json`. Ready-with-zero-drives, a missing marker, or a poisoned format fails. Expected to fail on 1.0.7 | A phase did not run. This workload wipes the cluster; it is not part of `core` |
-| `idle-drive-health` | `#9365` | After 20s with no S3 writes, storage info must not report offline drives | The admin document has no disk counter |
-| `ec1-heal` | `#8953` | On `3x1`, deleting one drive's `part.*` leaves the object readable and heal puts a part file back | Parity is not 1 |
-| `list-pressure` | `#9395` | Seed `--list-object-count` (default 2000) and ListObjectsV2 must return exactly the seeded keys without duplicates. `:closes-9395?` is true only at 622000 | The probe did not run. The default count does not close the 622k report |
-| `rolling-binary-swap` | `#6747`, `#9665` | Replace one node's binary with `--alt-binary`, restart it, and read the object written before the swap | `--alt-binary` was not passed |
-| `mixed-version-replication` | `#9670`, `#9665` | A sidecar on port 9100 runs `--alt-binary`. A source delete must become a target delete marker. Expected to fail for 1.0.3 → 1.0.7 until `#9670` is fixed | No `--alt-binary`, or the sidecar or replication target did not come up |
-| `s3-tables-merge` | `#9631`, `#9632`, `#9665` | Probes Iceberg REST catalog availability | Merge qualification is `:unknown` until an Iceberg writer supplies valid manifest lists, referenced manifests and data files for the overwrite cases |
-| `replication-guards` | `#6826`, `#5442` | With delete-marker replication disabled, a source delete must not create a target delete marker. If list-remote-targets echoes credentials, the session token must still be in them | Replication was not configured, or the replicated PUT never appeared |
-| `oidc-minimal-discovery` | `#7330` | Restart the cluster against an IdP document that has issuer, `jwks_uri`, and signing algs only (`HIDE_FROM_UI=on`). AssumeRoleWithWebIdentity succeeds for the configured audience and fails for a wrong one | The restart or the AssumeRole route is unavailable |
-| `pool-hot-reload` | pool expansion / decommission hot reload | An externally staged expansion acknowledged by `POST /rustfs/admin/v3/pools/reload` increases pool count and generation, reports zero downtime, and preserves the receiving endpoint's PID and marker listing | No staged volume change, missing reload evidence, or missing PID |
-| `copy-object` | CopyObject / UploadPartCopy / Range | Copy preserves bytes and replaced metadata; a wrong `If-Match` is rejected; UploadPartCopy is visible. Select 200 with the wrong body fails. Select 501 does not fail this workload | The copy probe did not run |
-| `conditional-get` | `#1458`, `#9136` | Quoted and unquoted `If-None-Match` return 304, unquoted `If-Match` returns 200 with user metadata, a wrong `If-Match` returns 412 | The object was not written |
-| `create-bucket-compat` | `#2079` | Plain, `LocationConstraint`, and `x-amz-acl` + `x-amz-object-ownership` CreateBucket are not 501 | Fewer than three variants were attempted |
-| `presign-compat` | `#9336`, `#6235` | Presigned GET and PUT succeed, a date 3 minutes ahead still succeeds, and `X-Amz-Date=not-a-date` is 403 | The probe did not run |
+For the #9811 restart case on provisioned hostname-based nodes, run `lein run test --topology 4x4 --workload slow-lock-rpc-h2-chaos --faults crash-all --time-limit 90 --nemesis-interval 20`. The continuous S3 workload exercises the cluster as it comes back. DNS lookups use the deployment resolver.
 
-Not in this suite:
+## Issue-Specific Regression Checkers
 
-- **G16 SSE / KMS.** No workload. The product issues in that area are still feature-shaped, and this suite does not claim SSE-S3, SSE-KMS, or SSE-C.
-- **G18 `#9656`.** macOS stops accepting connections after about 60 seconds. Data nodes here are Linux. A Darwin binary needs its own accept-loop check; do not treat a green Linux run as covering it.
+| Checker | Upstream Issue | Verified Invariants |
+|---|---|---|
+| `delete-legacy-ambiguous-mrf-checker` | `#9669` | When a finished delete transaction (`TxA` `CommitFinished`, 0/N `xl.meta`) coexists with a separate unjournaled legacy backup (`TxB` `LegacyAmbiguous`, `xl.meta.bkp` on 1/N drives): preserves the ambiguous backup and `TxA` receipts, parks MRF partial-write responsibility in `status="blocked_delete_legacy_ambiguous"` with full identity (bucket, object, incarnation, pool, set), rejects risk acceptance, keeps `failed_tasks <= 1` (no infinite re-admission), emits deduplicated keyed `heal_storage_repair_op` (`result="failed"`) and scheduler `state="blocked_delete_legacy_ambiguous"` (bucket/object/version_id), and clears the responsibility after operator residue resolution and `recheck`. |
 
 ## Live fixtures
 

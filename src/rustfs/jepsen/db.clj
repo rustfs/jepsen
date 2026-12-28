@@ -21,11 +21,10 @@
 (def daemon-user "rustfs-jepsen")
 (def runtime-dir "/run/rustfs-jepsen")
 (def pid-file (str runtime-dir "/rustfs.pid"))
-(def sidecar-binary "/usr/local/bin/rustfs-sidecar")
-(def sidecar-pidfile (str runtime-dir "/sidecar.pid"))
 (def access-key-file (str runtime-dir "/access-key"))
 (def secret-key-file (str runtime-dir "/secret-key"))
 (def log-file "/var/log/rustfs/rustfs.log")
+(def expansion-config-file "/var/lib/rustfs/jepsen-expansion.env")
 
 (def release-assets
   "Pinned SHA-256 digests from the official RustFS 1.0.7 GitHub release."
@@ -49,10 +48,24 @@
 (defn install-release!
   [test]
   (if-let [local-bin (:local-binary test)]
-    (do
-      (info "Uploading local RustFS binary" local-bin)
-      (c/upload local-bin binary-path)
-      (c/exec :chmod :+x binary-path))
+    (let [expected (:candidate-sha256 test)
+          mounted? (and (or (:expansion-gate? test)
+                            (= :unversioned-overwrite-recovery (:workload test)))
+                        (seq expected)
+                        (= "mounted" (str/trim (c/exec :mountpoint :-q binary-path
+                                                      (c/lit "&& echo mounted || echo upload")))))]
+      (when-not mounted?
+        (info "Uploading local RustFS binary" local-bin)
+        (c/upload local-bin binary-path))
+      (when expected
+        (let [actual (first (str/split (c/exec :sha256sum binary-path) #"\s+"))]
+          (when-not (= expected actual)
+            (throw (ex-info "Installed RustFS candidate does not match its pinned SHA-256."
+                            {:expected expected :actual actual})))))
+      (if mounted?
+        (do (c/exec :test :-x binary-path)
+            (info "Verified mounted RustFS candidate" expected))
+        (c/exec :chmod :+x binary-path)))
     (let [version (:version test)
           arch (detect-arch!)
           asset (or (get-in release-assets [version arch])
@@ -78,18 +91,28 @@
             (c/exec :rm :-rf tmp))))
       (info "Installed RustFS" version arch "to" binary-path))))
 
+(defn node-drives
+  "Number of data drives expected on `node`, supporting variable-shape multi-pool
+  scenarios (such as 4x4 + 4x8 or 1x4 + 2x2) via `:node-drives`."
+  [test node]
+  (or (when (some? node)
+        (get (:node-drives test) (topo/node-name node)))
+      (:drives-per-node (get topo/topologies (:topology test)))))
+
 (defn prepare-drives!
-  [test]
-  (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
-    (c/exec :id :-u daemon-user (c/lit "||")
-            :useradd :--system :--no-create-home :--shell "/usr/sbin/nologin" daemon-user)
-    (c/exec :install :-d :-o daemon-user :-m "0755"
-            "/var/log/rustfs" "/var/lib/rustfs" runtime-dir)
-    (c/exec :rm :-f log-file)
-    (doseq [i (range 1 (inc drives))]
-      (let [dir (topo/data-dir i)]
-        (c/exec :install :-d :-o daemon-user :-m "0755" dir)
-        (c/exec :find dir :-mindepth 1 :-delete)))))
+  ([test]
+   (prepare-drives! test nil))
+  ([test node]
+   (let [drives (node-drives test node)]
+     (c/exec :id :-u daemon-user (c/lit "||")
+             :useradd :--system :--no-create-home :--shell "/usr/sbin/nologin" daemon-user)
+     (c/exec :install :-d :-o daemon-user :-m "0755"
+             "/var/log/rustfs" "/var/lib/rustfs" runtime-dir)
+     (c/exec :rm :-f log-file)
+     (doseq [i (range 1 (inc drives))]
+       (let [dir (topo/data-dir i)]
+         (c/exec :install :-d :-o daemon-user :-m "0755" dir)
+         (c/exec :find dir :-mindepth 1 :-delete))))))
 
 (defn write-credentials!
   [test]
@@ -117,11 +140,13 @@
 
 (defn data-device-ids!
   "GNU `stat` device id (`st_dev`) for each topology data directory."
-  [test]
-  (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
-    (mapv (fn [i]
-            (str/trim (str (c/exec :stat :-c "%d" (topo/data-dir i)))))
-          (range 1 (inc drives)))))
+  ([test]
+   (data-device-ids! test nil))
+  ([test node]
+   (let [drives (node-drives test node)]
+     (mapv (fn [i]
+             (str/trim (str (c/exec :stat :-c "%d" (topo/data-dir i)))))
+           (range 1 (inc drives))))))
 
 (defn active-pool-count
   [test]
@@ -131,10 +156,12 @@
 
 (defn active-cluster-nodes
   [test]
-  (if-let [spec (get topo/topologies (:topology test))]
-    (let [cnt (* (:nodes spec) (active-pool-count test))]
-      (vec (take cnt (:nodes test))))
-    (vec (:nodes test))))
+  (if-let [nodes (:active-expansion-nodes test)]
+    @nodes
+    (if-let [spec (get topo/topologies (:topology test))]
+      (let [cnt (* (:nodes spec) (active-pool-count test))]
+        (vec (take cnt (:nodes test))))
+      (vec (:nodes test)))))
 
 (defn node-in-active-pools?
   [test node]
@@ -142,17 +169,6 @@
     (contains? (set (map topo/node-name (active-cluster-nodes test)))
                (topo/node-name node))
     true))
-
-(defn extra-env
-  "Optional string environment merged into the rustfs process.
-  `:rustfs-extra-env` may be a map or an atom of a map so a workload can
-  restart nodes with additional settings (for example an OIDC issuer)."
-  [test]
-  (let [v (:rustfs-extra-env test)]
-    (cond
-      (instance? clojure.lang.IDeref v) (or @v {})
-      (map? v) v
-      :else {})))
 
 (defn- normalize-env-map
   "Normalize an environment map so keys are keywords and non-nil values are
@@ -211,32 +227,115 @@
     (-> base-env
         (apply-env-layer (:workload-db-env test))
         (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
-        (apply-env-layer (extra-env test))
         (apply-env-layer (:rustfs-env test)))))
+
+(def ^:private topology-env-keys
+  #{:RUSTFS_VOLUMES :RUSTFS_ERASURE_SET_DRIVE_COUNT :RUSTFS_STORAGE_CLASS_STANDARD})
+
+(defn parse-expansion-config
+  "Read the topology keys from the daemon's startup file without executing it."
+  [contents]
+  (let [pairs (keep (fn [line]
+                      (when-let [[_ key quoted bare]
+                                 (re-matches #"(?:export\s+)?([A-Z_]+)\s*=\s*(?:\"([^\"]*)\"|([^\s#]+))\s*" (str/trim line))]
+                        (let [key (keyword key)]
+                          (when (topology-env-keys key) [key (or quoted bare)]))))
+                    (str/split-lines contents))
+        values (into {} pairs)]
+    (when-not (and (= (count values) (count pairs)) (seq (:RUSTFS_VOLUMES values)))
+      (throw (ex-info "Startup configuration is missing volumes or repeats a topology key."
+                      {:keys (mapv first pairs)})))
+    values))
+
+(defn expansion-config!
+  []
+  (parse-expansion-config (c/exec :cat expansion-config-file)))
+
+(defn write-expansion-config!
+  [volumes policy]
+  (let [temporary (str expansion-config-file ".staged")
+        topology-env (assoc policy :RUSTFS_VOLUMES volumes)]
+    (doseq [[key value] topology-env]
+      (when-not (and (topology-env-keys key) (re-matches #"[a-zA-Z0-9:/.,{} _-]+" value))
+        (throw (ex-info "Unsupported fixture startup configuration value." {:key key}))))
+    (c/sudo daemon-user
+      (cu/write-file! (str/join "\n" (for [[key value] (sort-by key topology-env)]
+                                       (str (name key) "=\"" value "\""))) temporary)
+      (c/exec :sync :-f temporary)
+      (c/exec :mv :-f temporary expansion-config-file)
+      (c/exec :sync :-f "/var/lib/rustfs"))))
+
+(defn stage-expansion-config!
+  [test nodes volumes policy]
+  (c/on-nodes test nodes
+              (fn [_ _] (c/su (write-expansion-config! volumes policy)))))
+
+(defn node-process!
+  []
+  (let [pid (str/trim (c/exec :cat pid-file))]
+    (when-not (re-matches #"[1-9][0-9]*" pid)
+      (throw (ex-info "Invalid RustFS PID file." {:pid pid})))
+    {:pid (parse-long pid)
+     :start-ticks (str/trim (c/exec :awk "{print $22}" (str "/proc/" pid "/stat")))}))
+
+(defn expansion-start-spec
+  "Build the expansion-gate daemon launch specification for `node`.
+  Never parses or merges `jepsen-expansion.env` into child environment variables:
+  strips every topology key from `:env`, passes only `RUSTFS_CONFIG_FILE`, and
+  sources `$RUSTFS_CONFIG_FILE` directly on the node before `exec`ing `rustfs server`
+  so every boot/restart genuinely proves RustFS persisted and reloads from disk."
+  [test node bypass?]
+  (let [env (-> (build-node-env test node "" bypass?)
+                (#(apply dissoc % topology-env-keys))
+                (assoc :RUSTFS_CONFIG_FILE expansion-config-file))]
+    {:env env
+     :bin "/bin/sh"
+     :args ["-ec" (str "set -a; . \"$RUSTFS_CONFIG_FILE\"; set +a; exec " binary-path " server")]}))
 
 (defn start-node!
   [test node]
   (let [pools (active-pool-count test)
         active-nodes (active-cluster-nodes test)
-        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
-        bypass? (should-bypass-disk-check? (data-device-ids! test))
-        final-env (build-node-env test node volumes bypass?)]
+        expansion-gate? (boolean (:expansion-gate? test))
+        device-ids (data-device-ids! test node)
+        bypass? (should-bypass-disk-check? device-ids)
+        _ (when (and expansion-gate? (not (:expansion-smoke? test))
+                     (not= (count device-ids) (count (distinct device-ids))))
+            (throw (ex-info "Expansion gate requires independently mounted drives on each node."
+                            {:node node :device-ids device-ids})))]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with pools=" pools
-          (when (topo/dual-site? (:topology test))
-            (str "site=" (name (or (topo/node-site test node) :site-a))))
-          "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
-    (c/sudo daemon-user
-      (cu/start-daemon!
-       {:env final-env
-        :logfile log-file
-        :pidfile pid-file
-        :chdir "/var/lib/rustfs"
-        :make-pidfile? true}
-       binary-path
-       "server"))))
+    (if expansion-gate?
+      (let [{:keys [env bin args]} (expansion-start-spec test node bypass?)]
+        (info node "starting rustfs server via RUSTFS_CONFIG_FILE=" expansion-config-file)
+        (c/sudo daemon-user
+          (apply cu/start-daemon!
+                 {:env env
+                  ;; The shell execs RustFS in place. Match the running executable
+                  ;; so a nemesis :start :all leaves healthy peers untouched.
+                  :exec binary-path
+                  :logfile log-file
+                  :pidfile pid-file
+                  :chdir "/var/lib/rustfs"
+                  :make-pidfile? true}
+                 bin
+                 args)))
+      (let [volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
+            final-env (build-node-env test node volumes bypass?)]
+        (info node "starting rustfs server with pools=" pools
+              (when (topo/dual-site? (:topology test))
+                (str "site=" (name (or (topo/node-site test node) :site-a))))
+              "RUSTFS_VOLUMES=" volumes)
+        (c/sudo daemon-user
+          (cu/start-daemon!
+           {:env final-env
+            :logfile log-file
+            :pidfile pid-file
+            :chdir "/var/lib/rustfs"
+            :make-pidfile? true}
+           binary-path
+           "server"))))))
 
 (defn- signal-node!
   [& args]
@@ -323,7 +422,7 @@
       :env @env-atom})))
 
 (defn expand-cluster-pools!
-  "Live-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
+  "Cold-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
   (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, restarting Pool 0
   nodes alongside newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and
   waiting for S3 readiness across every node."
@@ -333,10 +432,9 @@
   (let [target-nodes (active-cluster-nodes test)]
     (info "Expanding RustFS cluster to" target-pools "pools across nodes" target-nodes)
     (c/on-nodes test target-nodes
-                (fn [t n]
-                  (c/su
-                   (stop-node! t n)
-                   (start-node! t n))))
+                (fn [t n] (c/su (stop-node! t n))))
+    (c/on-nodes test target-nodes
+                (fn [t n] (c/su (start-node! t n))))
     (c/on-nodes test target-nodes
                 (fn [t n]
                   (wait-ready! t n)))
@@ -348,18 +446,34 @@
   (reify
     db/DB
     (setup! [_ test node]
+      (when-let [fixture (:workload-db-fixture test)]
+        (db/setup! fixture test node))
       (c/su
-       (install-release! test)
-       (prepare-drives! test)
+       ;; A remounted timeout must originate on an entirely legacy cluster.
+       (install-release! (if (and (= :replacement-timeout (:workload test)) (:upgrade-from-binary test))
+                           (-> test (assoc :local-binary (:upgrade-from-binary test)) (dissoc :candidate-sha256))
+                           test))
+       (prepare-drives! test node)
+       (when (:expansion-gate? test)
+         (let [topology (:topology test)
+               initial (take (:nodes (topo/topologies topology)) (:nodes test))]
+           (write-expansion-config!
+            (topo/volumes-arg initial topology (:s3-port test) 1)
+            (:expansion-policy test))))
        (when (node-in-active-pools? test node)
          (start-node! test node)))
       (when (node-in-active-pools? test node)
         (wait-ready! test node)))
 
     (teardown! [_ test node]
+      (when-let [fixture (:workload-db-fixture test)]
+        (db/teardown! fixture test node))
       (c/su
        (stop-node! test node)
-       (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
+       (try (c/exec :chmod "0755" "/var/lib/rustfs") (catch Throwable _))
+       (try (c/exec :chmod "0644" expansion-config-file) (catch Throwable _))
+       (try (c/exec :rm :-f expansion-config-file (str expansion-config-file ".staged")) (catch Throwable _))
+       (let [drives (node-drives test node)]
          (doseq [i (range 1 (inc drives))]
            (let [dir (topo/data-dir i)]
              (try (c/exec :chmod "0755" dir) (catch Throwable _))

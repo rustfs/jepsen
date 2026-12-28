@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Execute a Jepsen workload suite against a running topology.
-# Suites: core, storage, enterprise, scanner, scanner-full, composite, gap, all.
+# Execute a Jepsen workload suite (core, storage, enterprise, scanner, scanner-full, composite, or all)
+# against a running topology.
 
 TOPO="${1:-4x4}"
 SUITE="${2:-core}"
@@ -15,21 +15,19 @@ POOLS="${JEPSEN_POOLS:-1}"
 
 if [[ "${TOPO}" == "4x4" || "${TOPO}" == "4x2" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-8}"
-elif [[ "${TOPO}" == "3x2" || "${TOPO}" == "3x1" ]]; then
+elif [[ "${TOPO}" == "3x2" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-6}"
 elif [[ "${TOPO}" == "dual-3x2" ]]; then
   CONCURRENCY="${JEPSEN_CONCURRENCY:-12}"
-elif [[ "${TOPO}" == "1x1" ]]; then
-  CONCURRENCY="${JEPSEN_CONCURRENCY:-2}"
 else
-  echo "Usage: $0 <4x4|3x2|4x2|dual-3x2|3x1|1x1> [core|storage|enterprise|scanner|scanner-full|composite|gap|all]" >&2
+  echo "Usage: $0 <4x4|3x2|4x2|dual-3x2> [core|storage|enterprise|scanner|scanner-full|composite|all]" >&2
   exit 1
 fi
 
 case "${SUITE}" in
-  core|storage|enterprise|scanner|scanner-full|composite|gap|all) ;;
+  core|storage|enterprise|scanner|scanner-full|composite|all) ;;
   *)
-    echo "Unknown suite '${SUITE}'. Expected one of: core, storage, enterprise, scanner, scanner-full, composite, gap, all" >&2
+    echo "Unknown suite '${SUITE}'. Expected one of: core, storage, enterprise, scanner, scanner-full, composite, all" >&2
     exit 1
     ;;
 esac

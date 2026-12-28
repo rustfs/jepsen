@@ -400,8 +400,16 @@
        :lifecycle-expiry (get m "lifecycle_expiry")
        :lifecycle-transition (get m "lifecycle_transition")
        :usage-freshness usage-freshness
-       :concurrency-limit (let [v (get m "current_set_scan_concurrency_limit")]
-                            (when (number? v) (long v)))
+       :concurrency-limit (let [cur (get m "current_set_scan_concurrency_limit")
+                                last-c (get m "last_cycle_set_scan_concurrency_limit")
+                                cur-l (when (number? cur) (long cur))
+                                last-l (when (number? last-c) (long last-c))]
+                            (cond
+                              (and cur-l (pos? cur-l)) cur-l
+                              (and last-l (pos? last-l)) last-l
+                              (some? last-l) last-l
+                              (some? cur-l) cur-l
+                              :else nil))
        :leader-held? (boolean (get m "leader_lock_held_by_this_process"))
        :leader-epoch (or (get-in doc ["cycle_recovery" "leader_epoch"])
                          (get-in m ["usage_publication" "scanner_epoch"]))
@@ -625,7 +633,9 @@
          disk-budgets (vec (for [[node-id snap] scoped
                                  d (get-in snap [:scanner :disk-io-budget])]
                              (assoc d :node node-id)))
-         concurrencies (vec (keep :concurrency-limit scanners))
+         raw-concs (vec (keep :concurrency-limit scanners))
+         pos-concs (vec (filter pos? raw-concs))
+         concurrencies (if (seq pos-concs) pos-concs raw-concs)
          rss-vals (vec (keep #(get-in % [:prometheus :summary :process-rss-bytes]) (vals scoped)))
          cpu-vals (vec (keep #(get-in % [:prometheus :summary :process-cpu-seconds]) (vals scoped)))]
      {:responding-nodes (count scanners)
