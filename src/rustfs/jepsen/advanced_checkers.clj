@@ -19,7 +19,8 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
-            [rustfs.jepsen.checker :as rcheck]))
+            [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
@@ -251,69 +252,70 @@
 ;; 2. Cross-Pool Lock Hygiene & Dual-Commit Checker (#9081)
 ;; ---------------------------------------------------------------------------
 
+(defn- version-pair? [[key id]]
+  (and (string? key) (not (str/blank? key)) (string? id) (not (str/blank? id))))
+
 (defn cross-pool-lock-and-dual-commit-checker
-  "Verifies multi-pool lock hygiene, cross-pool `If-Match` Multipart Complete,
-  and WORM + Rebalance invariants:
-    1. Post-recovery `/rustfs/admin/v3/top/locks` reports 0 orphan WRITE/READ locks.
-    2. No `(key, version-id)` appears duplicated across pools or in `ListObjectVersions`.
-    3. WORM objects cannot be deleted during cross-pool movement and remain intact.
-    4. All verified nodes agree on final `ListObjectVersions`."
+  "Check each recovered coordinator's paginated LIST against acknowledged
+  PUT and conditional MPU versions. Pair disk evidence with configured pools."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [writes (concat (ok-ops history :xpool-put)
-                           (ok-ops history :xpool-ifmatch-mpu)
-                           (ok-ops history :xpool-worm-rebalance-probe))
-            worm-breaches
-            (for [op (ok-ops history :xpool-worm-rebalance-probe)
-                  :when (true? (get-in op [:value :worm-delete-succeeded?]))]
-              {:type :xpool-worm-unauthorized-delete
-               :key (get-in op [:value :key]) :index (:index op)})
-            verifies (ok-ops history :xpool-final-verify)
-            unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
-            locks-checked? (boolean (some #(true? (get-in % [:value :top-locks-checked?])) verifies))
-            final-errors
-            (concat
-             (for [op verifies
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [endpoint leaked-locks dual-pool-versions listed-versions worm-checks]} (:value op)
-                         ver-freqs (frequencies (map (juxt :key :version-id) (or listed-versions [])))
-                         list-dups (for [[[k vid] n] ver-freqs :when (> n 1)]
-                                     {:type :duplicate-version-across-pools
-                                      :endpoint endpoint :key k :version-id vid :count n})]
-                   err (concat
-                        (when (seq leaked-locks)
-                          [{:type :orphan-cross-pool-locks
-                            :endpoint endpoint :count (count leaked-locks) :locks (vec (take 8 leaked-locks))}])
-                        (when (seq dual-pool-versions)
-                          [{:type :duplicate-version-across-pools
-                            :endpoint endpoint :duplicates (vec (take 8 dual-pool-versions))}])
-                        list-dups
-                        (for [wc (or worm-checks [])
-                              :when (or (not (:found? wc)) (false? (:sha-ok? wc)))]
-                          {:type :xpool-worm-object-lost-or-corrupt
-                           :endpoint endpoint :key (:key wc) :details wc}))]
-               err)
-             (let [live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)]
-               (when (> (count live-verifies) 1)
-                 (let [vsets (mapv #(set (map (juxt :key :version-id)
-                                              (or (get-in % [:value :listed-versions]) [])))
-                                   live-verifies)]
-                   (when-not (apply = vsets)
-                     [{:type :xpool-cross-node-divergence
-                       :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}])))))
-            errors (vec (concat worm-breaches final-errors))]
+    (check [_ test history _opts]
+      (let [nodes (:nodes test)
+            pools (:pools test)
+            width (get-in topo/topologies [(:topology test) :nodes])
+            endpoints (mapv #(topo/endpoint-url % (:s3-port test 9000)) nodes)
+            pool-of (when width (zipmap endpoints (map #(quot % width) (range))))
+            writes (concat (ok-ops history :xpool-put) (ok-ops history :xpool-ifmatch-mpu))
+            acked (map (comp (juxt :key :version-id) :value) writes)
+            required (set (filter version-pair? acked))
+            reads (filter #(true? (get-in % [:value :found?])) (ok-ops history :xpool-get))
+            worm (map :value (ok-ops history :xpool-worm-rebalance-probe))
+            finals (map :value (ok-ops history :xpool-final-verify))
+            locks (map :value (ok-ops history :xpool-lock-verify))
+            covered? (fn [rows] (and (seq endpoints) (= (frequencies endpoints)
+                                                         (frequencies (map :endpoint rows)))))
+            multi? (and width (number? pools) (>= pools 2) (= (* width pools) (count nodes))
+                        (covered? finals) (every? #(= pools (:pool-count %)) finals))
+            locks? (and (covered? locks) (every? #(and (true? (:top-locks-checked? %))
+                                                      (sequential? (:leaked-locks %))) locks))
+            lists (for [{:keys [endpoint listed-versions]} finals :when (sequential? listed-versions)]
+                    [endpoint (mapv (juxt :key :version-id) listed-versions)])
+            placements (reduce (fn [acc {:keys [endpoint placed-versions]}]
+                                 (if-let [pool (get pool-of endpoint)]
+                                   (reduce #(update %1 %2 (fnil conj #{}) pool) acc placed-versions)
+                                   acc)) {} finals)
+            placement? (and multi? (every? #(sequential? (:placed-versions %)) finals)
+                            (seq required) (every? #(contains? placements %) required))
+            errors (vec
+                    (concat
+                     (for [w worm :when (:worm-delete-succeeded? w)]
+                       {:type :xpool-worm-unauthorized-delete :key (:key w)})
+                     (for [{:keys [endpoint leaked-locks]} locks :when (seq leaked-locks)]
+                       {:type :orphan-cross-pool-locks :endpoint endpoint :locks leaked-locks})
+                     (for [[ep pairs] lists [pair n] (frequencies pairs) :when (> n 1)]
+                       {:type :duplicate-version-across-pools :endpoint ep :version pair})
+                     (for [[pair seen] placements :when (> (count seen) 1)]
+                       {:type :duplicate-version-across-pools :pools seen :version pair})
+                     (for [[ep pairs] lists :let [lost (remove (set pairs) required)]
+                           :when (and (every? version-pair? pairs) (seq lost))]
+                       {:type :xpool-acknowledged-version-lost :endpoint ep :examples (vec (take 5 lost))})
+                     (for [{:keys [endpoint worm-checks]} finals w worm-checks
+                           :when (or (false? (:found? w)) (false? (:sha-ok? w)))]
+                       {:type :xpool-worm-object-lost-or-corrupt :endpoint endpoint :key (:key w)})
+                     (when (> (count (set (map (comp set second) (filter #(every? version-pair? (second %)) lists)))) 1)
+                       [{:type :xpool-cross-node-divergence}])))]
         {:valid? (cond
                    (seq errors) false
-                   (or unconfigured?
-                       (empty? writes)
-                       (empty? verifies)
-                       (not locks-checked?)) :unknown
-                   :else true)
-         :cross-pool-writes (count writes)
-         :verified-endpoints (count verifies)
-         :top-locks-checked? locks-checked?
-         :errors errors}))))
+                   (and placement? locks? (seq reads) (every? version-pair? acked)
+                        (= (count lists) (count endpoints)) (every? #(every? version-pair? (second %)) lists)
+                        (some #(and (false? (:worm-delete-succeeded? %)) (#{403 409} (:reject-status %))) worm)
+                        (every? #(some (fn [w] (and (:found? w) (:sha-ok? w))) (:worm-checks %)) finals)) true
+                   :else :unknown)
+         :multi-pool-verified? (boolean multi?) :pool-placement-verified? (boolean placement?)
+         :cross-pool-writes (count writes) :cross-pool-reads (count reads)
+         :verified-endpoints (count (distinct (map :endpoint finals)))
+         :top-locks-checked? (boolean locks?) :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. EC:1 (3x1) Degraded Delete, Health & Stale-Rejoin Double-Fault Checker
