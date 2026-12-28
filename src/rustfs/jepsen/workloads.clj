@@ -32,6 +32,7 @@
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
+            [rustfs.jepsen.storage-health :as health]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.suspended-versioning :as suspended]
             [rustfs.jepsen.topology :as topo]
@@ -1007,6 +1008,8 @@
    :ec1-heal (partial shard/workload 1)
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload
+   :multipart-memory-bound (partial health/workload true)
+   :idle-drive-health (partial health/workload false)
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
    :suspended-versioning suspended/workload
