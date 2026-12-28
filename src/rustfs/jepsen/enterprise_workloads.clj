@@ -125,7 +125,7 @@
         (let [limit-bytes (long (:quota-limit-bytes test 4096))]
           (try
             (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
-                                                 :quota-bytes limit-bytes :quota-type "hard"
+                                                 :quota-bytes limit-bytes :quota-type "hard" :reservation-protocol 1
                                                  :access-key (:access-key test) :secret-key (:secret-key test)})]
               (when (<= 200 (:status resp) 299)
                 (swap! state assoc :quota-limit-bytes limit-bytes)))
@@ -271,7 +271,7 @@
                           reason (str code " " message)]
                       (cond
                         (re-find #"(?i)namespace[_ -]?lock[_ -]?timeout" reason) :lock-timeout
-                        (and (number? status) (re-find #"(?i)quota.*exceed" reason)) :quota-exceeded
+                        (and (#{400 403 413} status) (re-find #"(?i)quota.*exceed" reason)) :quota-exceeded
                         :else :unavailable))))]
     {:key key :size size :start start :end (System/nanoTime) :outcome outcome}))
 
@@ -319,28 +319,15 @@
 (defn- quota-final [conn http test endpoint bucket]
   (let [objects (quota-inventory conn bucket)
         live (when objects (reduce + 0 (vals objects)))
-        opts {:http http :endpoint endpoint :bucket bucket
-              :access-key (:access-key test) :secret-key (:secret-key test)}
-        config (admin/response-json (signed-admin-get http test endpoint (admin/quota-bucket-path bucket)))
-        protocol (get config "reservation_protocol")
-        deadline (+ (System/currentTimeMillis) (:quota-wait-ms test 45000))]
-    (loop []
-      (let [doc (admin/response-json (admin/get-bucket-quota-stats! opts))
-            limit (get doc "quota_limit")
-            usage (get doc "current_usage")
-            valid? (and (= bucket (get doc "bucket")) (number? usage) (not (neg? usage))
-                        (number? limit) (pos? limit) (some? live))]
-        (cond
-          (and (or (not valid?) (and (<= (max usage live) limit) (not (== usage live))))
-               (< (System/currentTimeMillis) deadline))
-          (do (Thread/sleep 500) (recur))
-
-          valid?
-          {:bucket bucket :mode :hard :endpoint endpoint :objects objects
-           :protocol protocol :limit-bytes limit :reported-used-bytes usage
-           :actual-live-bytes live :used-bytes (max usage live)}
-
-          :else {:endpoint endpoint :unconfigured? true :reason :quota-stats-unavailable})))))
+        evidence (admin/await-quota-evidence!
+                  {:http http :endpoint endpoint :bucket bucket :protocol 1
+                   :access-key (:access-key test) :secret-key (:secret-key test)
+                   :quota-wait-ms (:quota-wait-ms test) :limit-bytes (:quota-limit-bytes test 4096)
+                   :live-bytes live})
+        usage (:reported-used-bytes evidence)]
+    (cond-> (assoc evidence :objects objects :actual-live-bytes live)
+      (and (some? live) (some? usage) (= bucket (:stats-bucket evidence)))
+      (assoc :used-bytes (max usage live)))))
 
 (defrecord EnterpriseS3Client [conn http node bucket domain state lock-map]
   client/Client
@@ -1170,7 +1157,8 @@
                         {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
             (echeck/quota-checker)
             :final-op :quota-check)
-           :db-env {:RUSTFS_SCANNER_ENABLED "true" :RUSTFS_SCANNER_CYCLE "3"}
+           :db-env {:RUSTFS_SCANNER_ENABLED "true" :RUSTFS_SCANNER_CYCLE "3"
+                    :RUSTFS_SCANNER_START_DELAY_SECS "1"}
            :final-generator (gen/phases
                              (gen/once {:type :invoke :f :quota-release})
                              (gen/once {:type :invoke :f :quota-concurrency})

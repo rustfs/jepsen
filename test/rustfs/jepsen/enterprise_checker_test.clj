@@ -445,8 +445,11 @@
     (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000}
           workload (ew/quota-workload opts)
           c (assoc (:client workload) :node "n1")]
-      (with-redefs [admin/admin-request! (constantly {:status 200
-                                                      :body "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}"})
+      (with-redefs [admin/admin-request!
+                    (fn [{:keys [path]}]
+                      {:status 200 :body (if (= path "/rustfs/admin/v3/quota/q-bkt")
+                                           "{\"bucket\":\"q-bkt\",\"quota\":4096,\"quota_type\":\"hard\",\"reservation_protocol\":1}"
+                                           "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}")})
                     s3/list-objects! (constantly [{:key "q-1" :size 8192}])]
         (let [op (client/invoke! c opts {:process 0 :type :invoke :f :quota-check})
               res (checker/check (:checker workload) opts (mk-history [op]) {})]
@@ -651,7 +654,7 @@
                   s3/delete-object! (fn [_ _ k] (swap! inventory dissoc k))
                   admin/admin-request! (fn [req]
                                          (is (= "/rustfs/admin/v3/quota/q" (:path req)))
-                                         {:status 200 :body "{\"bucket\":\"q\",\"reservation_protocol\":1}"})
+                                         {:status 200 :body "{\"bucket\":\"q\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}"})
                   admin/get-bucket-quota-stats!
                   (constantly {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":3584}"})]
       (let [ops [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)
@@ -662,6 +665,13 @@
         (doseq [h [(pop ops) (assoc ops 3 (nth ops 2)) (assoc-in ops [2 :type] :fail)
                    (assoc-in ops [1 :value :outcomes 0 :outcome] :unavailable)
                    (assoc-in ops [2 :value :protocol] 2)
+                   (assoc-in ops [3 :value :protocol] nil)
+                   (assoc-in ops [3 :value :stats-status] 503)
+                   (assoc-in ops [2 :value :config-status] 503)
+                   (assoc-in ops [3 :value :stats-bucket] "another")
+                   (assoc-in ops [2 :value :config-limit-bytes] 1024)
+                   (assoc-in ops [3 :value :reported-used-bytes] nil)
+                   (conj ops (assoc (last ops) :type :fail))
                    (assoc-in ops [0 :value :empty-after-delete?] false)
                    (update-in ops [1 :value :outcomes]
                               #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
@@ -675,3 +685,36 @@
           (let [result (run (assoc-in ops path value))]
             (is (false? (:valid? result)))
             (is (some #(= expected (:type %)) (:errors result)))))))))
+
+(deftest quota-v1-wire-evidence-per-endpoint
+  (let [opts {:nodes ["n1" "n2"] :bucket "q" :s3-port 9100 :quota-wait-ms 0}
+        c (:client (ew/quota-workload opts))
+        requests (atom [])
+        response (fn [{:keys [method path endpoint] :as request}]
+                   (swap! requests conj request)
+                   (cond
+                     (= method "PUT") {:status 200}
+                     (= path "/rustfs/admin/v3/quota/q")
+                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":4096,\"quota_type\":\"HARD\",\"reservation_protocol\":1}"}
+                     (= path "/rustfs/admin/v3/quota-stats/q")
+                     {:status 200 :body (if (= "http://n2:9100" endpoint)
+                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":null}"
+                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":0}")}))
+        invoke (fn [node]
+                 (:value (client/invoke! (assoc c :node node) opts {:type :invoke :f :quota-check})))]
+    (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
+                  admin/make-http-client (constantly :h) admin/close-http-client! (constantly nil)
+                  s3/ensure-bucket! (constantly nil) s3/list-objects! (constantly [])
+                  s3/put-object! (constantly {}) admin/admin-request! response]
+      (client/setup! c opts)
+      (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "outage" {:status 503 :message "quota service exceeded timeout"})))
+                    s3/classify-exception ex-data]
+        (is (= :unavailable (:outcome (#'ew/quota-put :c "q" "k" 4)))))
+      (is (== 1 (get (admin/parse-json-body (first @requests)) "reservation_protocol")))
+      (let [measured (invoke "n1") unknown (invoke "n2")]
+        (is (admin/quota-evidence? "q" 1 4096 measured))
+        (is (= 0 (:reported-used-bytes measured)))
+        (is (= 200 (:stats-status unknown)))
+        (is (nil? (:reported-used-bytes unknown)))
+        (is (= :quota-unmeasured (:reason unknown)))
+        (is (= ["http://n2:9100" "http://n2:9100"] (mapv :endpoint (take-last 2 @requests))))))))

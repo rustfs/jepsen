@@ -7,6 +7,7 @@
   the required external fixture / cluster feature was unconfigured."
   (:require [clojure.set :as set]
             [jepsen.checker :as checker]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-ops [history f]
@@ -741,7 +742,10 @@
                                             outcomes)) outcomes))
         burst-ok? (and concurrent? (every? #(= :ok (:outcome %)) outcomes))
         finals (map :value checks)
-        protocol? (and (seq finals) (every? #(and (number? (:protocol %)) (== 1 (:protocol %))) finals))
+        verified (filter #(and (admin/quota-evidence? (:bucket test) 1 limit-bytes %)
+                               (integer? (:actual-live-bytes %)) (<= 0 (:actual-live-bytes %))
+                               (map? (:objects %))
+                               (== (:actual-live-bytes %) (reduce + (vals (:objects %))))) finals)
         errors (concat
                 (when (and configured? (some #(= :quota-exceeded (:outcome %)) [first-put second-put]))
                   [{:type :quota-delete-did-not-free-bytes}])
@@ -760,15 +764,15 @@
     {:errors errors
      :concurrent? (boolean concurrent?)
      :released? (boolean exercised?)
-     :complete? (and burst-ok? protocol? (seq expected)
-                     (= (frequencies expected) (frequencies (map :endpoint finals)))
+     :verified-endpoints (count (distinct (map :endpoint verified)))
+     :missing-endpoints (set (remove (set (map :endpoint verified)) expected))
+     :complete? (and burst-ok? (seq expected)
+                     (= (:quota-limit-bytes test 4096) limit-bytes)
+                     (= (frequencies expected) (frequencies (map :endpoint verified)))
+                     (= (count expected) (count (filter #(and (= :quota-check (:f %))
+                                                              (#{:ok :fail :info} (:type %))) history)))
                      (< (:index release) (:index burst))
-                     (every? #(< (:index burst) (:index %)) checks)
-                     (every? #(and (= (:bucket test) (:bucket %))
-                                   (number? (:limit-bytes %)) (== limit-bytes (:limit-bytes %))
-                                   (number? (:actual-live-bytes %)) (number? (:reported-used-bytes %))
-                                   (map? (:objects %))
-                                   (== (:actual-live-bytes %) (reduce + (vals (:objects %))))) finals))}))
+                     (every? #(< (:index burst) (:index %)) checks))}))
 
 (defn quota-checker
   []
@@ -806,7 +810,8 @@
                    :else true)
          :released? (:released? evidence)
          :concurrent? (:concurrent? evidence)
-         :verified-endpoints (count (distinct (keep #(get-in % [:value :endpoint]) checks)))
+         :verified-endpoints (:verified-endpoints evidence)
+         :missing-endpoints (:missing-endpoints evidence)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
