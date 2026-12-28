@@ -26,6 +26,7 @@
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
+            [rustfs.jepsen.storage-health :as health]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.replacement-timeout :as replacement-timeout]
@@ -901,6 +902,8 @@
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
    :delete-marker-recovery delete-markers/workload
+   :multipart-memory-bound (partial health/workload true)
+   :idle-drive-health (partial health/workload false)
    :unmounted-drive-restart unmounted-drive/workload
    :bucket-resync-scan-failure bucket-resync-scan-failure/workload
    :replacement-timeout replacement-timeout/workload
