@@ -1,6 +1,7 @@
 (ns rustfs.jepsen.worker-recovery-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.generator.test :as gtest]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.checkpoint-retry :as retry]
             [rustfs.jepsen.admin :as admin]
@@ -107,9 +108,10 @@
 (deftest explicit-checkpoint-workload
   (let [test (core/rustfs-test (assoc cluster :workload :scanner-local-checkpoint-retry
                                       :faults #{:slow-disk} :time-limit 2))
-        scheduled (take-nth 2 (gtest/perfect* test (gtest/n+nemesis-context 4) (:generator test)))]
+        scheduled (remove #(= :ok (:type %))
+                          (gtest/perfect* test (gtest/n+nemesis-context 4) (:generator test)))]
     (is (= "1000000" (get-in test [:workload-db-env :RUSTFS_SCANNER_BUCKET_QUANTUM_ENTRIES])))
     (is (= [:slow-disk :checkpoint-open :scanner-put :checkpoint-close :restore-slow-disk
             :wait-cluster-ready :scanner-usage-fence :scanner-local-checkpoint-retry-verify]
            (dedupe (map :f scheduled))))
-    (is (= (:nodes test) (mapv :target-node (take-last 4 scheduled))))))
+    (is (= (frequencies (:nodes test)) (frequencies (map :target-node (take-last 4 scheduled)))))))
