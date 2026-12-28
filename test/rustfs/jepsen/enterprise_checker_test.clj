@@ -647,17 +647,24 @@
 
 (defn- run-quota-fixture [scenario]
   (let [nodes (if (= :four scenario) ["n1" "n2" "n3" "n4"] ["n1" "n2"])
-        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0}
+        opts {:nodes nodes :bucket "q" :s3-port 9000 :quota-wait-ms 0 :quota-reclaim-wait-ms 2}
         {:keys [client checker]} (ew/quota-workload opts)
         c (assoc client :node "n1")
         inventory (atom {"q" {"q-seed" 64 "q-1" 1728} "q-burst" {} "q-control" {}})
         sent (atom [])
         cold? (atom (= :cold scenario))
+        recovered? (atom false)
         put! (fn [conn bucket k v]
                (when (re-matches #"q-burst-\d+" k)
                  (swap! sent conj [bucket conn k (count v)])
                  (Thread/sleep 30))
-               (when (and (= k "q-release") (= :release-refused scenario))
+               (when (and (= k "q-release") (= :release-unavailable scenario))
+                 (throw (ex-info "outage" {:status 503 :message "Service unavailable"})))
+               (when (or (and (= k "q-release") (= :release-refused scenario))
+                         (and (= k "q-refill") (= :refill-refused scenario))
+                         (and (or (and (= k "q-release") (= :release-recovered scenario))
+                                  (and (= k "q-refill") (= :refill-recovered scenario)))
+                              (compare-and-set! recovered? false true)))
                  (throw (ex-info "refused" {:status 400 :message "Bucket quota exceeded"})))
                (when (and (= bucket "q-burst") (= k "q-ready") (compare-and-set! cold? true false))
                  (throw (quota-http-503 "SlowDown" "storage_slowdown")))
@@ -722,9 +729,7 @@
                           #(mapv (fn [v i] (assoc v :start (* 2 i) :end (inc (* 2 i)))) % (range)))]]
       (is (= :unknown (:valid? (run h))) (pr-str (run h))))
     (doseq [[path value expected]
-            [[[0 :value :second-put] {:key "q-refill" :size 3072 :outcome :quota-exceeded
-                                     :message "Bucket quota exceeded" :status 400} :quota-delete-did-not-free-bytes]
-             [[1 :value :outcomes 2] (assoc (get-in ops [1 :value :outcomes 2])
+            [[[1 :value :outcomes 2] (assoc (get-in ops [1 :value :outcomes 2])
                                              :outcome :quota-exceeded :status 400 :code "QuotaExceeded")
               :quota-burst-refused-below-limit]
              [[2 :value :reported-used-bytes] 4096 :quota-usage-did-not-converge]
@@ -733,6 +738,30 @@
       (let [result (run (assoc-in ops path value))]
         (is (false? (:valid? result)))
         (is (some #(= expected (:type %)) (:errors result)))))))
+
+(deftest quota-retains-initial-denial-and-checks-recount
+  (doseq [[scenario stage] [[:release-recovered :after-cleanup] [:refill-recovered :after-delete]]]
+    (let [{:keys [result]} (run-quota-fixture scenario)
+          phase (get-in result [:delete-credit stage])]
+      (is (true? (:valid? result)) (pr-str result))
+      (is (= :denied (:immediate phase)))
+      (is (= 1 (:denial-count phase)))
+      (is (= 2 (:attempt-count phase)))
+      (is (= :admitted (:terminal phase)))))
+  (let [{:keys [result run ops]} (run-quota-fixture :refill-refused)]
+    (is (false? (:valid? result)))
+    (is (true? (get-in result [:concurrent-puts :valid?])))
+    (is (= :quota-delete-did-not-free-bytes (get-in result [:delete-credit :errors 0 :type])))
+    (is (= :denied (get-in result [:delete-credit :after-delete :terminal])))
+    (is (<= 2 (get-in result [:delete-credit :after-delete :elapsed-ms])))
+    (doseq [h [(assoc-in ops [0 :value :second-put-retries] [])
+               (assoc-in ops [0 :value :second-put-retries 0 :empty-before?] false)
+               (assoc-in ops [0 :value :second-put-retries 0 :key] "wrong")
+               (assoc-in ops [0 :value :second-put-retries 0 :status] 503)]]
+      (is (= :unknown (get-in (run h) [:delete-credit :valid?])))))
+  (let [{:keys [result ops]} (run-quota-fixture :release-unavailable)]
+    (is (= :unknown (get-in result [:delete-credit :valid?])))
+    (is (empty? (get-in ops [0 :value :first-put-retries])))))
 
 (deftest quota-independent-issue-verdicts
   (let [verdicts (fn [r] [(get-in r [:delete-credit :valid?]) (get-in r [:concurrent-puts :valid?])])

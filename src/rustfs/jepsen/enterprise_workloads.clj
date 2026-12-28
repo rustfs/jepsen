@@ -304,24 +304,38 @@
                (every? #(and (integer? %) (not (neg? %))) (vals objects)))
       objects)))
 
-(defn- release-quota! [conn bucket limit]
-  ;; The two distinct writes fit individually, but not together. A small
-  ;; post-delete PUT might succeed even if no reservation was credited.
+(defn- quota-refill! [conn bucket key size wait-ms]
+  ;; A definite denial can schedule a recount in reservation.rs. Keep the
+  ;; original decision and observe the same request across the 30 s throttle.
+  ;; Never replay an indeterminate PUT or overwrite an unexpected object.
+  (loop [attempts []]
+    (if-not (= {} (quota-inventory conn bucket))
+      attempts
+      (let [put (assoc (quota-put conn bucket key size) :empty-before? true)
+            attempts (conj attempts put)
+            elapsed (- (:start put) (:start (first attempts)))]
+        (if (and (= :quota-exceeded (:outcome put)) (< elapsed (* wait-ms 1000000)))
+          (do (Thread/sleep (min wait-ms 1000)) (recur attempts))
+          attempts)))))
+
+(defn- release-quota! [conn bucket limit wait-ms]
+  ;; Each PUT fits individually. The pair cannot fit without a delete credit.
   (let [before (quota-inventory conn bucket)]
     (when (and (number? limit) (pos? limit) (seq before)
                (every? #(re-matches #"q-(?:seed|[0-9]+|copy-[0-9]+)" %) (keys before)))
       (doseq [key (keys before)] (s3/delete-object! conn bucket key))
-      (when (= {} (quota-inventory conn bucket))
-        (let [size (quot (* 3 limit) 4)
-              first-put (quota-put conn bucket "q-release" size)
-              deleted? (when (and (= :ok (:outcome first-put))
-                                  (= {"q-release" size} (quota-inventory conn bucket)))
-                         (s3/delete-object! conn bucket "q-release")
-                         (= {} (quota-inventory conn bucket)))]
-          {:bucket bucket :limit-bytes limit :deleted-bytes (reduce + (vals before))
-           :empty-after-cleanup? true
-           :first-put first-put :empty-after-delete? deleted?
-           :second-put (when deleted? (quota-put conn bucket "q-refill" size))})))))
+      (let [size (quot (* 3 limit) 4)
+            first-attempts (quota-refill! conn bucket "q-release" size wait-ms)
+            first-put (peek first-attempts)
+            second-attempts (when (and (= :ok (:outcome first-put))
+                                       (= {"q-release" size} (quota-inventory conn bucket)))
+                              (s3/delete-object! conn bucket "q-release")
+                              (quota-refill! conn bucket "q-refill" size wait-ms))]
+        {:bucket bucket :limit-bytes limit :deleted-bytes (reduce + (vals before))
+         :empty-after-cleanup? (boolean (seq first-attempts))
+         :first-put (first first-attempts) :first-put-retries (vec (rest first-attempts))
+         :empty-after-delete? (when second-attempts (boolean (seq second-attempts)))
+         :second-put (first second-attempts) :second-put-retries (vec (rest second-attempts))}))))
 
 (defn- quota-burst! [test bucket]
   ;; Prepare clients before the rendezvous. Both buckets receive identical
@@ -592,7 +606,8 @@
 
         :quota-release
         (try
-          (if-let [proof (release-quota! conn bucket (:quota-limit-bytes @state))]
+          (if-let [proof (release-quota! conn bucket (:quota-limit-bytes @state)
+                                        (:quota-reclaim-wait-ms test 40000))]
             (assoc op :type :ok :value proof)
             (assoc op :type :fail :error :quota-fixture-not-ready))
           (catch Throwable e (read-err op e)))

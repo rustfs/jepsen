@@ -858,37 +858,59 @@
            :baseline-ready? (boolean ready?) :seed-verified? (boolean warm?)
            :warmup-outcomes (frequencies (keep :outcome warmup-attempts))
            :coordinator-counts (frequencies (keep :endpoint outcomes))
+           :burst-duration-ms (when timed? (/ (- (apply max (map :end outcomes))
+                                                  (apply min (map :start outcomes))) 1e6))
            :concurrent? (boolean concurrent?)
            :outcome-counts (frequencies (keep :outcome outcomes))
            :status-counts (frequencies (keep :status outcomes))
            :error-code-counts (frequencies (keep :code outcomes))
            :error-cause-counts (frequencies (keep :error-cause outcomes)))))
 
+(defn- refill-stage [initial retries key size wait-ms]
+  (let [attempts (cond-> [] initial (conj initial) (seq retries) (into retries))
+        latest (peek attempts)
+        timed? (and (seq attempts)
+                    (every? #(and (= key (:key %)) (= size (:size %))
+                                  (integer? (:start %)) (integer? (:end %))
+                                  (< (:start %) (:end %))) attempts)
+                    (every? (fn [[a b]] (<= (:end a) (:start b))) (partition 2 1 attempts)))
+        span (when timed? (quot (- (:start latest) (:start initial)) 1000000))
+        chain? (and timed? (every? :empty-before? attempts) (every? quota-refusal? (butlast attempts)))
+        refused? (boolean (quota-refusal? initial))
+        exhausted? (and chain? (seq retries) (>= span wait-ms) (quota-refusal? latest))]
+    {:immediate (cond refused? :denied (= :ok (:outcome initial)) :admitted :else :unknown)
+     :terminal (cond (and chain? (= :ok (:outcome latest))) :admitted exhausted? :denied :else :unknown)
+     :attempt-count (count attempts)
+     :denial-count (count (filter quota-refusal? attempts))
+     :elapsed-ms span
+     :first-denial (when refused? (select-keys initial [:key :size :status :code :request-id :message]))}))
+
 (defn- quota-evidence [test history]
   (let [release (last (ok-ops history :quota-release))
         {:keys [limit-bytes deleted-bytes first-put second-put empty-after-delete?]} (:value release)
         limit (:quota-limit-bytes test 4096)
         bucket (:bucket test)
+        wait-ms (:quota-reclaim-wait-ms test 40000)
+        size (quot (* 3 limit) 4)
         configured? (and (= limit limit-bytes) (pos? limit) (pos? (or deleted-bytes 0))
-                         ;; Older clients only returned a first PUT after an empty
-                         ;; LIST. New histories explicitly distinguish both deletes.
-                         (true? (get-in release [:value :empty-after-cleanup?] true))
-                         (= bucket (get-in release [:value :bucket] bucket)))
-        exercised? (and configured? empty-after-delete? (= :ok (:outcome first-put) (:outcome second-put))
-                        (not= (:key first-put) (:key second-put))
-                        (every? #(and (number? %) (<= % limit) (> (* 2 %) limit))
-                                [(:size first-put) (:size second-put)]))
-        rejected (when configured?
-                   (some #(when (and (quota-refusal? %)
-                                     (integer? (:size %)) (<= 1 (:size %) limit)) %)
-                         [first-put (when empty-after-delete? second-put)]))
+                         (true? (get-in release [:value :empty-after-cleanup?]))
+                         (= bucket (get-in release [:value :bucket])))
+        initial (refill-stage first-put (get-in release [:value :first-put-retries]) "q-release" size wait-ms)
+        refill (refill-stage second-put (get-in release [:value :second-put-retries]) "q-refill" size wait-ms)
+        deleted? (and configured? (= :admitted (:terminal initial)) (true? empty-after-delete?))
+        exercised? (and deleted? (= :admitted (:terminal refill)))
+        denied (cond
+                 (and configured? (= :denied (:terminal initial))) initial
+                 (and deleted? (= :denied (:terminal refill))) refill)
         credit (quota-result test history release :quota-check bucket
-                             (when exercised? {(:key second-put) (:size second-put)})
-                             (when rejected
+                             (when exercised? {"q-refill" size})
+                             (when denied
                                [{:type :quota-delete-did-not-free-bytes :bucket bucket
-                                 :deleted-bytes deleted-bytes :limit-bytes limit
-                                 :rejected-put (select-keys rejected [:key :size :code :status :message])}])
+                                 :deleted-bytes (if deleted? size deleted-bytes) :limit-bytes limit
+                                 :elapsed-ms (:elapsed-ms denied) :rejected-put (:first-denial denied)}])
                              :incomplete-delete-and-refill)
+        credit (assoc credit :observation-window-ms wait-ms
+                      :after-cleanup initial :after-delete refill)
         control (quota-burst-result test history true true)
         admission (quota-burst-result test history false (true? (:valid? control)))
         results [credit control admission]]
