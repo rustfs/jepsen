@@ -7,6 +7,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.temporal-checker :as tc]))
 
 (defn- mk-history
@@ -469,3 +470,24 @@
     (is (false? (:valid? (check v1 (assoc-in v2 [1 :value :sha256] "expected")
                                 [fault-start]
                                 (assoc-in (get-v "v2") [1 :value :sha256] "wrong")))))))
+
+(deftest append-only-workload-enforces-temporal-checks
+  (let [build (fn [append-only?]
+                (with-redefs [checker/compose identity]
+                  (core/rustfs-test {:workload :scanner-usage-convergence
+                                     :scanner-append-only? append-only?
+                                     :bucket "hot" :topology :4x4 :pools 1
+                                     :nodes ["n1" "n2" "n3" "n4"]
+                                     :faults #{} :rate 10 :time-limit 30})))
+        test (build true)
+        check (fn [counts]
+                (let [ops (map (fn [n] {:type :ok :process 0 :f :scanner-usage-poll
+                                        :value {:node "n1" :bucket "hot"
+                                                :account-bucket {"observed_usage" {"objects" n}}}})
+                               counts)]
+                  (checker/check (get-in test [:checker :temporal]) test (mk-history ops) {})))]
+    (is (some? (get-in test [:checker :workload])))
+    (is (nil? (get-in (build false) [:checker :temporal])))
+    (is (= :unknown (:valid? (check [12]))))
+    (is (true? (:valid? (check [12 13]))))
+    (is (= :observed-usage-regression (:reason (check [12 7 13]))))))

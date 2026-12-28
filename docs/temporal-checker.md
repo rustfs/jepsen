@@ -22,6 +22,13 @@ A violation always takes precedence over missing evidence.
 
 ## Scanner observations
 
+With the scanner convergence workload from [#73](https://github.com/rustfs/jepsen/pull/73),
+`--workload scanner-usage-convergence --scanner-append-only` runs both
+checks. Inspect `:workload` for dual-API coverage and final certification,
+and `:temporal` for monotonicity of comparable samples. Both must pass.
+The temporal checker alone cannot establish that AccountInfo returned an
+estimate when DataUsageInfo did.
+
 Use append-only mode only for runs with new keys and no deletes or expiry.
 The checker reads `:scanner-usage-poll` results for the target bucket. It
 tracks completed observations and certified or carried counts separately

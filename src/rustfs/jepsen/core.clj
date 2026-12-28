@@ -17,6 +17,7 @@
             [rustfs.jepsen.ephyra-prop :as eprop]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.temporal-checker :as temporal]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork])
   (:import [java.net URI]
@@ -413,12 +414,16 @@
                     :pure-generators true
                     :plot {:nemeses (:perf nem-pkg)}
                     :checker (checker/compose
-                              {:perf (checker/perf {:nemeses (:perf nem-pkg)})
-                               :stats (rcheck/operation-stats-checker)
-                               :exceptions (checker/unhandled-exceptions)
-                               :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
-                               :timeline (timeline/html)
-                               :workload (:checker workload)})
+                              (cond-> {:perf (checker/perf {:nemeses (:perf nem-pkg)})
+                                       :stats (rcheck/operation-stats-checker)
+                                       :exceptions (checker/unhandled-exceptions)
+                                       :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
+                                       :timeline (timeline/html)
+                                       :workload (:checker workload)}
+                                (and (= :scanner-usage-convergence (:workload opts'))
+                                     (:scanner-append-only? opts'))
+                                (assoc :temporal (temporal/non-quiescent-temporal-checker
+                                                  {:require-monotonic-evidence? true}))))
                     :generator full-gen}
              (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
                                        (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
