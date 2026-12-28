@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [knossos.linear :as linear]
             [knossos.search :as search]
@@ -116,6 +118,125 @@
       (is (= [{:index 1 :f :restore-drive :error "cannot change drive mode"}]
              (:errors result)))
       (is (false? (checker/merge-valid [false (:valid? result)]))))))
+
+(deftest register-cold-key-first-reads
+  (let [create {:process 0 :type :ok :f :cas :register-key "cold" :cold-probe :create :value [nil -4]}
+        replace (assoc create :cold-probe :replace :value [-4 -5] :sha256 "overwritten")
+        sample {:process 1 :type :ok :f :read :node "n1" :register-key "cold"
+                :cold-probe :sample :value -5 :sha256 "overwritten"}
+        barrier {:process :nemesis :type :info :f :wait-cluster-ready :value :all-nodes-ready}
+        n1 (assoc sample :cold-probe :final)
+        n2 (assoc n1 :node "n2" :process 2)
+        slowdown (assoc n1 :type :fail :value nil :error [:unavailable 503 "SlowDown" "try again"])
+        raw-check (fn [faults ops]
+                    (checker/check (rcheck/register-cold-key-checker)
+                                   {:nodes ["n1" "n2"] :faults faults} (mk-history ops) {}))
+        pair (fn [op]
+               [(if (= :nemesis (:process op))
+                  (assoc op :value nil)
+                  (assoc op :type :invoke))
+                op])
+        check (fn [faults ops] (raw-check faults (mapcat pair ops)))
+        good [create replace sample barrier n1 n2]]
+    (is (true? (:valid? (check #{:kill} good))))
+    (is (true? (:valid? (check #{} [create replace sample n1 n2]))))
+    (testing "a later good result cannot mask the first post-recovery 503 on that node"
+      (let [result (check #{:kill} [create replace sample barrier slowdown n1 n2])]
+        (is (false? (:valid? result)))
+        (is (= (:error slowdown) (get-in result [:first-final-reads "n1" :error])))))
+    (testing "stale, missing and byte-different successful GETs are evidence of incorrect data"
+      (doseq [bad [(assoc n2 :value -4) (assoc n2 :value nil :sha256 nil)
+                   (assoc n2 :sha256 "different-bytes")]]
+        (is (false? (:valid? (check #{:kill} [create replace sample barrier n1 bad])))))
+      (is (false? (:valid? (check #{:kill} [create replace (assoc sample :value -4) barrier n1 n2])))))
+    (testing "fault-period read failures remain visible, availability after recovery is required"
+      (let [failed (assoc slowdown :cold-probe :sample)
+            result (check #{:kill} [create replace failed sample barrier n1 n2])]
+        (is (true? (:valid? result)))
+        (is (= 1 (get-in result [:sample-outcomes [:unavailable 503 "SlowDown"]])))
+        (is (false? (:valid? (check #{} [create replace failed sample n1 n2]))))))
+    (testing "a GET started before the successful barrier is ineligible even if it finishes later"
+      (let [ops (concat (mapcat pair [create replace sample])
+                        [(assoc n1 :type :invoke)] (pair barrier) [n1] (pair n2))]
+        (is (= :unknown (:valid? (raw-check #{:kill} ops))))))
+    (testing "missing write acknowledgments, load samples, recovery barrier and nodes cannot pass"
+      (doseq [hist [(subvec good 1) [create (assoc replace :type :info) sample barrier n1 n2]
+                    [create replace barrier n1 n2] [create replace sample n1 n2]
+                    [create replace sample (assoc barrier :type :fail) n1 n2]
+                    [create replace sample (assoc barrier :exception :timeout) n1 n2]
+                    (map #(assoc % :sha256 "") good)
+                    [create replace sample n1 n2 barrier] [create replace sample barrier n1 n1]
+                    [create replace sample barrier n1 (assoc n2 :register-key "hot")]
+                    [create replace sample barrier n1 (dissoc n2 :sha256)]]]
+        (is (= :unknown (:valid? (check #{:kill} hist))))))))
+
+(deftest register-cold-key-generator-coverage
+  (let [test {:nodes ["n1" "n2"] :concurrency 2 :bucket "b" :key-count 128}
+        workload (workloads/register-workload test)
+        run (fn [g] (gtest/invocations
+                     (gtest/simulate test gtest/default-context (gen/clients g)
+                                     (fn [_ op] (-> op (assoc :type :ok) (update :time inc))))))
+        warmup (run (:warmup-generator workload))
+        load-ops (run (gen/limit 41 (:generator workload)))
+        finals (run (:final-generator workload))
+        witness (:register-key (last warmup))]
+    (is (= [:create :replace] (keep :cold-probe warmup)))
+    (is (= [0 20 40] (keep-indexed (fn [i op] (when (= :sample (:cold-probe op)) i)) load-ops)))
+    (is (every? #(= :read (:f %)) (filter #(= witness (:register-key %)) load-ops)))
+    (is (= 2 (count (set (map :process finals)))))
+    (is (every? #(and (= :read (:f %)) (= :final (:cold-probe %)) (= witness (:register-key %))) finals))))
+
+(deftest register-cold-key-final-reads-terminate-with-limited-workers
+  (doseq [workers [2 3 6]]
+    (let [test {:nodes ["n1" "n2" "n3"] :concurrency workers :bucket "b"}
+          final (gen/clients (:final-generator (workloads/register-workload test)))
+          calls (gtest/perfect test (gtest/n+nemesis-context workers) final)]
+      (is (= (min workers 3) (count calls)))
+      (is (= (set (range (min workers 3))) (set (map #(mod (:process %) 3) calls))))
+      (is (every? #(= :final (:cold-probe %)) calls)))))
+
+(deftest register-first-reads-after-high-concurrency-load
+  ;; Match the 4x4 / 128-worker setup in rustfs/rustfs#9857.
+  (let [nodes ["n1" "n2" "n3" "n4"]
+        test (core/rustfs-test {:topology :4x4 :pools 1 :nodes nodes :bucket "test"
+                                :workload :register :concurrency 128 :key-count 128
+                                :rate 128 :time-limit 2 :faults #{:kill} :nemesis-interval 1})
+        complete (fn [ctx op]
+                   (let [thread (gen/process->thread ctx (:process op))]
+                     (cond-> (update op :time + 10000000)
+                       (integer? thread) (assoc :type :ok :node (nodes (mod thread 4)))
+                       (= :replace (:cold-probe op)) (assoc :sha256 "replacement")
+                       (= :read (:f op)) (assoc :value -5 :sha256 "replacement")
+                       (= :wait-cluster-ready (:f op)) (assoc :value :all-nodes-ready))))
+        ops (gtest/simulate test (gen/context test) (:generator test) complete)
+        check #(checker/check (rcheck/register-cold-key-checker) test (mk-history %) {})
+        final-n2? #(and (= :final (:cold-probe %)) (= :ok (:type %)) (= "n2" (:node %)))
+        failed (map #(if (final-n2? %) (assoc % :type :fail :error [:unavailable 503]) %) ops)]
+    (is (true? (:valid? (check ops))))
+    (is (= (set nodes) (set (keys (:first-final-reads (check ops))))))
+    (is (false? (:valid? (check failed))))
+    (is (= :unknown (:valid? (check (remove final-n2? ops)))))))
+
+(deftest register-cold-key-client-records-node-and-byte-digest
+  (let [calls (atom [])
+        checker-client (:client (workloads/register-workload {:bucket "b"}))
+        op {:process 0 :type :invoke :register-key "cold"}
+        old-body (atom "-4")]
+    (with-redefs [s3/make-client (fn [_] :node-client)
+                  s3/get-object! (fn [_ _ key]
+                                   (swap! calls conj [:get key])
+                                   {:etag "old-etag" :body @old-body
+                                    :sha256 (s3/sha256-hex (.getBytes ^String @old-body "UTF-8"))})
+                  s3/put-object! (fn [_ _ key body & headers]
+                                   (swap! calls conj [:put key headers])
+                                   (reset! old-body body)
+                                   {:sha256 (s3/sha256-hex (.getBytes ^String body "UTF-8"))})]
+      (let [c (client/open! checker-client {:s3-port 9000} "n2")
+            ack (client/invoke! c {} (assoc op :f :cas :cold-probe :replace :value [-4 -5]))
+            readback (client/invoke! c {} (assoc op :f :read :cold-probe :final))]
+        (is (= [[:get "cold"] [:put "cold" [:if-match "\"old-etag\""]] [:get "cold"]] @calls))
+        (is (= [:ok -5 "n2"] ((juxt :type :value :node) readback)))
+        (is (= (s3/sha256-hex (.getBytes "-5" "UTF-8")) (:sha256 ack) (:sha256 readback)))))))
 
 (deftest knossos-s3-register-linearizability-test
   (let [chk (rcheck/linearizable-register-checker)]
@@ -641,3 +762,401 @@
                  (core/rustfs-test (assoc opts :concurrency 3))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (core/rustfs-test (assoc opts :request-timeout-ms 5000))))))
+
+(deftest multipart-checker-degraded-empty-list-parts-regression-10678
+  (let [chk (rcheck/multipart-checker)
+        strict-chk (rcheck/multipart-checker {:require-degraded-empty-list-parts? true})
+        kill-one {:process :nemesis :type :info :f :kill :value :one}
+        killed-n4 {:process :nemesis :type :info :f :kill :value {"n4" :killed}}
+        start-all {:process :nemesis :type :info :f :start :value :all}
+        started-n4 {:process :nemesis :type :info :f :start :value {"n4" :started}}
+        ok-complete [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                     {:process 0 :type :ok :f :complete-multipart :coordinator "n1"
+                      :value {:key "mp-0" :expected-sha256 "fullhash"
+                              :empty-parts-count 0 :first-part-list-count 1}}]
+        ok-abort [{:process 1 :type :invoke :f :abort-multipart :value {:key "mp-0" :expected-sha256 "aborted"}}
+                  {:process 1 :type :ok :f :abort-multipart :coordinator "n2"
+                   :value {:key "mp-0" :expected-sha256 "aborted" :aborted? true
+                           :empty-parts-count 0 :first-part-list-count 1}}]
+        final-get {:process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}
+        fail-503-empty (fn [f]
+                         [{:process 0 :type :invoke :f f :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                          {:process 0 :type :fail :f f :coordinator "n1" :stage :empty-list-parts
+                           :value {:key "mp-0" :expected-sha256 "fullhash"}
+                           :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "unavailable"]}])]
+    (testing "accepts 200 empty ListParts -> UploadPart -> 1-part ListParts -> complete/abort under single-node outage"
+      (let [hist (mk-history (concat [kill-one killed-n4] ok-complete ok-abort [start-all started-n4 final-get]))
+            res (checker/check strict-chk nil hist {})]
+        (is (true? (:valid? res)))
+        (is (= 2 (:empty-list-parts-ok res)))
+        (is (= 2 (:degraded-empty-list-parts-ok res)))
+        (is (= 2 (:first-part-list-parts-ok res)))))
+
+    (testing "rejects 503 ServiceUnavailable on empty ListParts under single-node kill or drive fault"
+      (doseq [f [:complete-multipart :abort-multipart]]
+        (let [hist (mk-history (concat [kill-one killed-n4]
+                                       (fail-503-empty f)
+                                       [start-all started-n4]
+                                       ok-complete
+                                       [final-get]))
+              res (checker/check chk nil hist {})]
+          (is (false? (:valid? res)))
+          (is (= :degraded-empty-list-parts-503 (-> res :errors first :type)))))
+      (let [drive-hist (mk-history (concat [{:process :nemesis :type :info :f :fail-drive :value {:node "n4" :dir "/data1"}}]
+                                           (fail-503-empty :complete-multipart)
+                                           [{:process :nemesis :type :info :f :restore-drive :value [["n4" "/data1"]]}]
+                                           ok-complete
+                                           [final-get]))
+            res (checker/check chk nil drive-hist {})]
+        (is (false? (:valid? res)))
+        (is (= :degraded-empty-list-parts-503 (-> res :errors first :type)))))
+
+    (testing "rejects unexpected non-empty initial parts and failed post-first-part ListParts"
+      (let [nonempty (mk-history (concat [kill-one killed-n4
+                                          {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                          {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                                           :value {:key "mp-0"}
+                                           :error [:multipart-before-complete :indeterminate nil "ExceptionInfo" "non-empty"]}
+                                          start-all started-n4]
+                                         ok-complete
+                                         [final-get]))
+            first-part-fail (mk-history (concat [kill-one killed-n4
+                                                 {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                                 {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :first-part-list-parts
+                                                  :value {:key "mp-0"}
+                                                  :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "busy"]}
+                                                 start-all started-n4]
+                                                ok-complete
+                                                [final-get]))]
+        (is (= :unexpected-nonempty-list-parts (-> (checker/check chk nil nonempty {}) :errors first :type)))
+        (is (= :first-part-list-parts-failed (-> (checker/check chk nil first-part-fail {}) :errors first :type)))))
+
+    (testing "allows ConnectException on the killed node and 503 during quorum-breaking faults"
+      (let [down-conn-err [{:process 3 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                           {:process 3 :type :fail :f :complete-multipart :coordinator "n4" :stage :empty-list-parts
+                            :value {:key "mp-0"}
+                            :error [:multipart-before-complete :definite-fail nil "SdkClientException" "Connection refused"]}]
+            part-hist (mk-history (concat [{:process :nemesis :type :info :f :start-partition :value :random-halves}
+                                           {:process :nemesis :type :info :f :start-partition :value [:halves]}]
+                                          (fail-503-empty :complete-multipart)
+                                          [{:process :nemesis :type :info :f :stop-partition :value nil}
+                                           {:process :nemesis :type :info :f :stop-partition :value :network-healed}]
+                                          ok-complete
+                                          [final-get]))
+            two-killed (mk-history (concat [{:process :nemesis :type :info :f :kill :value {"n3" :killed "n4" :killed}}]
+                                           (fail-503-empty :complete-multipart)
+                                           [{:process :nemesis :type :info :f :start :value {"n3" :started "n4" :started}}]
+                                           ok-complete
+                                           [final-get]))
+            conn-hist (mk-history (concat [kill-one killed-n4] down-conn-err ok-complete [start-all started-n4 final-get]))]
+        (is (true? (:valid? (checker/check chk nil part-hist {}))))
+        (is (true? (:valid? (checker/check chk nil two-killed {}))))
+        (is (true? (:valid? (checker/check strict-chk nil conn-hist {}))))))
+
+    (testing "single-node kill multipart workload requires a degraded empty ListParts observation"
+      (let [healthy-only (mk-history (concat ok-complete [final-get]))
+            workload (workloads/multipart-workload {:nodes ["n1" "n2" "n3" "n4"] :faults #{:kill} :bucket "b"})]
+        (is (= :unknown (:valid? (checker/check (:checker workload) nil healthy-only {}))))))
+
+    (testing "in-flight single-target kill/drive faults do not swallow pre-outage 503 regressions"
+      (doseq [[invoke-op complete-op]
+              [[{:process :nemesis :type :info :f :kill :value :one} killed-n4]
+               [{:process :nemesis :type :invoke :f :kill :value :one} killed-n4]
+               [{:process :nemesis :type :info :f :fail-drive}
+                {:process :nemesis :type :info :f :fail-drive :value {:node "n4" :dir "/var/lib/rustfs/data1"}}]
+               [{:process :nemesis :type :info :f :readonly-drive}
+                {:process :nemesis :type :info :f :readonly-drive :value {:node "n4" :dir "/var/lib/rustfs/data1"}}]]]
+        (let [paired-hist (mk-history (concat [invoke-op] (fail-503-empty :complete-multipart) [complete-op] ok-complete [final-get]))
+              unpaired-hist (mk-history (concat [invoke-op] (fail-503-empty :complete-multipart) ok-complete [final-get]))]
+          (is (false? (:valid? (checker/check chk {:topology :4x4} paired-hist {}))))
+          (is (= :empty-list-parts-503 (-> (checker/check chk {:topology :4x4} paired-hist {}) :errors first :type)))
+          (is (false? (:valid? (checker/check chk {:topology :4x4} unpaired-hist {}))))
+          (is (= :empty-list-parts-503 (-> (checker/check chk {:topology :4x4} unpaired-hist {}) :errors first :type)))))
+
+      (let [majority-hist (mk-history (concat [{:process :nemesis :type :info :f :kill :value :majority}]
+                                              (fail-503-empty :complete-multipart)
+                                              [{:process :nemesis :type :info :f :kill :value {"n3" :killed "n4" :killed}}
+                                               start-all started-n4]
+                                              ok-complete
+                                              [final-get]))]
+        (is (true? (:valid? (checker/check chk {:topology :4x4} majority-hist {}))))))
+
+    (testing "degraded-empty-list-parts-ok counts only ops whose empty-list-parts stage overlapped an active outage"
+      (let [mk-timed-op (fn [start-ns end-ns]
+                          {:process 0 :type :ok :f :complete-multipart :coordinator "n1"
+                           :value {:key "mp-0" :expected-sha256 "fullhash"
+                                   :empty-parts-count 0 :first-part-list-count 1
+                                   :empty-list-parts-start-nanos start-ns
+                                   :empty-list-parts-end-nanos end-ns}})
+            inv-op {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+            ;; i=0 (t=0): invoke; i=1 (t=1ms): killed-n4; i=2 (t=2ms): started-n4; i=3 (t=3ms): ok
+            after-restore (mk-history [inv-op killed-n4 started-n4 (mk-timed-op 2200000 2800000) final-get])
+            before-kill (mk-history [inv-op killed-n4 started-n4 (mk-timed-op 200000 800000) final-get])
+            ;; Spans start-n4 boundary at t=2ms (starts at 1.5ms during outage, ends at 2.5ms after start)
+            spans-restore (mk-history [inv-op killed-n4 started-n4 (mk-timed-op 1500000 2500000) final-get])
+            during-outage (mk-history [inv-op killed-n4 started-n4 (mk-timed-op 1200000 1800000) final-get])]
+        (is (= 0 (:degraded-empty-list-parts-ok (checker/check strict-chk nil after-restore {}))))
+        (is (= :unknown (:valid? (checker/check strict-chk nil after-restore {}))))
+        (is (= 0 (:degraded-empty-list-parts-ok (checker/check strict-chk nil before-kill {}))))
+        (is (= :unknown (:valid? (checker/check strict-chk nil before-kill {}))))
+        (is (= 0 (:degraded-empty-list-parts-ok (checker/check strict-chk nil spans-restore {}))))
+        (is (= 1 (:degraded-empty-list-parts-ok (checker/check strict-chk nil during-outage {}))))
+        (is (true? (:valid? (checker/check strict-chk nil during-outage {}))))))
+
+    (testing "multipart-checker enforces topology-aware node and drive quorum tolerances"
+      (let [drive-1 {:process :nemesis :type :info :f :fail-drive :value {:node "n1" :dir "/var/lib/rustfs/data1"}}
+            drive-2 {:process :nemesis :type :info :f :fail-drive :value {:node "n1" :dir "/var/lib/rustfs/data2"}}
+            drive-3 {:process :nemesis :type :info :f :fail-drive :value {:node "n2" :dir "/var/lib/rustfs/data1"}}
+            drive-4 {:process :nemesis :type :info :f :fail-drive :value {:node "n2" :dir "/var/lib/rustfs/data2"}}
+            restore-drives {:process :nemesis :type :info :f :restore-drive :value :all}
+            fail-503-on (fn [coord]
+                          [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                           {:process 0 :type :fail :f :complete-multipart :coordinator coord :stage :empty-list-parts
+                            :value {:key "mp-0"}
+                            :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "unavailable"]}])]
+        ;; :2x2 and :2x4 permit 503 on single-node kill, :1x2 permits 503 on 1 drive fault, :1x4 permits 503 on 2 drive faults
+        (doseq [[topo faults] [[:2x2 [killed-n4]]
+                               [:2x4 [killed-n4]]
+                               [:1x2 [drive-1]]
+                               [:1x4 [drive-1 drive-2]]
+                               [:4x1 [drive-1 drive-3]]
+                               [:4x1 [killed-n4 drive-1]]
+                               [:4x4 [killed-n4 drive-1]]
+                               [:2x4 [drive-1 drive-2 drive-3 drive-4]]]]
+          (let [hist (mk-history (concat faults (fail-503-on "n1") [start-all started-n4 restore-drives] ok-complete [final-get]))]
+            (is (true? (:valid? (checker/check chk {:topology topo} hist {})))
+                (str "expected 503 permitted for topology " topo))))
+
+        ;; Within write quorum tolerance, 503 must still fail
+        (doseq [[topo faults] [[:1x4 [drive-1]]
+                               [:2x2 [drive-1]]
+                               [:2x4 [drive-1 drive-2 drive-3]]
+                               [:4x1 [killed-n4]]
+                               [:4x1 [drive-1]]
+                               [:4x4 [killed-n4 {:process :nemesis :type :info :f :fail-drive :value {:node "n4" :dir "/var/lib/rustfs/data1"}}]]]]
+          (let [hist (mk-history (concat faults (fail-503-on "n1") [start-all started-n4 restore-drives] ok-complete [final-get]))
+                res (checker/check chk {:topology topo} hist {})]
+            (is (false? (:valid? res)) (str "expected 503 rejected for topology " topo))
+            (is (= :degraded-empty-list-parts-503 (-> res :errors first :type)))))))
+
+    (testing "coordinator-targeted shutdown/kill and post-start boot readiness 503s are tolerated, while post-ready/expired 503s fail"
+      (let [fail-503-n4 [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                         {:process 0 :type :fail :f :complete-multipart :coordinator "n4" :stage :empty-list-parts
+                          :value {:key "mp-0"}
+                          :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "shutting down or booting"]}]
+            ok-on-n4 [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                      {:process 0 :type :ok :f :complete-multipart :coordinator "n4"
+                       :value {:key "mp-0" :expected-sha256 "fullhash"
+                               :empty-parts-count 0 :first-part-list-count 1}}]
+            start-all-nodes {:process :nemesis :type :info :f :start :value {"n1" :started "n2" :started "n3" :started "n4" :started}}
+            shutdown-503 (mk-history (concat [kill-one] fail-503-n4 [killed-n4 started-n4] ok-complete [final-get]))
+            booting-503 (mk-history (concat [kill-one killed-n4 start-all start-all-nodes] fail-503-n4 ok-complete [final-get]))
+            healthy-n1-after-start-all (mk-history (concat [kill-one killed-n4 start-all start-all-nodes]
+                                                           (fail-503-empty :complete-multipart)
+                                                           ok-complete [final-get]))
+            after-ok-on-n4 (mk-history (concat [kill-one killed-n4 start-all start-all-nodes]
+                                               ok-on-n4
+                                               fail-503-n4
+                                               [final-get]))
+            expired-boot (h/history
+                          [{:index 0 :time 0 :process :nemesis :type :info :f :kill :value {"n4" :killed}}
+                           {:index 1 :time 1000000 :process :nemesis :type :info :f :start :value {"n4" :started}}
+                           {:index 2 :time 20000000000 :process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                           {:index 3 :time 20001000000 :process 0 :type :fail :f :complete-multipart :coordinator "n4"
+                            :stage :empty-list-parts :value {:key "mp-0"}
+                            :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "late 503"]}
+                           {:index 4 :time 20002000000 :process 1 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                           {:index 5 :time 20003000000 :process 1 :type :ok :f :complete-multipart :coordinator "n1"
+                            :value {:key "mp-0" :expected-sha256 "fullhash" :empty-parts-count 0 :first-part-list-count 1}}
+                           {:index 6 :time 20004000000 :process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}])]
+        (is (true? (:valid? (checker/check chk {:topology :4x4} shutdown-503 {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4} booting-503 {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4} healthy-n1-after-start-all {}))))
+        (is (= :empty-list-parts-503 (-> (checker/check chk {:topology :4x4} healthy-n1-after-start-all {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk {:topology :4x4} after-ok-on-n4 {}))))
+        (is (= :empty-list-parts-503 (-> (checker/check chk {:topology :4x4} after-ok-on-n4 {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk {:topology :4x4} expired-boot {}))))))
+
+    (testing "403 RequestTimeTooSkewed is permitted only while :clock or :clock-jump nemesis is active"
+      (let [skew-403 [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                      {:process 0 :type :fail :f :complete-multipart :coordinator "n4" :stage :empty-list-parts
+                       :value {:key "mp-0"}
+                       :error [:multipart-before-complete :definite-fail 403 "RequestTimeTooSkewed" "The difference between the request time and the current time is too large."]}]
+            access-denied-403 [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                               {:process 0 :type :fail :f :complete-multipart :coordinator "n4" :stage :empty-list-parts
+                                :value {:key "mp-0"}
+                                :error [:multipart-before-complete :definite-fail 403 "AccessDenied" "Access Denied"]}]
+            bump-on {:process :nemesis :type :info :f :bump-clock :value {"n4" 1200000} :clock-offsets {"n4" 1200.0}}
+            reset-clk {:process :nemesis :type :info :f :reset-clock :value ["n4"] :clock-offsets {"n4" 0.0}}
+            jump-on {:process :nemesis :type :info :f :jump-clock :value {:node "n4" :days 45}}
+            jump-off {:process :nemesis :type :info :f :restore-clock-jump :value ["n4"]}]
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [bump-on] skew-403 [reset-clk] ok-complete [final-get])) {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [jump-on] skew-403 [jump-off] ok-complete [final-get])) {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [bump-on reset-clk] skew-403 ok-complete [final-get])) {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [bump-on] access-denied-403 [reset-clk] ok-complete [final-get])) {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [bump-on] (fail-503-empty :complete-multipart) [reset-clk] ok-complete [final-get])) {}))))))
+
+    (testing "single-node :pause/:pausing permits timeouts and 503s while still catching assertions, non-timeout errors, and post-resume 503s"
+      (let [pause-one {:process :nemesis :type :info :f :pause :value :one}
+            paused-n4 {:process :nemesis :type :info :f :pause :value {"n4" :paused}}
+            resume-all {:process :nemesis :type :info :f :resume :value :all}
+            resumed-n4 {:process :nemesis :type :info :f :resume :value {"n4" :resumed}}
+            timeout-err [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                         {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                          :value {:key "mp-0"}
+                          :error [:multipart-before-complete :indeterminate nil "SdkClientException" "Unable to execute HTTP request: Read timed out"]}]
+            first-part-timeout [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :first-part-list-parts
+                                 :value {:key "mp-0"}
+                                 :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "timeout"]}]
+            assertion-err [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                           {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                            :value {:key "mp-0"}
+                            :error [:multipart-before-complete :indeterminate nil "ExceptionInfo" "non-empty"]}]
+            no-such-upload-err [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                                {:process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                                 :value {:key "mp-0"}
+                                 :error [:multipart-before-complete :not-found 404 "NoSuchUpload" "missing"]}]
+            paused-ok (mk-history (concat [pause-one paused-n4] ok-complete [resume-all resumed-n4 final-get]))]
+        ;; Active :pause permits 503 and client socket/API timeouts on both ListParts stages
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [pause-one paused-n4] (fail-503-empty :complete-multipart) [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [pause-one paused-n4] timeout-err [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [pause-one paused-n4] first-part-timeout [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        ;; In-flight :pausing (paired or unpaired) also permits 503 and timeouts
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [pause-one] (fail-503-empty :complete-multipart) [paused-n4 resume-all resumed-n4] ok-complete [final-get])) {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4}
+                                           (mk-history (concat [pause-one] timeout-err [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        ;; Client assertions, non-timeout/non-503 errors, and post-resume 503s still fail
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [pause-one paused-n4] assertion-err [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [pause-one paused-n4] no-such-upload-err [resume-all resumed-n4] ok-complete [final-get])) {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4}
+                                            (mk-history (concat [pause-one paused-n4 resume-all resumed-n4] (fail-503-empty :complete-multipart) ok-complete [final-get])) {}))))
+        ;; :pause alone does not count as a strict :kill/:drive degraded empty ListParts observation
+        (is (= 0 (:degraded-empty-list-parts-ok (checker/check strict-chk {:topology :4x4} paused-ok {}))))
+        (is (= :unknown (:valid? (checker/check strict-chk {:topology :4x4} paused-ok {}))))))
+
+    (testing "timeline-window-for-nanos handles nil next :time, non-monotonic Stagger timestamps, and equal-timestamp bounds"
+      ;; 1. Entry at (inc end-pos) has :time nil (must not throw NullPointerException)
+      (let [nil-next-hist [{:index 0 :time 0 :process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                           {:index 1 :time 1000000 :process :nemesis :type :info :f :kill :value {"n4" :killed}}
+                           {:index 2 :time 2000000 :process :nemesis :type :info :f :start :value {"n4" :started}}
+                           {:index 3 :time 3000000 :process 0 :type :ok :f :complete-multipart :coordinator "n1"
+                            :value {:key "mp-0" :expected-sha256 "fullhash"
+                                    :empty-parts-count 0 :first-part-list-count 1
+                                    :empty-list-parts-start-nanos 1200000 :empty-list-parts-end-nanos 1800000}}
+                           {:index 4 :time nil :process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}]
+            res (checker/check strict-chk {:topology :4x4} nil-next-hist {})]
+        (is (true? (:valid? res)))
+        (is (= 1 (:degraded-empty-list-parts-ok res))))
+
+      ;; 2. Non-monotonic Stagger timestamps (t_{i+1} < t_i) must not drop the fault snapshot
+      (let [non-mono-hist (h/history
+                           [{:index 0 :time 0 :process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                            {:index 1 :time 2000000 :process :nemesis :type :info :f :start-partition :value :random-halves}
+                            {:index 2 :time 1500000 :process :nemesis :type :info :f :stop-partition :value :network-healed}
+                            {:index 3 :time 3000000 :process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                             :value {:key "mp-0" :empty-list-parts-start-nanos 1800000 :empty-list-parts-end-nanos 2200000}
+                             :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "partitioned"]}
+                            {:index 4 :time 4000000 :process 1 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                            {:index 5 :time 5000000 :process 1 :type :ok :f :complete-multipart :coordinator "n1"
+                             :value {:key "mp-0" :expected-sha256 "fullhash" :empty-parts-count 0 :first-part-list-count 1}}
+                            {:index 6 :time 6000000 :process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}])
+            reverse-non-mono (h/history
+                              [{:index 0 :time 0 :process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                               {:index 1 :time 2000000 :process 3 :type :ok :f :get-object :value {:key "mp-other" :found? false}}
+                               {:index 2 :time 1500000 :process :nemesis :type :info :f :start-partition :value :random-halves}
+                               {:index 3 :time 3000000 :process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                                :value {:key "mp-0" :empty-list-parts-start-nanos 1600000 :empty-list-parts-end-nanos 1900000}
+                                :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "partitioned"]}
+                               {:index 4 :time 3500000 :process :nemesis :type :info :f :stop-partition :value :network-healed}
+                               {:index 5 :time 4000000 :process 1 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                               {:index 6 :time 5000000 :process 1 :type :ok :f :complete-multipart :coordinator "n1"
+                                :value {:key "mp-0" :expected-sha256 "fullhash" :empty-parts-count 0 :first-part-list-count 1}}
+                               {:index 7 :time 6000000 :process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}])]
+        (is (true? (:valid? (checker/check chk {:topology :4x4} non-mono-hist {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4} reverse-non-mono {})))))
+
+      ;; 3. Equal-timestamp bounds (t_i == t_next == lo == hi) must retain fault snapshots
+      (let [equal-ts-hist (h/history
+                           [{:index 0 :time 1000000 :process 0 :type :invoke :f :complete-multipart :value {:key "mp-0"}}
+                            {:index 1 :time 1000000 :process :nemesis :type :info :f :start-partition :value :random-halves}
+                            {:index 2 :time 1000000 :process :nemesis :type :info :f :stop-partition :value :network-healed}
+                            {:index 3 :time 1000000 :process 0 :type :fail :f :complete-multipart :coordinator "n1" :stage :empty-list-parts
+                             :value {:key "mp-0" :empty-list-parts-start-nanos 1000000 :empty-list-parts-end-nanos 1000000}
+                             :error [:multipart-before-complete :indeterminate 503 "ServiceUnavailable" "partitioned"]}
+                            {:index 4 :time 2000000 :process 1 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "fullhash"}}
+                            {:index 5 :time 3000000 :process 1 :type :ok :f :complete-multipart :coordinator "n1"
+                             :value {:key "mp-0" :expected-sha256 "fullhash" :empty-parts-count 0 :first-part-list-count 1}}
+                            {:index 6 :time 4000000 :process 2 :type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "fullhash"}}])]
+        (is (true? (:valid? (checker/check chk {:topology :4x4} equal-ts-hist {}))))))
+
+    (testing ":minority and :minority-third kill bounds match Jepsen db-nodes on actual cluster node count"
+      (let [kill-minority {:process :nemesis :type :info :f :kill :value :minority}
+            kill-third {:process :nemesis :type :info :f :kill :value :minority-third}
+            unpaired-minority (mk-history (concat [kill-minority] (fail-503-empty :complete-multipart) ok-complete [final-get]))
+            unpaired-third (mk-history (concat [kill-third] (fail-503-empty :complete-multipart) ok-complete [final-get]))]
+        ;; :minority kills (quot N 2): 2 on 4x4 (>1), 3 on dual-3x2 (>1), 4 on 2-pool 4x4 (>1) -> quorum-loss 503 allowed
+        (doseq [test-map [{:topology :4x4}
+                          {:topology :4x4 :nodes ["n1" "n2" "n3" "n4"]}
+                          {:topology :dual-3x2}
+                          {:topology :dual-3x2 :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]}
+                          {:topology :4x4 :pools 2}
+                          {:topology :4x4 :nodes ["n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8"]}]]
+          (is (true? (:valid? (checker/check chk test-map unpaired-minority {})))
+              (str "expected :minority quorum-loss 503 permitted for " test-map)))
+        ;; :minority-third kills (quot (dec N) 3): 2 on 2-pool 4x4 (N=8, >1) -> quorum-loss 503 allowed
+        (is (true? (:valid? (checker/check chk {:topology :4x4 :pools 2} unpaired-third {}))))
+        (is (true? (:valid? (checker/check chk {:topology :4x4 :nodes ["n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8"]} unpaired-third {}))))
+        ;; :minority on 3x2 (quot 3 2 = 1 <= 1) and :minority-third on 4x4 (quot 3 3 = 1 <= 1) stay single-node -> 503 rejected
+        (is (false? (:valid? (checker/check chk {:topology :3x2} unpaired-minority {}))))
+        (is (false? (:valid? (checker/check chk {:topology :4x4} unpaired-third {}))))))))
+
+(deftest multipart-list-parts-confirmed-degradation
+  (let [chk (rcheck/multipart-checker {:require-degraded-empty-list-parts? true})
+        test {:topology :4x1 :nodes ["n1" "n2" "n3" "n4"]}
+        kill {:process :nemesis :type :info :f :kill :value :one}
+        killed (assoc kill :value {"n4" :killed})
+        start (assoc kill :f :start :value :all)
+        started (assoc start :value {"n1" :started "n2" :started "n3" :started "n4" :started})
+        inv {:process 0 :type :invoke :f :complete-multipart :value {:key "k" :expected-sha256 "x"}}
+        ok (-> inv (assoc :type :ok :coordinator "n1")
+               (update :value merge {:empty-parts-count 0 :first-part-list-count 1}))
+        final {:process 1 :type :ok :f :final-get :value {:key "k" :found? true :sha256 "x"}}
+        check (fn [ops] (checker/check chk test (mk-history (concat ops [final])) {}))]
+    (testing "only post-confirmation and pre-restart activity counts for #10678"
+      (let [outage (check [kill killed inv ok start started])]
+        (is (true? (:valid? outage)))
+        (is (= 1 (:degraded-empty-list-parts-ok outage))))
+      (doseq [ops [[(assoc kill :value ["n4"]) inv ok]
+                   [kill (assoc killed :error :failed) inv ok]
+                   [kill (assoc killed :value {"foreign" :killed}) inv ok]
+                   [kill killed inv (dissoc ok :coordinator)]
+                   [kill killed inv (update ok :value dissoc :first-part-list-count)]
+                   [kill killed start inv ok started]
+                   [kill killed start inv started
+                    (update ok :value merge {:empty-list-parts-start-nanos 3250000
+                                             :empty-list-parts-end-nanos 3750000})]
+                   [(assoc kill :f :fail-drive :value {:node "n4" :dir "/data1"})
+                    (assoc kill :f :restore-drive :value nil) inv ok]]]
+        (let [r (check ops)]
+          (is (= :unknown (:valid? r)) ops)
+          (is (zero? (:degraded-empty-list-parts-ok r)) ops))))
+    (testing "an XML decoder failure on n1 is no timeout when n4 is paused"
+      (let [bad (assoc inv :type :fail :coordinator "n1" :stage :empty-list-parts
+                       :error [:multipart-before-complete :indeterminate nil "SdkClientException"
+                               "Unable to unmarshall response"])
+            result (check [(assoc kill :f :pause :value {"n4" :paused}) inv bad
+                           (assoc kill :f :resume :value {"n4" :resumed}) inv ok])]
+        (is (false? (:valid? result)))
+        (is (= :empty-list-parts-failed (-> result :errors first :type)))))))
