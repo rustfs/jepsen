@@ -68,19 +68,27 @@
                               :timeout-ms (:request-timeout-ms test)})]
     (try (f conn) (finally (s3/close-client! conn)))))
 
-(defn- cluster-with-s3-client! [test digest]
+(defn- cluster-io! [test digest]
   (let [bucket (:bucket test)]
     (c/on-nodes
      test (:nodes test)
      (fn [t node]
-       (let [doc (c/su (admin/parse-json-body (c/exec :cat (str sys "/format.json"))))]
-         (with-s3-client! t node
-              (fn [conn]
-                {:deployment (get doc "id")
-                 :drive (get-in doc ["xl" "this"])
-                 :sets (get-in doc ["xl" "sets"])
-                 :matches? (= digest (:sha256 (s3/get-object! conn bucket marker)))
-                 :listed? (= [marker] (mapv :key (s3/list-objects! conn bucket :prefix "bootstrap/")))})))))))
+       (with-s3-client! t node
+         (fn [conn]
+           {:matches? (= digest (:sha256 (s3/get-object! conn bucket marker)))
+            :listed? (= [marker] (mapv :key (s3/list-objects! conn bucket :prefix "bootstrap/")))}))))))
+
+(defn- local-formats! [test members]
+  (let [path (str sys "/format.json")]
+    (c/on-nodes
+     test members
+     (fn [_ _]
+       (c/su
+        (when (cu/exists? path)
+          (let [doc (admin/parse-json-body (c/exec :cat path))]
+            {:deployment (get doc "id")
+             :drive (get-in doc ["xl" "this"])
+             :sets (get-in doc ["xl" "sets"])})))))))
 
 (defn- complete? [nodes snapshots]
   (let [rows (vals snapshots)
@@ -95,17 +103,20 @@
          (= ids (set (first sets))))))
 
 (defn- wait-for-members! [test digest]
-  ;; A coordinator can serve S3 requests using its peers while its own
-  ;; replacement format is still being populated.
-  (let [deadline (+ (System/nanoTime) (* 1000000000 (:ready-timeout-sec test 90)))]
-    (loop []
-      (let [result (try {:after (cluster-io! test digest)}
-                        (catch Exception e
-                          {:failure (str (class e)) :message (.getMessage e)}))]
-        (if (or (complete? (:nodes test) (:after result))
-                (>= (System/nanoTime) deadline))
-          result
-          (do (Thread/sleep 1000) (recur)))))))
+  ;; A ready endpoint may still be serving through peers while its local
+  ;; format is populated. Preserve the first GET, LIST and each present
+  ;; format, even if a later attempt would hide a mismatch.
+  (let [deadline (+ (System/nanoTime) (* 1000000000 (or (:ready-timeout-sec test) 90)))
+        io (cluster-io! test digest)]
+    (loop [pending (:nodes test) formats {} polls 1]
+      (let [rows (merge formats (local-formats! test pending))
+            missing (filterv #(nil? (get rows %)) pending)
+            result {:after (merge-with merge io rows) :format-polls polls}]
+        (cond
+          (empty? missing) result
+          (>= (System/nanoTime) deadline)
+          (assoc result :failure :local-format-timeout :missing-formats missing)
+          :else (do (Thread/sleep 1000) (recur missing rows (inc polls))))))))
 
 (defn- exercise! [{:keys [nodes bucket workload] :as test}]
   (let [fresh? (= :interrupted-first-format workload)
@@ -116,17 +127,17 @@
                       (s3/ensure-bucket! conn bucket :versioned? false)
                       (:sha256 (s3/put-object! conn bucket marker (str (random-uuid))))))
         prior (when-not fresh? (seed!))
-        before (when prior (cluster-with-s3-client! test prior))
+        before (when prior (merge-with merge (cluster-io! test prior) (local-formats! test nodes)))
         stage (c/on-nodes test members (fn [t n] (stage! t n (get plan n))))
         receipt {:stage stage :before before}]
     (try
       (let [ready (start-and-wait! test members)
             digest (or prior (seed!))]
-        (assoc receipt :ready ready :after (cluster-with-s3-client! test digest)))
+        (merge receipt {:ready ready} (wait-for-members! test digest)))
       (catch Exception e
         (assoc receipt :failure (str (class e)) :message (.getMessage e))))))
 
-(defn verdict [{:keys [nodes workload]} {:keys [stage before after ready failure]}]
+(defn verdict [{:keys [nodes workload]} {:keys [stage before after ready failure format-polls missing-formats]}]
   (let [fresh? (= :interrupted-first-format workload)
         members (if fresh? nodes [(last nodes)])
         staged? (and (= (set members) (set (keys stage)))
@@ -140,7 +151,10 @@
                                      (:deployment (get after (first nodes))))))]
     {:valid? (cond (not staged?) :unknown failure false
                    (or (nil? after) (nil? ready)) :unknown :else (boolean restored?))
-     :prepared? (boolean staged?) :failure failure :verified-endpoints (count after)}))
+     :prepared? (boolean staged?) :failure failure :format-polls format-polls
+     :missing-formats missing-formats
+     :verified-endpoints (count (filter #(and (:matches? %) (:listed? %) (:deployment %) (:drive %) (:sets %))
+                                        (vals after)))}))
 
 (defn workload [{:keys [topology pools faults]}]
   (when-not (and (= :4x1 topology) (= 1 pools) (empty? faults))
