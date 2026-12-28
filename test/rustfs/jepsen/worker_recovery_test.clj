@@ -1,6 +1,7 @@
 (ns rustfs.jepsen.worker-recovery-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.control :as c]
             [jepsen.generator.test :as gtest]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.checkpoint-retry :as retry]
@@ -16,6 +17,7 @@
 (def completed {:kind :completed})
 
 (deftest local-checkpoint-events
+  (is (= (str "\"" @#'retry/log-filter "\"") (c/escape @#'retry/log-filter)))
   (let [line "{\"event\":\"scanner_disk_bucket_state\",\"bucket\":\"jepsen\",\"state\":\"checkpoint_retry_requeued\",\"error\":\"Precondition failed\",\"pool\":0,\"set\":0,\"cycle\":4,\"attempt\":1,\"max_attempts\":3}"]
     (is (= [(assoc requeued :time nil)] (retry/events "jepsen" line)))
     (is (empty? (retry/events "jepsen-2" line)))

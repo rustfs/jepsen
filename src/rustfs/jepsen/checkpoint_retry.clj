@@ -37,14 +37,18 @@
                              :limit (some-> (get event "max_attempts") long)))))))
         (str/split-lines lines)))
 
+;; Include an explicit AWK action. Jepsen 0.3.16 leaves a bare pipe
+;; unquoted when the argument contains neither spaces nor braces.
+(def ^:private log-filter
+  "/periodic_checkpoint_save_failed|checkpoint_retry_requeued|checkpoint_retry_exhausted|scan_failed|scan_completed/ {print}")
+
 (defn read-events! [test nodes bucket]
   (c/on-nodes test nodes
     (fn [_ _]
       (c/su
         (c/exec :test :-s db/log-file)
         (events bucket
-                (c/exec :awk "/periodic_checkpoint_save_failed|checkpoint_retry_requeued|checkpoint_retry_exhausted|scan_failed|scan_completed/"
-                        db/log-file))))))
+                (c/exec :awk log-filter db/log-file))))))
 
 (defn- delta [before after]
   ;; A rotated, missing or truncated log cannot bracket the fault.
