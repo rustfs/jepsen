@@ -356,7 +356,11 @@
                             (false? (get doc "healing"))
                             (= 404 (:status r)))]
               (if done?
-                start-resp
+                (assoc start-resp
+                       :poll-status (:status r)
+                       :heal-complete? (boolean (and (map? doc) (not= "stopped" summary)
+                                                     (or (= "finished" summary)
+                                                         (false? (get doc "healing"))))))
                 (do (Thread/sleep 500)
                     (recur r))))))))))
 
