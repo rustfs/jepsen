@@ -30,6 +30,10 @@ barrier leaves the verdict inconclusive.
   the first four bytes in a 206 range response.
 * `create-bucket-compat` calls the SDK CreateBucket API for fresh names as
   in [#2079](https://github.com/rustfs/rustfs/issues/2079). It sends a
-  plain request, a LocationConstraint body and an ownership-header variant.
-  Success is 200, or 201 with a location. A 409 or 501 fails the test.
-  Each created bucket must remain visible via HeadBucket on every node.
+  plain request, a us-west-2 LocationConstraint body and an ownership-header
+  variant. The fixture serves us-east-1 and us-west-2, and the SDK uses
+  the matching region. Success is 200, or 201 with a location.
+  A separate [RustFS 1.1.0 negative control](https://github.com/rustfs/rustfs/blob/1.1.0/crates/e2e_test/src/create_bucket_region_test.rs)
+  explicitly submits us-east-1 and requires exactly 400 InvalidLocationConstraint.
+  Each created bucket must be visible via HeadBucket on every node, and
+  the rejected name must be absent. Any 409 or 501 fails the test.
