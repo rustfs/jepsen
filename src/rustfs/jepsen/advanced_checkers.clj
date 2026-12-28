@@ -19,6 +19,7 @@
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.topology :as topo]))
 
@@ -473,13 +474,10 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- quota-exceeded-op? [op]
-  (let [v (:value op)
-        code (or (when (map? v) (:code v)) (error-code-str op))
-        msg (str (when (map? v) (:message v)) " " (when (sequential? (:error op)) (last (:error op))))]
-    (boolean
-     (or (and (map? v) (true? (:quota-exceeded? v)))
-         (and (string? code) (str/includes? (str/lower-case code) "quota"))
-         (str/includes? (str/lower-case msg) "quota")))))
+  ;; "quota service unavailable" is not a definite admission decision.
+  (and (= :fail (:type op))
+       (#{400 403 413} (error-status-code op))
+       (true? (get-in op [:value :quota-exceeded?]))))
 
 (defn quota-drift-bound-bytes
   "Explicit maximum allowed `|reported - live|` drift (and cross-node spread)
@@ -512,8 +510,7 @@
                               history)
             ok-writes (filter #(= :ok (:type %)) write-ops)
             over-quota-probes (filter #(true? (get-in % [:value :over-quota-probe?])) write-ops)
-            over-quota-rejections (filter #(and (= :fail (:type %))
-                                                (true? (get-in % [:value :quota-exceeded?]))
+            over-quota-rejections (filter #(and (quota-exceeded-op? %)
                                                 (number? (get-in % [:value :limit-bytes]))
                                                 (> (get-in % [:value :write-bytes] 0)
                                                    (get-in % [:value :limit-bytes]))
@@ -609,7 +606,12 @@
                                              (number? (get-in % [:value :live-committed-bytes])))
                                        live-verifies))
             expected-eps (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
-            verified-eps (keep #(get-in % [:value :endpoint]) live-verifies)
+            expected-limit (:quota-limit-bytes test (* 16 1024 1024))
+            verified-eps (for [{:keys [value]} live-verifies
+                               :when (and (admin/quota-evidence? (:bucket test) 2 expected-limit value)
+                                          (integer? (:live-committed-bytes value))
+                                          (<= 0 (:live-committed-bytes value)))]
+                           (:endpoint value))
             all-nodes-verified? (and (seq expected-eps)
                                      (= (frequencies expected-eps) (frequencies verified-eps))
                                      (= (count expected-eps) (count (completed-ops history :qv2-final-verify)))
@@ -633,6 +635,7 @@
          :over-quota-rejections (count over-quota-rejections)
          :verified-snapshots (count live-verifies)
          :verified-endpoints (count verified-eps)
+         :missing-endpoints (set (remove (set verified-eps) expected-eps))
          :max-observed-drift-bytes max-observed-drift
          :drift-bound-bytes drift-bound
          :errors errors}))))
