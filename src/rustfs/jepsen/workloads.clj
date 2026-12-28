@@ -16,6 +16,7 @@
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.api-compat :as api]
             [rustfs.jepsen.availability :as availability]
+            [rustfs.jepsen.bootstrap-recovery :as bootstrap]
             [rustfs.jepsen.bucket-resync-scan-failure :as bucket-resync-scan-failure]
             [rustfs.jepsen.repl-delete-marker :as rdm]
             [rustfs.jepsen.checker :as rcheck]
@@ -1019,6 +1020,8 @@
    :suspended-versioning suspended/workload
    :replacement-timeout replacement-timeout/workload
    :replacement-delete-remnant replacement-timeout/workload
+   :interrupted-first-format bootstrap/workload
+   :blank-member-rebuild bootstrap/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload
