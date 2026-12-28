@@ -1,6 +1,6 @@
 (ns rustfs.jepsen.mixed-replication
-  "Source-driven deletion from a legacy cluster to a distinct candidate
-  cluster. Includes an explicit old versionId (#9670) and an independent
+  "Source-driven deletion from a 1.0.3 or candidate source to a distinct
+  candidate cluster. Includes an explicit old versionId (#9670) and an independent
   soft-delete-only rule (#5442) and a marker-disabled control."
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
@@ -136,31 +136,37 @@
          :mirror-control (put! conn bucket "mirror/later" "after null purge")})
       (finally (s3/close-client! conn)))))
 
-(defn- read! [conn bucket k id]
-  (try (let [r (s3/get-object! conn bucket k :version-id id)]
+(defn- read! [conn bucket k id local?]
+  (try (let [r (s3/get-object! conn bucket k :version-id id :replication-local? local?)]
          [(or (:version-id r) (when (= k "mirror/archive") "null")) (:sha256 r)])
        (catch Exception e
          (let [{:keys [class status]} (s3/classify-exception e)]
            (if (and (= :not-found class) (= 404 status)) :absent (throw e))))))
 
+(defn- probes [seed source?]
+  ;; A GET by the foreign mirror UUID can echo the source's null payload
+  ;; in 1.0.3. Query the UUID only on the site which assigned it.
+  (cond-> (into [[[:original] "mirror/archive" "null"]
+                 [[:soft] "soft/archive" (get-in seed [:soft :version-id])]
+                 [[:older] "wal/archive" (get-in seed [:old :version-id])]]
+                (for [k ["wal/archive" "wal/marker" "keep/marker" "soft/archive" "mirror/archive"]]
+                  [[:current k] k nil]))
+    (not source?) (conj [[:mirror] "mirror/archive" (get-in seed [:mirror :version-id])])))
+
 (defn- inventory! [test node bucket seed]
-  (let [conn (connect test node)]
+  (let [conn (connect test node)
+        source? (= :site-a (topo/node-site test node))
+        reads (fn [local?]
+                (reduce (fn [row [path k id]]
+                          (assoc-in row path (read! conn bucket k id local?)))
+                        {:mirror nil} (probes seed source?)))]
     (try
       (let [{:keys [versions delete-markers]} (s3/list-versions! conn bucket)
             listed (fn [entries] (frequencies (map (juxt :key :version-id :latest?) entries)))]
-        {:versions (listed versions)
-         :markers (listed delete-markers)
-         :current (into {} (for [k ["wal/archive" "wal/marker" "keep/marker" "soft/archive" "mirror/archive"]]
-                             [k (read! conn bucket k nil)]))
-         :original (read! conn bucket "mirror/archive" "null")
-         ;; The mirrored version was allocated by the target. A lookup for
-         ;; that foreign UUID on 1.0.3 can echo the source's null payload.
-         ;; Check each ID where it was created, plus the replicated null
-         ;; purge at the target. Both sites still require exact LIST.
-         :mirror (when (= :site-b (topo/node-site test node))
-                   (read! conn bucket "mirror/archive" (get-in seed [:mirror :version-id])))
-         :soft (read! conn bucket "soft/archive" (get-in seed [:soft :version-id]))
-         :older (read! conn bucket "wal/archive" (get-in seed [:old :version-id]))})
+        ;; Only local reads are evidence of replication. Keep the ordinary
+        ;; client view as a separate witness to possible source read-through.
+        (cond-> (assoc (reads true) :versions (listed versions) :markers (listed delete-markers))
+          source? (assoc :ordinary (reads false))))
       (finally (s3/close-client! conn)))))
 
 (defn- expected [seed deletion source?]
@@ -201,7 +207,7 @@
       (let [rows (into {} (for [n (:nodes test)]
                             [n (inventory! test n (if (source n) src dst) seed)]))]
         (if (and wait? (< (System/nanoTime) deadline)
-                 (some (fn [[n row]] (not= row (expected seed deletion (source n)))) rows))
+                 (some (fn [[n row]] (not= (dissoc row :ordinary) (expected seed deletion (source n)))) rows))
           (do (Thread/sleep 500) (recur))
           rows)))))
 
@@ -209,7 +215,7 @@
   (let [rows (observations! test source target seed nil true)
         source-nodes (set (topo/site-a-nodes test))]
     (when-not (and (= (set (:nodes test)) (set (keys rows)))
-                   (every? (fn [[n row]] (= row (expected seed nil (source-nodes n)))) rows))
+                   (every? (fn [[n row]] (= (dissoc row :ordinary) (expected seed nil (source-nodes n)))) rows))
       (throw (ex-info "A version failed to arrive before deletion" {:rows rows})))
     rows))
 
@@ -264,18 +270,52 @@
   (teardown! [_ _])
   (close! [_ _]))
 
+(defn- binary-pair? [{:keys [source-sha256 candidate-sha256 replication-same-binary]}]
+  (and (seq source-sha256) (seq candidate-sha256)
+       (= (boolean replication-same-binary) (= source-sha256 candidate-sha256))))
+
 (defn- correct-binaries? [test binaries]
   (let [source (set (topo/site-a-nodes test))]
-    (and (seq (:source-sha256 test)) (seq (:candidate-sha256 test))
-         (not= (:source-sha256 test) (:candidate-sha256 test))
+    (and (binary-pair? test)
          (= (set (:nodes test)) (set (keys binaries)))
          (every? (fn [[n {:keys [sha256 version process]}]]
                    (and (pos-int? (:pid process)) (seq (:start-ticks process))
-                        (if (source n)
+                        (if (and (source n) (not (:replication-same-binary test)))
                           (and (= sha256 (:source-sha256 test))
                                (re-find #"(?<![0-9.])1\.0\.3(?![0-9.])" (str version)))
                           (= sha256 (:candidate-sha256 test)))))
                  binaries))))
+
+(defn- target-confirmed? [rows target path k id value]
+  ;; Match the *same* version and payload via direct GET and LIST at every
+  ;; destination endpoint, with IsLatest required for an unversioned GET.
+  (and (vector? value) (= 2 (count value)) (every? seq value)
+       (or (nil? id) (= id (first value)))
+       (every? (fn [n]
+                 (let [row (get rows n)]
+                   (and (= value (get-in row path))
+                        (some #(= 1 (get-in row [:versions [k (first value) %]]))
+                              (if id [true false] [true])))))
+               target)))
+
+(defn- readback [test rows target phase node want [path k id]]
+  (let [row (get rows node)
+        local (get-in row path)
+        ordinary (get-in (:ordinary row) path)
+        marker? (and (nil? id) (some (fn [[[key _ latest?] _]] (and latest? (= k key))) (:markers row)))
+        event {:phase phase :node node :key k :version-id id :local local :ordinary ordinary}]
+    (cond
+      (nil? ordinary) (assoc event :type :missing-ordinary-read)
+      ;; Local violations are reported once, with the full inventory diff.
+      (or (= local ordinary) (not= local (get-in want path))) nil
+      (and (= :absent local)
+           (target-confirmed? rows target path k id ordinary))
+      ;; 1.0.3 can proxy through an existing marker. Current RustFS gives
+      ;; the local deletion authority over a remote current version.
+      (assoc event :marker? (boolean marker?)
+             :type (if (and marker? (:replication-same-binary test))
+                     :source-marker-bypassed :proxy-readback))
+      :else (assoc event :type :readback-mismatch))))
 
 (defn replication-checker []
   (reify checker/Checker
@@ -314,38 +354,49 @@
                            (not= (get-in seed [:soft :version-id]) (:soft-marker seed))
                            (= [(get-in seed [:soft :version-id]) (:soft-marker seed)] (:removed-soft deletion))
                            (seq (:on-marker deletion)) (seq (:off-marker deletion)))
+            checks (when complete?
+                     (for [[phase observations] (map vector [:baseline :before :recovered :final] rows)
+                           [n row] observations
+                           :let [want (expected (if (= :baseline phase) (dissoc seed :soft-marker) seed)
+                                                (when (#{:recovered :final} phase) deletion) (source n))]]
+                       [phase observations n (dissoc row :ordinary) want]))
+            readbacks (for [[phase observations n _ want] checks
+                            :when (source n)
+                            probe (probes seed true)
+                            :let [event (readback test observations target phase n want probe)]
+                            :when event]
+                        event)
+            missing (filterv #(= :missing-ordinary-read (:type %)) readbacks)
             errors (concat
                     (for [op ops :when (not= :nemesis (:process op)) :when (not= :ok (:type op))]
                       {:type :operation-failed :f (:f op)})
-                    (when complete?
-                      (for [[phase observations] (map vector [:baseline :before :recovered :final] rows)
-                            [n row] observations
-                            :let [want (expected (if (= :baseline phase) (dissoc seed :soft-marker) seed)
-                                                 (when (#{:recovered :final} phase) deletion) (source n))]
-                            :when (not= row want)]
-                        {:type :replication-mismatch :phase phase :node n
-                         :site (if (source n) :source :target)
-                         ;; A source GET may read through to the remote. Keep
-                         ;; its failure separate from local version inventory.
-                         :differences
-                         (into {}
-                               (for [k (set (concat (keys want) (keys row)))
-                                     :let [a (get want k ::missing)
-                                           b (get row k ::missing)]
-                                     :when (not= a b)]
-                                 [k {:expected a :observed b}]))})))]
-        {:valid? (cond (seq errors) false complete? true :else :unknown)
+                    (for [[phase _ n row want] checks :when (not= row want)]
+                      {:type :replication-mismatch :phase phase :node n
+                       :site (if (source n) :source :target)
+                       :differences
+                       (into {}
+                             (for [k (set (concat (keys want) (keys row)))
+                                   :let [a (get want k ::missing)
+                                         b (get row k ::missing)]
+                                   :when (not= a b)]
+                               [k {:expected a :observed b}]))})
+                    (filter #(#{:readback-mismatch :source-marker-bypassed} (:type %)) readbacks))]
+        {:valid? (cond (seq errors) false (and complete? (empty? missing)) true :else :unknown)
+         :comparison (if (:replication-same-binary test) :candidate-to-candidate :legacy-to-candidate)
+         :proxy-readbacks (filterv #(= :proxy-readback (:type %)) readbacks)
+         :missing-readbacks missing
          :errors (vec errors)}))))
 
 (defn workload [{:keys [topology nodes pools faults upgrade-from-binary local-binary
-                         source-sha256 candidate-sha256] :as opts}]
+                         replication-same-binary] :as opts}]
   (when-not (and (= :dual-3x2 topology) (= 1 pools) (= #{:kill} faults)
                  (= 6 (count nodes) (count (set nodes)))
                  (= 3 (count (topo/site-a-nodes opts)) (count (topo/site-b-nodes opts)))
                  (= (set nodes) (set (concat (topo/site-a-nodes opts) (topo/site-b-nodes opts))))
-                 (seq upgrade-from-binary) (seq local-binary) (seq source-sha256) (seq candidate-sha256)
-                 (not= source-sha256 candidate-sha256))
-    (throw (ex-info "Requires --topology dual-3x2 --faults kill, a 1.0.3 source binary and pinned target" {})))
+                 (seq local-binary) (binary-pair? opts)
+                 (if replication-same-binary (nil? upgrade-from-binary) (seq upgrade-from-binary)))
+    (throw (ex-info (str "Requires --topology dual-3x2 --faults kill, pinned candidate and either "
+                         "--upgrade-from-binary <1.0.3> or --replication-same-binary") {})))
   (let [bucket (str "wal-" (random-uuid))
         victim (last (topo/site-b-nodes {:topology topology :nodes nodes}))
         one (fn [f] (gen/clients (gen/once {:f f})))

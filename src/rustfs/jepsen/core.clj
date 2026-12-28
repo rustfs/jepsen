@@ -256,8 +256,11 @@
    [nil "--expansion-smoke" "Permit directory-only drives and label the expansion evidence smoke."
     :default false]
 
-   [nil "--upgrade-from-binary PATH" "Second Linux binary for rolling upgrades or rollback. Mixed-version replication requires the 1.0.3 source here and --candidate-sha256 for the target."
+   [nil "--upgrade-from-binary PATH" "Second Linux binary for rolling upgrades or rollback, or 1.0.3 source for mixed-version replication."
     :default nil]
+
+   [nil "--replication-same-binary" "Control for mixed-version replication. Run the pinned candidate at both sites."
+    :default false]
 
    [nil "--slow-lock-delay-ms MS" "Target latency in milliseconds for :slow-lock-peer selective S3/RPC netem delay."
     :default 3500
@@ -368,6 +371,8 @@
   (let [expansion? (= :expansion-gate (:workload opts))
         opts (cond
                expansion? (expansion-options opts)
+               (and (= :mixed-version-replication (:workload opts)) (:replication-same-binary opts))
+               (assoc opts :source-sha256 (:candidate-sha256 opts))
                (and (= :mixed-version-replication (:workload opts)) (:upgrade-from-binary opts))
                (assoc opts :source-sha256 (file-sha256 (:upgrade-from-binary opts)))
                :else opts)

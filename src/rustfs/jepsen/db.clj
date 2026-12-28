@@ -441,6 +441,7 @@
 (defn release-for-node [test node]
   (cond
     (and (= :mixed-version-replication (:workload test))
+         (not (:replication-same-binary test))
          (= :site-a (topo/node-site test node)))
     (assoc test :local-binary (:upgrade-from-binary test) :candidate-sha256 (:source-sha256 test))
 
