@@ -4,6 +4,7 @@
             [jepsen.generator.test :as gt]
             [rustfs.jepsen.db :as db]
             [rustfs.jepsen.mixed-replication :as mixed]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
 
 (def nodes ["a1" "a2" "a3" "b1" "b2" "b3"])
@@ -104,3 +105,18 @@
     (is (= (mapv :f complete) (mapv :f scheduled)))
     (is (= [["b3"] ["b3"]] (mapv :value (filter #(#{:kill :start} (:f %)) scheduled))))
     (is (= [:kill :start :wait-cluster-ready] (mapv :f (filter #(= :nemesis (:process %)) scheduled))))))
+
+(deftest source-and-target-version-lookups
+  (let [requests (atom [])]
+    (with-redefs-fn {#'mixed/connect (fn [_ node] node)
+                     #'s3/close-client! (constantly nil)
+                     #'s3/list-versions! (constantly {:versions [] :delete-markers []})
+                     #'mixed/read! (fn [node _ k id] (swap! requests conj [node k id]) :absent)}
+      (fn []
+        (doseq [node nodes] (#'mixed/inventory! opts node "bucket" seed))
+        (let [seen (set @requests)]
+          (doseq [node nodes]
+            (is (contains? seen [node "mirror/archive" "null"]))
+            (is (contains? seen [node "mirror/archive" nil]))
+            (is (contains? seen [node "wal/archive" "old"]))
+            (is (= (.startsWith node "b") (contains? seen [node "mirror/archive" "uuid"])))))))))

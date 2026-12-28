@@ -153,7 +153,12 @@
          :current (into {} (for [k ["wal/archive" "wal/marker" "keep/marker" "soft/archive" "mirror/archive"]]
                              [k (read! conn bucket k nil)]))
          :original (read! conn bucket "mirror/archive" "null")
-         :mirror (read! conn bucket "mirror/archive" (get-in seed [:mirror :version-id]))
+         ;; The mirrored version was allocated by the target. A lookup for
+         ;; that foreign UUID on 1.0.3 can echo the source's null payload.
+         ;; Check each ID where it was created, plus the replicated null
+         ;; purge at the target. Both sites still require exact LIST.
+         :mirror (when (= :site-b (topo/node-site test node))
+                   (read! conn bucket "mirror/archive" (get-in seed [:mirror :version-id])))
          :soft (read! conn bucket "soft/archive" (get-in seed [:soft :version-id]))
          :older (read! conn bucket "wal/archive" (get-in seed [:old :version-id]))})
       (finally (s3/close-client! conn)))))
@@ -179,7 +184,7 @@
                  deletion (conj ["wal/marker" on-marker true])
                  (and deletion source?) (conj ["keep/marker" off-marker true])))
      :original (if (and source? (nil? deletion)) (object original) :absent)
-     :mirror (if source? :absent (object mirror))
+     :mirror (when-not source? (object mirror))
      :soft (if keep-soft? (object soft) :absent)
      :current {"mirror/archive" (if mirror-current (object mirror-current) :absent)
                "soft/archive" (if soft-marker :absent (object soft))
@@ -251,7 +256,9 @@
                        :mixed-converged (when deleted (observations! test source target seed deleted true))
                        :mixed-final (when deleted {:binaries (running-binaries! test)
                                                    :rows (observations! test source target seed deleted false)}))]
-          (assoc op :type :ok :value result))
+          (if (some? result)
+            (assoc op :type :ok :value result)
+            (assoc op :type :fail :error [:prerequisite-missing f])))
         (catch Exception e
           (assoc op :type :fail :error [:replication-operation-failed f (select-keys (ex-data e) [:status :rows])])))))
   (teardown! [_ _])

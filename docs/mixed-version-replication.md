@@ -35,5 +35,8 @@ cannot produce a pass.
 The `wal/` and `mirror/` sequences follow [RustFS #9670](https://github.com/rustfs/rustfs/issues/9670).
 They distinguish server-replicated IDs from the client-seeded versions in the
 reporter’s follow-up. The multi-node test does not recreate the report's single-node NFS volumes or ingress.
+The source is queried by its own `null` version. The target is queried by both
+`null` and the UUID it assigned. An unrelated GET on 1.0.3 using a foreign UUID
+can echo the unversioned object even though the source LIST only shows `null`.
 The `soft/` sequence follows [RustFS #5442](https://github.com/rustfs/rustfs/issues/5442).
 The `keep/` sequence is an independent control.
