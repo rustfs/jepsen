@@ -7,6 +7,8 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as ctl]
+            [rustfs.jepsen.nemesis :as rnem]
             [jepsen.generator :as gen]
             [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
@@ -14,6 +16,7 @@
             [rustfs.jepsen.advanced-checkers :as ac]
             [rustfs.jepsen.advanced-workloads :as aw]
             [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.metrics :as metrics]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
@@ -161,38 +164,62 @@
 
 (deftest cross-pool-lock-and-dual-commit-checker-test
   (let [chk (ac/cross-pool-lock-and-dual-commit-checker)
-        base [{:process 0 :type :ok :f :xpool-put :value {:key "k1" :version-id "v1" :sha256 "s1"}}
-              {:process 1 :type :ok :f :xpool-ifmatch-mpu :value {:key "hot" :version-id "v2"}}
-              {:process 2 :type :ok :f :xpool-worm-rebalance-probe :value {:key "w0" :worm-delete-succeeded? false}}
-              {:process 0 :type :ok :f :xpool-final-verify
-               :value {:endpoint "http://n1:9000"
-                       :top-locks-checked? true
-                       :leaked-locks []
-                       :dual-pool-versions []
-                       :listed-versions [{:key "k1" :version-id "v1"} {:key "hot" :version-id "v2"}]
-                       :worm-checks [{:key "w0" :found? true :sha-ok? true}]}}
-              {:process 1 :type :ok :f :xpool-final-verify
-               :value {:endpoint "http://n4:9000"
-                       :top-locks-checked? true
-                       :leaked-locks []
-                       :dual-pool-versions []
-                       :listed-versions [{:key "k1" :version-id "v1"} {:key "hot" :version-id "v2"}]
-                       :worm-checks [{:key "w0" :found? true :sha-ok? true}]}}]]
-    (testing "PASS with 0 orphan locks, unique versions across pools, and intact WORM"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when top/locks was not checked or no writes occurred"
-      (let [no-locks-check (mapv #(if (= :xpool-final-verify (:f %))
-                                    (assoc-in % [:value :top-locks-checked?] false) %)
-                                 base)]
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-locks-check) {}))))
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history (drop 3 base)) {}))))))
-    (testing "FAIL on orphan WRITE locks, duplicate (key, version-id) across pools, or WORM breach"
-      (let [orphan (assoc-in base [3 :value :leaked-locks] [{"resource" "jepsen-xpool/k1" "type" "WRITE"}])
-            dup (assoc-in base [3 :value :listed-versions] [{:key "k1" :version-id "v1"} {:key "k1" :version-id "v1"}])
-            worm-breach (assoc-in base [2 :value :worm-delete-succeeded?] true)]
-        (is (= :orphan-cross-pool-locks (-> (checker/check chk nil (mk-history orphan) {}) :errors first :type)))
-        (is (= :duplicate-version-across-pools (-> (checker/check chk nil (mk-history dup) {}) :errors first :type)))
-        (is (= :xpool-worm-unauthorized-delete (-> (checker/check chk nil (mk-history worm-breach) {}) :errors first :type)))))))
+        nodes (mapv #(str "n" %) (range 1 7))
+        test {:topology :3x2 :pools 2 :nodes nodes :s3-port 9900}
+        op (fn [f v] {:process 0 :type :ok :f f :value v})
+        writes [(op :xpool-put {:key "k" :version-id "v1"})
+                (op :xpool-ifmatch-mpu {:key "hot" :version-id "v2"})
+                (op :xpool-get {:key "k" :found? true})
+                (op :xpool-worm-rebalance-probe {:worm-delete-succeeded? false :reject-status 403})]
+        finals (mapv (fn [n]
+                       (op :xpool-final-verify
+                           {:endpoint (topo/endpoint-url n 9900) :pool-count 2
+                            :placed-versions (if (#{"n1" "n2" "n3"} n) [["k" "v1"]] [["hot" "v2"]])
+                            :listed-versions [{:key "k" :version-id "v1"} {:key "hot" :version-id "v2"}]
+                            :worm-checks [{:key "w" :found? true :sha-ok? true}]})) nodes)
+        locks (mapv #(op :xpool-lock-verify {:endpoint (topo/endpoint-url % 9900)
+                                             :top-locks-checked? true :leaked-locks []}) nodes)
+        run #(checker/check chk test (mk-history (concat writes % locks)) {})
+        check #(checker/check chk test (mk-history %) {})]
+    (is (true? (:valid? (run finals))))
+    (doseq [fs [(pop finals) (assoc finals 5 (first finals)) (assoc-in finals [0 :type] :fail)
+                (update-in finals [1 :value] dissoc :listed-versions)
+                (update-in finals [0 :value] dissoc :placed-versions)
+                (mapv #(assoc-in % [:value :placed-versions] []) finals)
+                (mapv #(assoc-in % [:value :pool-count] 1) finals)]]
+      (is (= :unknown (:valid? (run fs))) (pr-str fs)))
+    (is (= :unknown (:valid? (check (concat writes finals (pop locks))))))
+    (is (= :unknown (:valid? (check (concat (assoc-in writes [2 :value :found?] false) finals locks)))))
+    (is (= :unknown (:valid? (check (concat finals locks)))))
+    (is (= :xpool-worm-unauthorized-delete
+           (-> (check (assoc-in writes [3 :value :worm-delete-succeeded?] true)) :errors first :type)))
+    (is (= :orphan-cross-pool-locks
+           (-> (check (assoc-in locks [0 :value :leaked-locks] [{"type" "READ"}])) :errors first :type)))
+    (is (= :xpool-acknowledged-version-lost
+           (-> (run (mapv #(assoc-in % [:value :listed-versions] []) finals)) :errors first :type)))
+    (is (false? (:valid? (run (assoc-in finals [0 :value :listed-versions] [])))))
+    (is (= :duplicate-version-across-pools
+           (-> (run (update-in finals [0 :value :listed-versions] conj {:key "k" :version-id "v1"}))
+               :errors first :type)))
+    (is (= :duplicate-version-across-pools
+           (-> (run (update-in finals [5 :value :placed-versions] conj ["k" "v1"])) :errors first :type)))))
+
+(deftest cross-pool-remaining-ttl-is-not-the-original-lease
+  (let [row {"resource" "fixture/k" "owner" "n6" "since" "t0" "type" "READ"
+             "elapsed_secs" 22 "ttl_secs" 7}
+        run (fn [first-row after]
+              (let [polls (atom [(when first-row [first-row]) after])
+                    sleeps (atom [])
+                    get! #(let [rows (first @polls)]
+                            (swap! polls next)
+                            {:status 200 :body (metrics/->json rows)})]
+                [(aw/verify-cross-pool-locks! get! #{"fixture"} #(swap! sleeps conj %)) @sleeps]))]
+    (is (= [{:top-locks-checked? true :wait-ms 9250 :leaked-locks []} [9250]] (run row [])))
+    (is (empty? (:leaked-locks (first (run (assoc row "ttl_secs" 0) [])))))
+    (is (seq (:leaked-locks (first (run row [(assoc row "ttl_secs" 0)])))))
+    (is (empty? (:leaked-locks (first (run row [(assoc row "ttl_secs" 0 "owner" "new")])))))
+    (is (false? (:top-locks-checked? (first (run row nil)))))
+    (is (false? (:top-locks-checked? (first (run (dissoc row "ttl_secs") [])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. :ec1-rejoin-and-double-fault
@@ -227,33 +254,54 @@
 ;; 4. :donor-shard-provenance
 ;; ---------------------------------------------------------------------------
 
-(deftest donor-shard-provenance-checker-test
-  (let [chk (ac/donor-shard-provenance-checker)
-        base [{:process 0 :type :ok :f :seed-target-donor-pair
-               :value {:target-key "target-0" :target-sha256 "t-sha"
-                       :donor-key "donor-0" :donor-sha256 "d-sha" :size 262144}}
-              {:process :nemesis :type :info :f :swap-donor-shard :value {:node "n1" :swapped? true}}
-              {:process 1 :type :ok :f :provenance-get
-               :value {:key "target-0" :status 200 :found? true :sha256 "t-sha"
-                       :matches-target? true :matches-donor? false}}
-              {:process 0 :type :ok :f :provenance-deep-heal
-               :value {:swap-observed? true :marked-verified-healthy-unrepaired? false
-                       :donor-bytes-returned? false :repaired-or-rejected? true}}]]
-    (testing "PASS when swapped shard is repaired/rejected and never serves donor bytes"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when no swap was observed or no deep heal ran"
-      (let [no-swap (-> (vec (remove #(= :swap-donor-shard (:f %)) base))
-                        (assoc-in [2 :value :swap-observed?] false))
-            no-heal (pop base)]
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-swap) {}))))
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-heal) {}))))))
-    (testing "FAIL when GetObject returns HTTP 200 with donor SHA-256 or deep heal falsely marks verified_healthy"
-      (let [donor-200 (assoc-in base [2 :value] {:key "target-0" :status 200 :found? true
-                                                 :sha256 "d-sha" :matches-donor? true})
-            false-healthy (assoc-in base [3 :value :marked-verified-healthy-unrepaired?] true)]
-        (is (= :donor-shard-bytes-served-as-200 (-> (checker/check chk nil (mk-history donor-200) {}) :errors first :type)))
-        (is (= :deep-heal-false-verified-healthy-on-swapped-shard
-               (-> (checker/check chk nil (mk-history false-healthy) {}) :errors first :type)))))))
+(deftest donor-shard-provenance-client-physical-disk-check-test
+  (let [opts {:nodes ["n1" "n2" "n3"] :bucket "prov-bkt" :s3-port 9000 :topology :3x1}
+        wl (aw/donor-shard-provenance-workload opts)
+        c (assoc (:client wl) :conn :c :http :h :endpoint "http://n1:9000")
+        chk (:checker wl)
+        seed-op {:process 0 :type :ok :f :seed-target-donor-pair
+                 :value {:target-key "target-0" :target-sha256 "t-obj-sha"
+                         :donor-key "donor-0" :donor-sha256 "d-obj-sha" :size 262144}}
+        get-op {:process 1 :type :ok :f :provenance-get
+                :value {:key "target-0" :status 200 :found? true :sha256 "t-obj-sha"}}
+        check (fn [ops] (checker/check chk opts (mk-history ops) {}))
+        run (fn [digest summary]
+              (with-redefs [rnem/inject-donor-shard-swap!
+                            (constantly {:node "n1" :drive-idx 1 :bucket "prov-bkt"
+                                         :target-part "/drive/target-0/part.1"
+                                         :donor-part "/drive/donor-0/part.1"
+                                         :backup-part "/backup/part.1"
+                                         :target-shard-sha256 "orig" :donor-shard-sha256 "donor"
+                                         :swapped? true})
+                            admin/trigger-bucket-heal! (constantly {:status 200 :body (str "{\"summary\":\"" summary "\"}")})
+                            s3/get-object! (constantly {:sha256 "t-obj-sha" :bytes (.getBytes "ok")})
+                            ctl/on-nodes (fn [_ [node] _] {node (str digest "|orig|donor\n")})]
+                (let [heal-op (client/invoke! c opts {:process 0 :type :invoke :f :provenance-deep-heal})]
+                  (into [seed-op get-op heal-op]
+                        (map #(client/invoke! (assoc c :endpoint (topo/endpoint-url % 9000))
+                                              opts {:process 1 :type :invoke :f :provenance-final-get})
+                             (:nodes opts))))))]
+    (swap! (:state c) assoc-in [:pairs "target-0"] (:value seed-op))
+    (let [ok (run "orig" "healed")
+          failed (check (run "donor" "verified_healthy"))]
+      (is (true? (:valid? (check ok))) (pr-str (check ok)))
+      (is (false? (:valid? failed)))
+      (is (= #{:swapped-shard-still-contains-donor-bytes :deep-heal-false-verified-healthy-on-swapped-shard}
+             (set (map :type (:errors failed)))))
+      (doseq [ops [(pop ok) (assoc ok 5 (nth ok 4))
+                   (run nil "healed") (run "donor" "running")
+                   (assoc-in ok [2 :value :during] {:status 0})
+                   (assoc-in ok [2 :value :swap-details :donor-shard-sha256] "orig")
+                   (assoc-in ok [2 :value :physical-shard-check :node] "n2")
+                   (assoc-in ok [2 :value :heal-status] 503)
+                   (assoc-in ok [4 :type] :fail)
+                   (update-in ok [4 :value] dissoc :sha256)]]
+        (is (= :unknown (:valid? (check ops))) (pr-str (check ops))))
+      (doseq [ops [(run "other" "healed") (assoc-in ok [1 :value :sha256] "d-obj-sha")
+                   (assoc-in ok [2 :value :during :sha256] "d-obj-sha")
+                   (assoc-in ok [3 :value :found?] false)
+                   (assoc-in ok [4 :value :sha256] "wrong")]]
+        (is (false? (:valid? (check ops))) (pr-str (check ops)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. :quota-v2-sharded-chaos
