@@ -58,6 +58,8 @@ The proposed `accountinfo?view=snapshot` bucket field `observed_usage` carries `
 
 Run `lein test rustfs.jepsen.scanner-hot-observation-test` without a cluster for the generator, wire decoding and mutation tests. They replay an accepted history, inject individual regressions while keeping the final result healthy, and separately invalidate the final certificate and inventory.
 
+Run `JEPSEN_CODEC_BINARY=/path/to/rustfs lein test rustfs.jepsen.codec-read-test` for [rustfs/rustfs#11037](https://github.com/rustfs/rustfs/pull/11037). Each rollout starts a disposable local four-drive server and checks single-part and multipart GET histories against the linearizable register. The original bytes must survive healthy and recovered reads. A failed read must preserve the expected prefix, and a later correct response cannot hide an earlier successful read of stale data. Without the binary the checker runs on synthetic histories only.
+
 ## Nemesis Fault Matrix
 
 Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):
