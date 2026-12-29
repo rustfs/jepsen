@@ -41,7 +41,9 @@
                 (bump 240) (probe :control-peak)
                 (bump -240) (probe :control-restored)
                 (bump 360) (probe :peak)
-                (bump -360) (probe :restored))))
+                (bump -360) (probe :restored)
+                (bump 720) (probe :second-peak)
+                (bump -720) (probe :second-restored))))
 
 (defn- offsets-match? [nodes offsets seconds]
   (and (= (set nodes) (set (keys offsets)))
@@ -56,19 +58,24 @@
         bumps (filter #(= :bump-clock (:f %)) events)
         probes (remove #(= :bump-clock (-> % first :f)) groups)
         complete? (and (= [:baseline :bump-clock :control-peak :bump-clock :control-restored
-                           :bump-clock :peak :bump-clock :restored] phases)
-                       (= 4 (count bumps))
+                           :bump-clock :peak :bump-clock :restored
+                           :bump-clock :second-peak :bump-clock :second-restored] phases)
+                       (= 6 (count bumps))
                        (every? true? (map #(offsets-match? nodes (:clock-offsets %1) %2)
-                                          bumps [240 0 360 0])))
+                                          bumps [240 0 360 0 720 0])))
         failed (for [group probes
                      :when (or (not-every? #(= :ok (:type %)) group)
                                (not= (frequencies nodes) (frequencies (map :value group))))]
                  (:f (first group)))
-        elapsed (when complete? (- (:time (last events)) (:time (last bumps))))]
-    {:valid? (and complete? (empty? failed) (<= 0 elapsed 30000000000))
+        elapsed (when complete?
+                  (mapv #(- (:time (last %2)) (:time %1))
+                        (take-nth 2 (rest bumps))
+                        (take-nth 2 (drop 2 probes))))]
+    {:valid? (and complete? (empty? failed) (every? #(<= 0 % 30000000000) elapsed))
      :clock-sequence-confirmed? complete?
      :failed-phases (vec failed)
-     :recovery-ns elapsed}))
+     :recovery-ns (last elapsed)
+     :all-recovery-ns elapsed}))
 
 (defn workload [{:keys [nodes topology pools faults concurrency]}]
   (when-not (and (= :4x1 topology) (= 1 pools) (= 4 (count (set nodes)))

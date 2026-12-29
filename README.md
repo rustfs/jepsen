@@ -44,7 +44,7 @@ Run `--workload bucket-resync-scan-failure --topology dual-3x2 --pools 1 --fault
 
 For [RustFS #11014](https://github.com/rustfs/rustfs/issues/11014), use four independent disposable Linux VMs with clock adjustment enabled, working NTP access for Jepsen cleanup and a separate controller. Never use shared-kernel containers. Run `lein run test --workload rpc-clock-recovery --topology 4x1 --pools 1 --faults clock --concurrency 4` with the usual SSH and binary options.
 
-The workload advances every VM by 240 seconds, restores it, then repeats at 360 seconds. It checks the actual offset on every node and immediately exercises fresh PUT/GET and peer-written baseline reads at each step. All four endpoints must succeed within 30 seconds of the final correction, before the old 60-second lockout would clear. Run `lein test rustfs.jepsen.rpc-clock-recovery-test` for the offline generator, checker and client tests.
+The workload advances every VM by 240 seconds, restores it, then repeats at 360 and 720 seconds. It checks the actual offset on every node and immediately exercises fresh PUT/GET and peer-written baseline reads at each step. All four endpoints must succeed within 30 seconds of each correction, before the old 60-second lockout would clear. Run `lein test rustfs.jepsen.rpc-clock-recovery-test` for the offline generator, checker and client tests.
 
 ### Scanner observations across a leader restart
 

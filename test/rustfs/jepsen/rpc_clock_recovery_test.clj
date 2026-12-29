@@ -30,6 +30,8 @@
     (testing "A failed first post-correction request must not be hidden by healthy peers"
       (is (false? (valid? (map #(if (and (= :restored (:f %)) (= "n1" (:value %)))
                                   (assoc % :type :fail :error {:status 503}) %) events)))))
+    (testing "Later success cannot hide a slow intermediate recovery"
+      (is (false? (valid? (map #(if (= :restored (:f %)) (update % :time + 60000000000) %) events)))))
     (testing "Reject a missing, uncorrected or delayed endpoint"
       (is (false? (valid? (butlast events))))
       (is (false? (valid? (map #(if (:clock-offsets %)
