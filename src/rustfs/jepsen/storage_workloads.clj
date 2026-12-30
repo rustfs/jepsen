@@ -902,6 +902,7 @@
         (let [resp (admin/admin-request! {:http http
                                           :endpoint endpoint
                                           :path (:scanner-status admin/paths)
+                                          :observation-route (admin/observation-route test)
                                           :access-key (:access-key test)
                                           :secret-key (:secret-key test)
                                           :timeout-ms (:request-timeout-ms test 5000)})
@@ -929,6 +930,7 @@
                           (admin/admin-request! {:http http
                                                  :endpoint endpoint
                                                  :path (:scanner-status admin/paths)
+                                                 :observation-route (admin/observation-route test)
                                                  :access-key (:access-key test)
                                                  :secret-key (:secret-key test)
                                                  :timeout-ms 5000})
@@ -949,6 +951,7 @@
                                    (admin/admin-request! {:http http
                                                           :endpoint (topo/endpoint-url n (:s3-port test 9000))
                                                           :path (:scanner-status admin/paths)
+                                                          :observation-route (admin/observation-route test)
                                                           :access-key (:access-key test)
                                                           :secret-key (:secret-key test)
                                                           :timeout-ms 4000})))

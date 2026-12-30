@@ -153,12 +153,12 @@
   (testing "admin-request! attaches deterministic AWS4-HMAC-SHA256 Authorization, x-amz-date, and content hash"
     (let [fixed-instant (Instant/parse "2026-11-28T04:00:00Z")
           sig1 (admin/sign-sigv4-headers {:method "GET"
-                                          :uri "http://127.0.0.1:9000/rustfs/admin/v3/scanner/status?bucket=test"
+                                          :uri "http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL"
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"
                                           :instant fixed-instant})
           sig2 (admin/sign-sigv4-headers {:method "GET"
-                                          :uri "http://127.0.0.1:9000/rustfs/admin/v3/scanner/status?bucket=test"
+                                          :uri "http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL"
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"
                                           :instant fixed-instant})]
@@ -177,8 +177,9 @@
       (try
         (let [http (admin/make-http-client 2000)
               resp (admin/admin-request! {:http http
-                                          :endpoint (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
-                                          :path "/rustfs/admin/v3/scanner/status"
+                                          :endpoint "http://127.0.0.1:1"
+                                          :admin-endpoint (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+                                          :path (:scanner-status admin/paths)
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"})]
           (is (= 200 (:status resp)))
@@ -621,7 +622,8 @@
       (let [http (admin/make-http-client 2000)
             endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))]
         (try
-          (let [resp1 (admin/scanner-status! {:http http :endpoint endpoint
+          (let [resp1 (admin/scanner-status! {:http http :endpoint "http://127.0.0.1:1"
+                                              :admin-endpoint endpoint
                                               :access-key "test-access-key"
                                               :secret-key "test-secret-key"
                                               :timeout-ms 2000})
@@ -632,7 +634,8 @@
             (is (= 2 (:dropped-bucket-not-found parsed1))))
           (reset! payload-atom
                   "{\"enabled\":true,\"delete_recovery_status\":{\"pending_keys\":[\"bug22-bkt/bug22-k-0\"],\"failed\":4}}")
-          (let [resp2 (admin/scanner-status! {:http http :endpoint endpoint
+          (let [resp2 (admin/scanner-status! {:http http :endpoint "http://127.0.0.1:1"
+                                              :admin-endpoint endpoint
                                               :access-key "test-access-key"
                                               :secret-key "test-secret-key"
                                               :timeout-ms 2000})
@@ -868,3 +871,30 @@
       (is (= [["false"] nil]
              (mapv #(get-in % [:headers "x-minio-source-proxy-request"]) @requests)))
       (is (every? #(str/includes? (:query %) "versionId=v1") @requests)))))
+
+(deftest dedicated-management-origin-test
+  (let [s3 "http://n1:9000"
+        current {:local-binary "candidate" :version "1.0.7"}
+        nodes (atom #{"n1"})
+        mixed (assoc current :historical-admin-nodes nodes)
+        target (fn [test path]
+                 (#'admin/request-target s3 nil path (admin/observation-route test)))
+        scanner (:scanner-status admin/paths)]
+    (doseq [k [:scanner-status :account-info :data-usage :storage-info :cluster :delete-recovery]]
+      (let [path (k admin/paths)]
+        (is (= ["http://n1:9001" path] (target current path)))))
+    (doseq [path ["/" "/iceberg/v1/config" "/rustfs/admin/v3/info"]]
+      (is (= [s3 path] (target current path)))
+      (is (= [s3 path] (#'admin/request-target s3 "http://n1:19001" path nil))))
+    (is (= [s3 "/rustfs/admin/v3/scanner/status"] (target {:version "1.0.7"} scanner)))
+    (is (= [s3 "/rustfs/admin/v3/info"] (target mixed (:cluster admin/paths))))
+    (reset! nodes #{})
+    (is (= ["http://n1:9001" scanner] (target mixed scanner)))
+    (is (= ["http://n1:19001" scanner]
+           (target (assoc current :rustfs-env {:RUSTFS_CONSOLE_ADDRESS "0.0.0.0:19001"}) scanner)))
+    (is (= ["https://[::1]:19001" scanner]
+           (#'admin/request-target "https://[::1]:19000/" nil scanner nil)))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (target (assoc current :rustfs-env {:RUSTFS_CONSOLE_ADDRESS ":9000"}) scanner)))
+    (is (thrown? clojure.lang.ExceptionInfo (admin/management-port 65535)))
+    (is (thrown? clojure.lang.ExceptionInfo (#'admin/request-target "http://n1" nil scanner nil)))))

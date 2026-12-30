@@ -1542,7 +1542,7 @@
         {:injected? false :node node :error (.getMessage e)}))))
 
 (defn- extract-scanner-cycle
-  "Extract the highest observed scanner cycle counter from `/rustfs/admin/v3/scanner/status`
+  "Extract the highest observed scanner cycle counter from `/rustfs/admin/v5/scanner?view=DETAIL`
   across both `metrics.current_cycle` and `metrics.usage_publication.cycle`."
   [scan-doc]
   (when (map? scan-doc)
@@ -1672,6 +1672,7 @@
           (try
             (s3/ensure-bucket! c bucket :versioned? false)
             (let [s-doc (admin/response-json (admin/scanner-status! {:http h :endpoint ep
+                                                                     :observation-route (admin/observation-route test)
                                                                      :access-key (:access-key test)
                                                                      :secret-key (:secret-key test)}))
                   base-cycle (long (or (extract-scanner-cycle s-doc) 0))]
@@ -1755,6 +1756,7 @@
                                                         (try
                                                           (admin/response-json
                                                            (admin/scanner-status! {:http http :endpoint ep
+                                                                                   :observation-route (admin/observation-route test)
                                                                                    :access-key (:access-key test)
                                                                                    :secret-key (:secret-key test)}))
                                                           (catch Throwable _ nil)))
@@ -2483,6 +2485,7 @@
     (try
       (let [info (admin/get-storage-info!
                   (assoc (select-keys test [:access-key :secret-key])
+                         :observation-route (admin/observation-route test)
                          :http http :endpoint (topo/endpoint-url node (:s3-port test))))
             storage (acheck/analyze-storage-info-healing (admin/response-json info))
             survivors (into {} (for [k (remove removed (keys hashes))]

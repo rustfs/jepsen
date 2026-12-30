@@ -384,6 +384,7 @@
                 u-resp (admin/admin-request! {:http http
                                               :endpoint endpoint
                                               :path (:data-usage admin/paths)
+                                              :observation-route (admin/observation-route test)
                                               :access-key (:access-key test)
                                               :secret-key (:secret-key test)})]
             (assoc op :type :ok :value {:movement-status (:status m-resp)

@@ -1410,7 +1410,7 @@
 
 (defn parse-delete-recovery-status
   "Decode a `delete_recovery_status` snapshot from an admin HTTP response map
-  (`{:status 200 :body ...}` from `/rustfs/admin/v3/scanner/status`), a decoded
+  (`{:status 200 :body ...}` from `/rustfs/admin/v5/scanner?view=DETAIL`), a decoded
   JSON document containing `delete_recovery_status` / `delete_recovery`
   (top-level or under `metrics`), or a direct status map.
 
@@ -2290,6 +2290,7 @@
           [(topo/node-name n)
            (try
              (admin/scanner-status! {:http http
+                                     :observation-route (admin/observation-route test)
                                      :endpoint (node-endpoint test n)
                                      :access-key (:access-key test)
                                      :secret-key (:secret-key test)
