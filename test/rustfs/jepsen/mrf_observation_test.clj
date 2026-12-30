@@ -20,21 +20,51 @@
     (= :summary kind) (assoc "pending_count" 0 "recreate_failed_loops" 0
                              "scanner_heal_executed" 1 "read_repair_executed" 1)))
 
-(defn- run-mrf [summary listing & [next-pages]]
+(defn- run-mrf [summary listing & [next-pages overrides]]
   (let [{:keys [client checker]} (sw/scanner-mrf-discharge-workload {:bucket "fixture"})
         client (assoc client :node "n1" :state (atom {:valid-child {:key "k" :sha256 "ok"}}))
-        test {:nodes ["n1" "n2"] :s3-port 9000 :mrf-wait-ms 0}
+        test (merge {:nodes ["n1" "n2"] :s3-port 9000 :mrf-wait-ms 0} overrides)
         routes (merge {(:mrf-status admin/paths) summary
                        (:mrf-responsibilities admin/paths) listing} next-pages)]
     (with-redefs [admin/admin-request! (fn [{:keys [path]}]
                                         (if-let [doc (get routes path)]
-                                          {:status 200 :body (metrics/->json doc)}
+                                          {:status 200 :body (metrics/->json (if (fn? doc) (doc) doc))}
                                           {:status 503 :body "{}"}))
                   admin/background-heal-status! (constantly {:status 503 :body "{}"})
                   s3/get-object! (constantly {:sha256 "ok"})
                   sw/count-stranded-backups! (constantly 0)]
       (let [op (client/invoke! client test {:process 0 :type :invoke :f :scanner-mrf-verify})]
         (checker/check checker test [op] {})))))
+
+(deftest mrf-discharge-after-rejoin-11068
+  (let [nodes {:nodes ["n1" "n2" "n3" "n4"]}
+        ;; The first three peers drained. Only the second summary page can
+        ;; witness the durable work owned by n4. The legacy list is empty.
+        first-page (assoc (page :summary) "expectedNodes" 4 "nextCursor" "last"
+                          "nodes" (mapv #(row % :summary) [1 2 3]))
+        listing (assoc (page :listing) "expectedNodes" 4 "nodes" (mapv #(row % :listing) [1 2 3 4]))
+        last-page (fn [active executed]
+                    (-> (page :summary)
+                        (assoc "expectedNodes" 4 "pending_count" active
+                               "scanner_heal_executed" executed "read_repair_executed" executed
+                               "nodes" [(row 4 :summary)])
+                        (assoc-in ["nodes" 0 "reply" "summary" "activeResponsibilityCount"] active)))
+        tail-path (str (:mrf-status admin/paths) "?cursor=last")
+        verify #(run-mrf first-page listing {tail-path %} nodes)]
+    (testing "scanner activity and empty siblings do not discharge the final peer"
+      (doseq [[active executed] [[1332 180] [1312 360] [1 540]]]
+        (let [result (verify (last-page active executed))]
+          (is (false? (:valid? result)))
+          (is (= [{:type :undischarged-mrf-loop :pending (bigdec active)}] (:errors result))))))
+    (testing "a missing or timed-out owner cannot prove convergence"
+      (is (= :unknown (:valid? (verify nil))))
+      (is (= :unknown (:valid? (verify (assoc-in (last-page 0 720) ["nodes" 0 "state"] "timed_out"))))))
+    (testing "poll again until the final owner has cleared its durable repairs"
+      (let [polls (atom 0)
+            final-owner #(if (= 1 (swap! polls inc)) (last-page 1332 180) (last-page 0 360))
+            result (run-mrf first-page listing {tail-path final-owner} (assoc nodes :mrf-wait-ms 5000))]
+        (is (true? (:valid? result)))
+        (is (= 2 @polls))))))
 
 (deftest mrf-cluster-coverage
   (let [s (page :summary) l (page :listing)
