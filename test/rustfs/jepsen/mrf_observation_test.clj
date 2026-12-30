@@ -123,3 +123,11 @@
     (is (true? (:valid? (verify true))))
     (is (= :unknown (:valid? (verify nil))))
     (is (= [{:type :same-set-repair-incomplete}] (:errors (verify false))))))
+
+(deftest repair-read-classification
+  (doseq [[status expected] [[404 false] [500 false] [nil nil]]]
+    (with-redefs [s3/get-object! (fn [& _] (throw (ex-info "read failed" {})))
+                  s3/classify-exception (constantly {:status status})]
+      (is (= expected (#'sw/repaired-payload? nil "fixture" {:key "key" :sha256 "ok"})))))
+  (with-redefs [s3/get-object! (constantly {:sha256 "changed"})]
+    (is (false? (#'sw/repaired-payload? nil "fixture" {:key "key" :sha256 "ok"})))))

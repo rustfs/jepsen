@@ -220,6 +220,10 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--mrf-same-set" "Inject #11068 residue during scanner-mrf-discharge on disposable single-pool 4x4 clusters."
+    :id :mrf-same-set?
+    :default false]
+
    [nil "--scanner-hdd-control" "Run the #10746 slow disk control without introducing an orphan shard."
     :id :scanner-hdd-control?
     :default false]

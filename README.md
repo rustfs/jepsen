@@ -1,6 +1,6 @@
 # RustFS Jepsen — Distributed Consistency & Fault-Tolerance Suite
 
-For rustfs/rustfs#11068, set `JEPSEN_MRF_SAME_SET=1` when running `scanner-mrf-discharge` on a disposable single-pool 4x4 cluster with MRF and the scanner enabled. This fault fixture moves three of four inline metadata files per node for each of 16 fresh keys, stops one peer for a separate PUT, and restarts it in a finally block. Polls read the residue keys during recovery. Verification requires cluster discharge, all 16 repaired metadata files, and unchanged payloads. Only use this option on a throwaway test cluster.
+For rustfs/rustfs#11068, pass `--mrf-same-set` when running `scanner-mrf-discharge` on a disposable single-pool 4x4 cluster with MRF and the scanner enabled. This fault fixture moves three of four inline metadata files per node for each of 16 fresh keys, stops one peer for 16 additional PUTs, and restarts it in a finally block. A dedicated reader continuously probes residue during the outage, rejoin and final drain. Verification requires cluster discharge, all 16 repaired metadata files, and unchanged payloads. Only use this option on a throwaway test cluster.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 

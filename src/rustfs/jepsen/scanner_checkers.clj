@@ -1013,8 +1013,8 @@
               (and v (false? (:valid-child-preserved? v)))
               (conj {:type :parent-heal-deleted-valid-child}))]
         (let [res (verdict :scanner-mrf-verify final-op v errors)
-              res (if (and (contains? raw :same-set-recovered?) (nil? (:same-set-recovered? raw)) (empty? errors))
-                    (-> res (assoc :valid? :unknown) (update :missing-evidence conj :same-set-recovered?))
+              res (if (and (or (:mrf-same-set? test) (contains? raw :same-set-recovered?)) (nil? (:same-set-recovered? raw)))
+                    (-> res (assoc :valid? (if (seq errors) false :unknown)) (update :missing-evidence conj :same-set-recovered?))
                     res)]
           (if (and (seq nodes) (or (not covered?) (not (true? (:checkpoint-readable? raw)))))
             (-> res
