@@ -51,6 +51,7 @@
 (defn- signed-admin-get
   [http test endpoint path]
   (admin/admin-request! {:http http
+                         :observation-route (admin/observation-route test)
                          :endpoint endpoint
                          :method "GET"
                          :path path

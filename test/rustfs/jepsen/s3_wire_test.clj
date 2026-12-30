@@ -880,7 +880,8 @@
         target (fn [test path]
                  (#'admin/request-target s3 nil path (admin/observation-route test)))
         scanner (:scanner-status admin/paths)]
-    (doseq [k [:scanner-status :account-info :data-usage :storage-info :cluster :delete-recovery]]
+    (doseq [k [:scanner-status :account-info :data-usage :storage-info :cluster :delete-recovery
+               :top-locks :audit-targets :multipart-realtime]]
       (let [path (k admin/paths)]
         (is (= ["http://n1:9001" path] (target current path)))))
     (doseq [path ["/" "/iceberg/v1/config" "/rustfs/admin/v3/info"]]
@@ -888,6 +889,11 @@
       (is (= [s3 path] (#'admin/request-target s3 "http://n1:19001" path nil))))
     (is (= [s3 "/rustfs/admin/v3/scanner/status"] (target {:version "1.0.7"} scanner)))
     (is (= [s3 "/rustfs/admin/v3/info"] (target mixed (:cluster admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/top/locks"] (target mixed (:top-locks admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/audit/target/list"] (target mixed (:audit-targets admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/realtime?n=1&types=512"] (target mixed (:multipart-realtime admin/paths))))
+    (is (= ["http://n1:9001" "/rustfs/admin/media/v5/realtime?n=1&types=512"]
+           (target current (:multipart-realtime admin/paths))))
     (reset! nodes #{})
     (is (= ["http://n1:9001" scanner] (target mixed scanner)))
     (is (= ["http://n1:19001" scanner]

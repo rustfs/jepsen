@@ -614,7 +614,8 @@
       (let [response (admin/admin-request!
                       {:http http :endpoint (topo/endpoint-url peer (:s3-port test))
                        :access-key (:access-key test) :secret-key (:secret-key test)
-                       :path "/rustfs/admin/v3/realtime?n=1&types=512" :timeout-ms timeout-ms})
+                       :observation-route (admin/observation-route test)
+                       :path (:multipart-realtime admin/paths) :timeout-ms timeout-ms})
             doc (admin/response-json response)
             rows (get-in doc ["aggregated" "http" "requests"])]
         (when-not (and (= [] (get doc "errors")) (vector? rows))

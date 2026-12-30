@@ -6,7 +6,7 @@
                                         byte-Range parity reconstruction, and verified on-disk physical heal
     - :batch-delete                  -> S3 DeleteObjects batch atomicity + mixed WORM-locked batch protection
     - :dlock-cache-coherence         -> Head/Get/Range triple coherence, cross-node overwrite cache coherence,
-                                        and post-heal /rustfs/admin/v3/top/locks leak detection
+                                        and post-heal /rustfs/admin/v5/topLocks leak detection
     - :bucket-lifecycle              -> concurrent CreateBucket/DeleteBucket, BucketNotEmpty protection,
                                         non-resurrection (#9647), and clean recreate without stale object ghosting
     - :hdd-slow-disk                 -> single-drive degraded HDD gray-failure tail-latency, zero-loss durability,
@@ -647,9 +647,10 @@
                               (for [k (:keys @state)]
                                 [k (retry-transient-read! #(observe-object conn bucket k))]))
                 ;; Inspect locks only after this worker's reads finish (and serialized
-                ;; across workers so no peer GET READ lock overlaps `/top/locks`).
+                ;; across workers so no peer GET READ lock overlaps the top-locks check).
                 ;; Retry up to 5 attempts (500ms apart) whenever any lock has elapsed_secs < 2.
                 locks-res (admin/poll-leaked-locks! {:http http
+                                                     :observation-route (admin/observation-route test)
                                                      :endpoint endpoint
                                                      :access-key (:access-key test)
                                                      :secret-key (:secret-key test)
@@ -682,7 +683,7 @@
 (defn dlock-cache-coherence-workload
   "Drives hot-key overwrites, CopyObject, deletes, and triple Head/Get/Range
   reads across nodes under partitions and crashes, then checks cross-node value
-  coherence and zero orphaned locks in `/rustfs/admin/v3/top/locks`."
+  coherence and zero orphaned locks in `/rustfs/admin/v5/topLocks`."
   [opts]
   (let [key-count (:key-count opts 4)
         seq-n (atom 0)

@@ -42,7 +42,7 @@
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
   (is (= "/rustfs/admin/v3/site-replication/info" (:site-repl-info admin/paths)))
   (is (= "/rustfs/admin/v3/site-replication/status" (:site-repl-status admin/paths)))
-  (is (= "/rustfs/admin/v3/audit/target/list" (:audit-targets admin/paths)))
+  (is (= "/rustfs/admin/v5/auditTargets" (:audit-targets admin/paths)))
   (is (= "/rustfs/admin/v3/oidc/config" (:oidc-config admin/paths)))
   (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/paths)))
   (is (= "/rustfs/admin/v4/heal/mrf/cluster" (:mrf-status admin/paths)))
@@ -51,7 +51,7 @@
   (is (= "/iceberg/v1/config" (:s3-tables-config admin/paths)))
   (is (= "/rustfs/admin/v3/quota/my-bucket" (admin/quota-bucket-path "my-bucket")))
   (is (= "/rustfs/admin/v3/quota-stats/my-bucket" (admin/quota-stats-path "my-bucket")))
-  (is (= "/rustfs/admin/v3/top/locks" (:top-locks admin/paths)))
+  (is (= "/rustfs/admin/v5/topLocks" (:top-locks admin/paths)))
   (is (= "http://n{1...3}:9000/var/lib/rustfs/data{1...2} http://n{4...6}:9000/var/lib/rustfs/data{1...2}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4" "n5" "n6"] :3x2 9000 2)))
   (is (= "http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...8}:9000/var/lib/rustfs/data{1...4}"

@@ -116,6 +116,7 @@
   ([http test endpoint bucket-prefixes {:keys [max-attempts poll-ms]
                                         :or {max-attempts 5 poll-ms 500}}]
    (admin/poll-leaked-locks! {:http http
+                              :observation-route (admin/observation-route test)
                               :endpoint endpoint
                               :access-key (:access-key test)
                               :secret-key (:secret-key test)
@@ -379,9 +380,8 @@
   [request buckets sleep!]
   (let [snapshot (fn []
                    (let [doc (admin/response-json (request))
-                         rows (if (map? doc) (get doc "locks") doc)]
-                     (when (and (vector? rows)
-                                (every? #(string? (or (get % "resource") (get % "path"))) rows))
+                         rows (admin/lock-entries doc)]
+                     (when rows
                        (filterv (fn [r]
                                   (let [resource (or (get r "resource") (get r "path"))]
                                     (some #(or (= % (get r "bucket")) (= % resource)
@@ -509,6 +509,7 @@
         :xpool-lock-verify
         (try
           (let [request #(admin/get-top-locks! {:http http :endpoint endpoint
+                                                 :observation-route (admin/observation-route test)
                                                  :access-key (:access-key test) :secret-key (:secret-key test)
                                                  :timeout-ms (:request-timeout-ms test 5000)})
                 result (verify-cross-pool-locks! request #{ver-bkt worm-bkt} #(Thread/sleep %))]
