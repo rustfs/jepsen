@@ -46,11 +46,10 @@
   (is (= "/rustfs/admin/v3/oidc/config" (:oidc-config admin/paths)))
   (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/paths)))
   (is (= "/rustfs/admin/v4/heal/mrf/cluster" (:mrf-status admin/paths)))
-  (is (= "/rustfs/admin/v3/heal/" (:heal admin/paths)))
-  (is (= "/rustfs/admin/v3/heal/my-bucket" (admin/heal-bucket-path "my-bucket")))
+  (is (= "/rustfs/admin/v5/healJobs" (:heal admin/paths)))
   (is (= "/iceberg/v1/config" (:s3-tables-config admin/paths)))
-  (is (= "/rustfs/admin/v3/quota/my-bucket" (admin/quota-bucket-path "my-bucket")))
-  (is (= "/rustfs/admin/v3/quota-stats/my-bucket" (admin/quota-stats-path "my-bucket")))
+  (is (= "/rustfs/admin/v5/buckets/my-bucket/quota?view=CONFIG" (admin/quota-bucket-path "my-bucket")))
+  (is (= "/rustfs/admin/v5/buckets/my-bucket/quota?view=FULL" (admin/quota-stats-path "my-bucket")))
   (is (= "/rustfs/admin/v5/topLocks" (:top-locks admin/paths)))
   (is (= "http://n{1...3}:9000/var/lib/rustfs/data{1...2} http://n{4...6}:9000/var/lib/rustfs/data{1...2}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4" "n5" "n6"] :3x2 9000 2)))
@@ -441,15 +440,15 @@
       (is (false? (:valid? (checker/check chk nil resurrected {})))))))
 
 (deftest native-quota-and-oidc-probes-collect-real-evidence
-  (testing "quota-check queries /v3/quota-stats/{bucket} and detects over-limit usage"
+  (testing "quota-check queries the V5 FULL view and detects over-limit usage"
     (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000}
           workload (ew/quota-workload opts)
           c (assoc (:client workload) :node "n1")]
       (with-redefs [admin/admin-request!
                     (fn [{:keys [path]}]
-                      {:status 200 :body (if (= path "/rustfs/admin/v3/quota/q-bkt")
-                                           "{\"bucket\":\"q-bkt\",\"quota\":4096,\"quota_type\":\"hard\",\"reservation_protocol\":1}"
-                                           "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}")})
+                      {:status 200 :body (if (= path (admin/quota-bucket-path "q-bkt"))
+                                           "{\"name\":\"buckets/q-bkt/quota\",\"limitBytes\":\"4096\",\"mode\":\"HARD\",\"reservationProtocol\":1}"
+                                           "{\"name\":\"buckets/q-bkt/quota\",\"limitBytes\":\"4096\",\"usageState\":\"MEASURED\",\"usedBytes\":\"8192\"}")})
                     s3/list-objects! (constantly [{:key "q-1" :size 8192}])]
         (let [op (client/invoke! c opts {:process 0 :type :invoke :f :quota-check})
               res (checker/check (:checker workload) opts (mk-history [op]) {})]
@@ -687,16 +686,18 @@
                   s3/delete-object! (fn [_ bucket k] (swap! inventory update bucket dissoc k))
                   admin/admin-request!
                   (fn [{:keys [path]}]
-                    (let [bucket (last (clojure.string/split path #"/"))]
+                    (let [bucket (nth (clojure.string/split path #"/") 5)]
                       {:status 200
                        :body (if (= bucket "q-control")
-                               "{\"bucket\":\"q-control\",\"quota\":null,\"quota_type\":\"HARD\"}"
-                               (format "{\"bucket\":\"%s\",\"reservation_protocol\":1,\"quota\":4096,\"quota_type\":\"HARD\"}" bucket))}))
+                               "{\"name\":\"buckets/q-control/quota\",\"mode\":\"UNLIMITED\"}"
+                               (format "{\"name\":\"buckets/%s/quota\",\"reservationProtocol\":1,\"limitBytes\":\"4096\",\"mode\":\"HARD\"}" bucket))}))
                   admin/get-bucket-quota-stats!
                   (fn [{:keys [bucket]}]
-                    {:status 200 :body (format "{\"bucket\":\"%s\",\"quota_limit\":4096,\"current_usage\":%s}"
+                    {:status 200 :body (format "{\"name\":\"buckets/%s/quota\",\"limitBytes\":\"4096\",%s}"
                                                bucket (if (and (= scenario :unmeasured) (= bucket "q-burst"))
-                                                        "null" (reduce + 0 (vals (get @inventory bucket)))))})]
+                                                        "\"usageState\":\"UNKNOWN\""
+                                                        (format "\"usageState\":\"MEASURED\",\"usedBytes\":\"%s\""
+                                                                (reduce + 0 (vals (get @inventory bucket))))))})]
       (let [ops (vec (concat [(invoke "n1" :quota-release) (invoke "n2" :quota-concurrency)]
                              (mapv #(invoke % :quota-check) nodes)
                              (mapv #(invoke % :quota-burst-check) nodes)
@@ -905,14 +906,11 @@
         requests (atom [])
         response (fn [{:keys [method path endpoint] :as request}]
                    (swap! requests conj request)
-                   (cond
-                     (= method "PUT") {:status 200}
-                     (= path "/rustfs/admin/v3/quota/q")
-                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":4096,\"quota_type\":\"HARD\",\"reservation_protocol\":1}"}
-                     (= path "/rustfs/admin/v3/quota-stats/q")
-                     {:status 200 :body (if (= "http://n2:9100" endpoint)
-                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":null}"
-                                          "{\"bucket\":\"q\",\"quota_limit\":4096,\"current_usage\":0}")}))
+                   (let [bucket (nth (clojure.string/split path #"/") 5)]
+                     {:status 200
+                      :body (format "{\"name\":\"buckets/%s/quota\",\"mode\":\"HARD\",\"etag\":\"\\\"r1\\\"\",\"reloadState\":\"COMPLETE\",\"limitBytes\":\"4096\",\"reservationProtocol\":1,%s}"
+                                    bucket (if (= "http://n2:9100" endpoint)
+                                             "\"usageState\":\"UNKNOWN\"" "\"usageState\":\"MEASURED\",\"usedBytes\":\"0\""))}))
         invoke (fn [node]
                  (:value (client/invoke! (assoc c :node node) opts {:type :invoke :f :quota-check})))]
     (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
@@ -923,8 +921,11 @@
       (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "outage" {:status 503 :message "quota service exceeded timeout"})))
                     s3/classify-exception ex-data]
         (is (= :unavailable (:outcome (#'ew/quota-put :c "q" "k" 4)))))
-      (is (= #{"/rustfs/admin/v3/quota/q" "/rustfs/admin/v3/quota/q-burst"} (set (map :path @requests))))
-      (is (every? #(== 1 (get (admin/parse-json-body %) "reservation_protocol")) @requests))
+      (let [writes (filter #(= "PATCH" (:method %)) @requests)]
+        (is (= #{"/rustfs/admin/v5/buckets/q/quota?updateMask=limitBytes%2CreservationProtocol"
+                 "/rustfs/admin/v5/buckets/q-burst/quota?updateMask=limitBytes%2CreservationProtocol"}
+               (set (map :path writes))))
+        (is (every? #(== 1 (get (admin/parse-json-body %) "reservationProtocol")) writes)))
       (let [measured (invoke "n1") unknown (invoke "n2")]
         (is (admin/quota-evidence? "q" 1 4096 measured))
         (is (= 0 (:reported-used-bytes measured)))

@@ -409,11 +409,11 @@
   (let [resp (signed-admin-get http test endpoint (admin/quota-bucket-path bucket))
         doc (admin/response-json resp)
         objects (quota-inventory conn bucket)]
-    ;; A missing field is not the explicit JSON null of an unlimited bucket.
-    (cond-> {:endpoint endpoint :config-status (:status resp) :bucket (get doc "bucket")
-             :protocol (get doc "reservation_protocol") :objects objects
+    ;; Only an explicit UNLIMITED mode proves the control has no quota.
+    (cond-> {:endpoint endpoint :config-status (:status resp) :bucket (admin/quota-bucket doc)
+             :protocol (get doc "reservationProtocol") :objects objects
              :actual-live-bytes (when objects (reduce + 0 (vals objects)))}
-      (contains? doc "quota") (assoc :config-limit-bytes (get doc "quota")))))
+      (= "UNLIMITED" (get doc "mode")) (assoc :config-limit-bytes nil))))
 
 (defn- quota-final [conn http test endpoint bucket]
   (let [objects (quota-inventory conn bucket)

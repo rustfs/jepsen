@@ -274,7 +274,7 @@
                                          :backup-part "/backup/part.1"
                                          :target-shard-sha256 "orig" :donor-shard-sha256 "donor"
                                          :swapped? true})
-                            admin/trigger-bucket-heal! (constantly {:status 200 :body (str "{\"summary\":\"" summary "\"}")})
+                            admin/wait-bucket-heal! (constantly {:status 200 :body (str "{\"summary\":\"" summary "\"}")})
                             s3/get-object! (constantly {:sha256 "t-obj-sha" :bytes (.getBytes "ok")})
                             ctl/on-nodes (fn [_ [node] _] {node (str digest "|orig|donor\n")})]
                 (let [heal-op (client/invoke! c opts {:process 0 :type :invoke :f :provenance-deep-heal})]
@@ -1530,20 +1530,20 @@
         response (fn [{:keys [method path] :as req}]
                    (swap! reqs conj req)
                    (cond
-                     (= "PUT" method) {:status 200}
-                     (= "/rustfs/admin/v3/quota/q" path)
-                     {:status 200 :body "{\"bucket\":\"q\",\"quota\":1024,\"quota_type\":\"HARD\",\"reservation_protocol\":2}"}
-                     (= "/rustfs/admin/v3/quota-stats/q" path)
+                     (= "PATCH" method) {:status 200 :body "{\"name\":\"buckets/q/quota\",\"limitBytes\":\"1024\",\"reloadState\":\"COMPLETE\"}"}
+                     (= (admin/quota-bucket-path "q") path)
+                     {:status 200 :body "{\"name\":\"buckets/q/quota\",\"etag\":\"\\\"r2\\\"\",\"limitBytes\":\"1024\",\"mode\":\"HARD\",\"reservationProtocol\":2}"}
+                     (= (admin/quota-stats-path "q") path)
                      (let [doc (first @samples)]
                        (swap! samples rest) doc)))
-        no-usage {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":null,\"size\":0}"}
-        measured {:status 200 :body "{\"bucket\":\"q\",\"quota_limit\":1024,\"current_usage\":0}"}]
+        no-usage {:status 200 :body "{\"name\":\"buckets/q/quota\",\"limitBytes\":\"1024\",\"usageState\":\"UNKNOWN\",\"size\":0}"}
+        measured {:status 200 :body "{\"name\":\"buckets/q/quota\",\"limitBytes\":\"1024\",\"usageState\":\"MEASURED\",\"usedBytes\":\"0\"}"}]
     (with-redefs [s3/make-client (constantly :c) s3/close-client! (constantly nil)
                   admin/make-http-client (constantly :h) admin/close-http-client! (constantly nil)
                   s3/ensure-bucket! (constantly nil) s3/list-objects! (constantly [])
                   admin/admin-request! response]
       (client/setup! c opts)
-      (is (== 2 (get (admin/parse-json-body (first @reqs)) "reservation_protocol")))
+      (is (== 2 (get (admin/parse-json-body (first (filter #(= "PATCH" (:method %)) @reqs))) "reservationProtocol")))
       (reset! samples [no-usage {:status 503} measured])
       (let [missing (invoke "n1") failed (invoke "n2") zero (invoke "n2")]
         (is (nil? (:reported-used-bytes missing)))
