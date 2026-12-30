@@ -1292,6 +1292,8 @@
               (reset! sha-holder sha)))
           (rdb/start-node! t n))
          (rdb/wait-ready! t n)))
+      (when-let [historical (:historical-admin-nodes test)]
+        (swap! historical (if (and two-bin? (= target-version :old)) conj disj) (topo/node-name node)))
       {:node node
        :target-version target-version
        :two-binary? two-bin?

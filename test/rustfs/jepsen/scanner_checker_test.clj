@@ -24,9 +24,9 @@
 
 (deftest scanner-admin-routes-and-registry-test
   (is (= 9 (count workloads/scanner-workloads)))
-  (is (= "/rustfs/admin/v3/scanner/status" (:scanner-status admin/paths)))
-  (is (= "/rustfs/admin/v3/accountinfo" (:account-info admin/paths)))
-  (is (= "/rustfs/admin/v3/datausageinfo" (:data-usage admin/paths)))
+  (is (= "/rustfs/admin/v5/scanner?view=DETAIL" (:scanner-status admin/paths)))
+  (is (= "/rustfs/admin/v5/account/usage?view=DETAIL" (:account-info admin/paths)))
+  (is (= "/rustfs/admin/v5/dataUsage?view=DETAIL" (:data-usage admin/paths)))
   (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/paths))))
 
 (deftest scanner-checkpoint-failover-checker-test
@@ -517,13 +517,13 @@
                       (fn [{:keys [path]}]
                         (swap! seen-paths conj path)
                         (cond
-                          (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                          (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL")
                           {:status 200 :body healthy-du-body}
 
-                          (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                          (clojure.string/starts-with? path "/rustfs/admin/v5/account/usage?view=DETAIL")
                           {:status 200 :body healthy-acct-body}
 
-                          (= path "/rustfs/admin/v3/info")
+                          (= path "/rustfs/admin/v5/cluster?view=DETAIL")
                           {:status 200 :body healthy-info-body}
 
                           :else {:status 200 :body "{}"}))]
@@ -531,9 +531,9 @@
                 res (checker/check chk {:bucket "fixture"} (mk-history [op verify-op]) {})]
             (is (= :ok (:type op)))
             (is (true? (:valid? res)) (pr-str res))
-            (is (some #{"/rustfs/admin/v3/datausageinfo?view=snapshot"} @seen-paths))
-            (is (some #{"/rustfs/admin/v3/accountinfo?view=snapshot"} @seen-paths))
-            (is (some #{"/rustfs/admin/v3/info"} @seen-paths))
+            (is (some #{"/rustfs/admin/v5/dataUsage?view=DETAIL"} @seen-paths))
+            (is (some #{"/rustfs/admin/v5/account/usage?view=DETAIL"} @seen-paths))
+            (is (some #{"/rustfs/admin/v5/cluster?view=DETAIL"} @seen-paths))
             (is (== 4 (get-in op [:value :bucket-usage "objects_count"])))
             (is (false? (get-in op [:value :account-bucket "initial_scan"])))
             (is (== 4 (get-in op [:value :server-info :objects "count"])))))
@@ -551,9 +551,9 @@
           (with-redefs [admin/admin-request!
                         (fn [{:keys [path]}]
                           (cond
-                            (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo") du-resp
-                            (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo") acct-resp
-                            (= path "/rustfs/admin/v3/info") info-resp
+                            (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL") du-resp
+                            (clojure.string/starts-with? path "/rustfs/admin/v5/account/usage?view=DETAIL") acct-resp
+                            (= path "/rustfs/admin/v5/cluster?view=DETAIL") info-resp
                             :else {:status 200 :body "{}"}))]
             (let [op (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll})
                   res (checker/check chk {:bucket "fixture"} (mk-history [op verify-op]) {})]
@@ -584,7 +584,7 @@
         ;; Explicit legacy opt-in preserves datausageinfo-only compatibility
         (with-redefs [admin/admin-request!
                       (fn [{:keys [path]}]
-                        (if (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                        (if (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL")
                           {:status 200 :body healthy-du-body}
                           {:status 404 :body ""}))]
           (let [op (client/invoke! c {:s3-port 9000 :legacy-usage-poll? true} {:type :invoke :process 0 :f :scanner-usage-poll})
@@ -643,13 +643,13 @@
         (with-redefs [admin/admin-request!
                       (fn [{:keys [path]}]
                         (cond
-                          (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                          (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL")
                           {:status 200 :body "{\"buckets_usage\":{}}"}
 
-                          (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                          (clojure.string/starts-with? path "/rustfs/admin/v5/account/usage?view=DETAIL")
                           {:status 200 :body "{\"buckets\":[]}"}
 
-                          (= path "/rustfs/admin/v3/info")
+                          (= path "/rustfs/admin/v5/cluster?view=DETAIL")
                           {:status 200 :body "{\"objects\":{},\"usage\":{}}"}
 
                           :else {:status 200 :body "{}"}))]
@@ -1093,13 +1093,13 @@
                                          admin/admin-request!
                                          (fn [{:keys [path]}]
                                            (cond
-                                             (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                                             (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL")
                                              {:status 200 :body (pick du-seq (dec (swap! du-calls inc)))}
-                                             (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                                             (clojure.string/starts-with? path "/rustfs/admin/v5/account/usage?view=DETAIL")
                                              {:status 200 :body (pick acct-seq (dec (swap! acct-calls inc)))}
-                                             (= path "/rustfs/admin/v3/info")
+                                             (= path "/rustfs/admin/v5/cluster?view=DETAIL")
                                              {:status 200 :body info-body}
-                                             (= path "/rustfs/admin/v3/scanner/status")
+                                             (= path "/rustfs/admin/v5/scanner?view=DETAIL")
                                              {:status 200 :body scan-body}
                                              :else {:status 200 :body "{}"}))]
                              (let [vop (client/invoke! c test-cfg {:type :invoke :process 0 :f :scanner-usage-verify})]
@@ -1162,11 +1162,11 @@
                            (with-redefs [admin/admin-request!
                                          (fn [{:keys [path]}]
                                            (cond
-                                             (clojure.string/starts-with? path "/rustfs/admin/v3/datausageinfo")
+                                             (clojure.string/starts-with? path "/rustfs/admin/v5/dataUsage?view=DETAIL")
                                              {:status 200 :body (pick du-seq (dec (swap! du-i inc)))}
-                                             (clojure.string/starts-with? path "/rustfs/admin/v3/accountinfo")
+                                             (clojure.string/starts-with? path "/rustfs/admin/v5/account/usage?view=DETAIL")
                                              {:status 200 :body (pick acct-seq (dec (swap! acct-i inc)))}
-                                             (= path "/rustfs/admin/v3/info")
+                                             (= path "/rustfs/admin/v5/cluster?view=DETAIL")
                                              {:status 200 :body (pick info-seq (dec (swap! info-i inc)))}
                                              :else {:status 200 :body "{}"}))]
                              (client/invoke! c {:s3-port 9000} {:type :invoke :process 0 :f :scanner-usage-poll}))))

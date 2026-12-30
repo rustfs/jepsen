@@ -14,6 +14,7 @@
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
@@ -219,13 +220,18 @@
                           :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
                           :RUSTFS_VOLUMES volumes
                           :RUSTFS_CONSOLE_ENABLE "false"
+                          ;; Keep legacy cases available during the migration.
+                          :RUSTFS_ADMIN_LEGACY_ON_S3 "true"
                           :RUSTFS_REGION "us-east-1"
                           :RUST_LOG (:rust-log test "info")}
-                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
-    (-> base-env
-        (apply-env-layer (:workload-db-env test))
-        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
-        (apply-env-layer (:rustfs-env test)))))
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))
+        env (-> base-env
+                (apply-env-layer (:workload-db-env test))
+                (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+                (apply-env-layer (:rustfs-env test)))]
+    (cond-> env
+      (not (:RUSTFS_CONSOLE_ADDRESS env))
+      (assoc :RUSTFS_CONSOLE_ADDRESS (str "0.0.0.0:" (admin/management-port (:s3-port test 9000)))))))
 
 (def ^:private topology-env-keys
   #{:RUSTFS_VOLUMES :RUSTFS_ERASURE_SET_DRIVE_COUNT :RUSTFS_STORAGE_CLASS_STANDARD})

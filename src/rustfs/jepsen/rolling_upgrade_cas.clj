@@ -12,8 +12,8 @@
        zero lost updates, byte-exact SHA-256 across CAS & versioned objects);
     2. Zero HTTP 500 `InternalError` spikes on mixed-version RPC;
     3. All cluster nodes converge to the target binary/version post-upgrade;
-    4. Post-upgrade `/rustfs/admin/v3/scanner/status` and
-       `/rustfs/admin/v3/datausageinfo` report a valid usage state rather than
+    4. Post-upgrade `/rustfs/admin/v5/scanner?view=DETAIL` and
+       `/rustfs/admin/v5/dataUsage?view=DETAIL` report a valid usage state rather than
        deadlocked `Unknown` (guarding `rustfs/backlog#3489`)."
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
@@ -72,8 +72,8 @@
     :else nil))
 
 (defn extract-usage-health
-  "Extract normalized scanner/usage health state from `/v3/scanner/status` and
-  `/v3/datausageinfo` HTTP responses for `buckets`.
+  "Extract normalized scanner/usage health state from `/v5/scanner?view=DETAIL` and
+  `/v5/dataUsage?view=DETAIL` HTTP responses for `buckets`.
 
   Strict fail-closed precedence:
     1. Any `:unknown` state (top-level or any bucket) wins (`rustfs/backlog#3489`).
@@ -149,12 +149,14 @@
                     (admin/admin-request! {:http http
                                            :endpoint endpoint
                                            :method "GET"
-                                           :path (:info admin/paths)
+                                           :path (:cluster admin/paths)
+                                           :observation-route (admin/observation-route test)
                                            :access-key (:access-key test)
                                            :secret-key (:secret-key test)
                                            :timeout-ms (:request-timeout-ms test 5000)})
                     (catch Throwable _ {:status 0 :body ""}))
-        info-doc (admin/response-json info-resp)
+        doc (admin/response-json info-resp)
+        info-doc (or (get doc "info") doc)
         server-ver (or (get info-doc "version")
                        (get-in info-doc ["servers" 0 "version"])
                        (get info-doc "releaseTag"))
@@ -391,10 +393,12 @@
       :ru-scanner-usage-probe
       (try
         (let [s-resp (admin/scanner-status! {:http http :endpoint endpoint
+                                             :observation-route (admin/observation-route test)
                                              :access-key (:access-key test)
                                              :secret-key (:secret-key test)
                                              :timeout-ms (:request-timeout-ms test 5000)})
               u-resp (admin/data-usage! {:http http :endpoint endpoint
+                                         :observation-route (admin/observation-route test)
                                          :access-key (:access-key test)
                                          :secret-key (:secret-key test)
                                          :timeout-ms (:request-timeout-ms test 5000)})
@@ -465,11 +469,13 @@
                           (if (seq (:nodes test)) 15000 0))
               health (loop []
                        (let [s-resp (try (admin/scanner-status! {:http http :endpoint endpoint
+                                                                 :observation-route (admin/observation-route test)
                                                                  :access-key (:access-key test)
                                                                  :secret-key (:secret-key test)
                                                                  :timeout-ms (:request-timeout-ms test 5000)})
                                          (catch Throwable _ {:status 0 :body ""}))
                              u-resp (try (admin/data-usage! {:http http :endpoint endpoint
+                                                             :observation-route (admin/observation-route test)
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
                                                              :timeout-ms (:request-timeout-ms test 5000)})

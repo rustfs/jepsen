@@ -538,6 +538,13 @@
                 :dynamic-env-atom dyn}
           env-a (rdb/build-node-env test "a1" "http://a{1...3}:9000/var/lib/rustfs/data{1...2}" false)
           env-b (rdb/build-node-env test "b1" "http://b{1...3}:9000/var/lib/rustfs/data{1...2}" false)]
+      (is (= "0.0.0.0:9001" (:RUSTFS_CONSOLE_ADDRESS env-a)))
+      (let [custom (assoc test :s3-port 65535 :rustfs-env {:RUSTFS_CONSOLE_ADDRESS "0.0.0.0:19001"
+                                            :RUSTFS_ADMIN_LEGACY_ON_S3 "false"})
+            env (rdb/build-node-env custom "a1" "http://a{1...3}:65535/var/lib/rustfs/data{1...2}" false)]
+        (is (= "false" (:RUSTFS_ADMIN_LEGACY_ON_S3 env)))
+        (is (= "0.0.0.0:19001" (:RUSTFS_CONSOLE_ADDRESS env)))
+        (is (= 19001 (:port (admin/observation-route custom)))))
       (is (= "true" (:RUSTFS_SCANNER_ENABLED env-a)))
       (is (= "10" (:RUSTFS_SCANNER_CYCLE env-a)))
       (is (= "fast" (:RUSTFS_SCANNER_SPEED env-a)))

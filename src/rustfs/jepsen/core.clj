@@ -402,6 +402,7 @@
                              :pools pools
                              :active-pools-atom active-pools-atom
                              :dynamic-env-atom dynamic-env-atom
+                             :historical-admin-nodes (atom #{})
                              :nodes nodes
                              :db db-impl
                              :test-start-time (or (:test-start-time opts) (Instant/now))

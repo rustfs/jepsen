@@ -1558,3 +1558,10 @@
                                           :limit-bytes 1024 :quota-wait-ms 2000 :live-bytes 0})]
         (is (= 0 (:reported-used-bytes v)))
         (is (empty? @samples))))))
+
+(deftest incomplete-top-locks-cannot-pass-verification
+  (doseq [body ["{\"locks\":[],\"truncated\":true}" "{}" "{\"locks\":[{}]}"]]
+    (let [reply {:status 200 :body body}]
+      (with-redefs [admin/get-top-locks! (constantly reply)]
+        (is (false? (:checked? (admin/poll-leaked-locks! {:bucket-prefixes ["fixture"] :max-attempts 1}))))
+        (is (false? (:top-locks-checked? (aw/verify-cross-pool-locks! (constantly reply) #{"fixture"} identity))))))))

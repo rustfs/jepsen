@@ -1,5 +1,5 @@
 (ns rustfs.jepsen.admin
-  "RustFS Admin v3 (`/rustfs/admin/v3/...`), STS/OIDC, and S3 Tables REST
+  "RustFS Admin, STS/OIDC, and S3 Tables REST
   helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
   signing."
   (:require [clojure.set :as set]
@@ -178,12 +178,66 @@
     (str/blank? (str body)) (HttpRequest$BodyPublishers/noBody)
     :else (HttpRequest$BodyPublishers/ofString (str body) StandardCharsets/UTF_8)))
 
+(defn management-port
+  "Jepsen-managed nodes use a dedicated listener next to their S3 port."
+  [s3-port]
+  (when-not (and (integer? s3-port) (< 0 s3-port 65535))
+    (throw (ex-info "Expected an explicit S3 port with an available management port" {})))
+  (inc s3-port))
+
+(defn observation-route
+  "Pin the transport to the configured binary. Never retry a failed V5 read on S3."
+  [test]
+  (let [address (some (fn [layer] (or (:RUSTFS_CONSOLE_ADDRESS layer)
+                                      (get layer "RUSTFS_CONSOLE_ADDRESS")))
+                      [(:rustfs-env test) (some-> (:dynamic-env-atom test) deref) (:workload-db-env test)])
+        port (when address (some-> (re-find #":([0-9]+)$" address) second parse-long))]
+    (when (and address (not (and port (<= 1 port 65535) (not= port (:s3-port test 9000)))))
+      (throw (ex-info "Expected a separate management port" {})))
+    {:historical? (and (not (:local-binary test))
+                       (boolean (re-matches #"v?1\.0\.\d+" (str (:version test)))))
+     :historical-nodes (:historical-admin-nodes test)
+     :port port}))
+
+(def ^:private historical-reads
+  {"/rustfs/admin/v5/scanner?view=DETAIL" "/rustfs/admin/v3/scanner/status"
+   "/rustfs/admin/v5/dataUsage?view=DETAIL" "/rustfs/admin/v3/datausageinfo?view=snapshot"
+   "/rustfs/admin/v5/account/usage?view=DETAIL" "/rustfs/admin/v3/accountinfo?view=snapshot"
+   "/rustfs/admin/v5/storage?view=DETAIL" "/rustfs/admin/v3/storageinfo"
+   "/rustfs/admin/v5/cluster?view=DETAIL" "/rustfs/admin/v3/info"
+   "/rustfs/admin/v5/topLocks" "/rustfs/admin/v3/top/locks"
+   "/rustfs/admin/v5/auditTargets" "/rustfs/admin/v3/audit/target/list"
+   "/rustfs/admin/media/v5/realtime?n=1&types=512" "/rustfs/admin/v3/realtime?n=1&types=512"})
+
+(defn- request-target [endpoint admin-endpoint path route]
+  (if-not (or (str/starts-with? path "/rustfs/admin/v5/")
+              (str/starts-with? path "/rustfs/admin/media/v5/"))
+    [endpoint path]
+    (let [uri (URI/create endpoint)
+          historical? (or (:historical? route)
+                          (contains? (some-> (:historical-nodes route) deref) (.getHost uri)))]
+      (cond
+        historical? [endpoint (or (historical-reads path)
+                                  (throw (ex-info "No historical observation for this method" {})))]
+        admin-endpoint [admin-endpoint path]
+        :else
+        (do
+          (when-not (and (.getHost uri) (nil? (.getUserInfo uri))
+                         (nil? (.getQuery uri)) (nil? (.getFragment uri))
+                         (#{"" "/"} (.getPath uri)))
+            (throw (ex-info "Expected a node origin or an explicit admin endpoint" {})))
+          (let [port (or (:port route) (management-port (.getPort uri)))]
+            (when (= port (.getPort uri))
+              (throw (ex-info "Management and S3 ports must be different" {})))
+            [(str (URI. (.getScheme uri) nil (.getHost uri) port nil nil nil)) path]))))))
+
 (defn admin-request!
-  "Issue a SigV4-authenticated HTTP request to a RustFS Admin v3/v4, STS, or
+  "Issue a SigV4-authenticated HTTP request to a RustFS Admin, STS, or
   Iceberg Table Catalog REST endpoint. Returns {:status int :body string :headers map}."
-  [{:keys [^HttpClient http endpoint method path body headers access-key secret-key region service timeout-ms]
+  [{:keys [^HttpClient http endpoint admin-endpoint observation-route method path body headers access-key secret-key region service timeout-ms]
     :or {method "GET" body "" headers {} region "us-east-1" service "s3" timeout-ms 5000}}]
-  (let [url (str (str/replace endpoint #"/$" "") path)
+  (let [[origin path] (request-target endpoint admin-endpoint path observation-route)
+        url (str (str/replace origin #"/$" "") path)
         uri (URI/create url)
         norm-headers (into {} (map (fn [[k v]] [(str/lower-case (name k)) (str v)])) headers)
         sig-headers (if (and (not (str/blank? access-key))
@@ -209,11 +263,12 @@
      :headers (into {} (map (fn [[k v]] [(str/lower-case k) (vec v)])
                             (.map (.headers resp))))}))
 
-;; Canonical RustFS Admin v3/v4 & Iceberg Table Catalog routes
-;; Cross-verified against `rustfs/src/admin/route_registration_test.rs`.
+;; Admin V5 detail views preserve the wire fields checked by Scanner workloads.
+;; The rolling-upgrade fixture also boots pre-V5 binaries.
 (def paths
   {:info                    "/rustfs/admin/v3/info"
-   :storage-info            "/rustfs/admin/v3/storageinfo"
+   :cluster                 "/rustfs/admin/v5/cluster?view=DETAIL"
+   :storage-info            "/rustfs/admin/v5/storage?view=DETAIL"
    :health-info             "/rustfs/admin/v3/healthinfo"
    :health-cluster          "/minio/health/cluster"
    :health-cluster-read     "/minio/health/cluster/read"
@@ -243,7 +298,7 @@
    :tier-stats              "/rustfs/admin/v3/tier-stats"
    :quota                   "/rustfs/admin/v3/get-bucket-quota"
    :set-bucket-quota        "/rustfs/admin/v3/set-bucket-quota"
-   :audit-targets           "/rustfs/admin/v3/audit/target/list"
+   :audit-targets           "/rustfs/admin/v5/auditTargets"
    :notification-arns       "/rustfs/admin/v3/target/arns"
    :notification-targets    "/rustfs/admin/v3/target/list"
    :oidc-config             "/rustfs/admin/v3/oidc/config"
@@ -258,19 +313,20 @@
    :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
    :s3-tables-config        "/iceberg/v1/config"
    :s3-tables-buckets       "/iceberg/v1/buckets"
-   :scanner-status          "/rustfs/admin/v3/scanner/status"
+   :scanner-status          "/rustfs/admin/v5/scanner?view=DETAIL"
    :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
-   :account-info            "/rustfs/admin/v3/accountinfo"
-   :data-usage              "/rustfs/admin/v3/datausageinfo"
+   :account-info            "/rustfs/admin/v5/account/usage?view=DETAIL"
+   :data-usage              "/rustfs/admin/v5/dataUsage?view=DETAIL"
    :heal                    "/rustfs/admin/v3/heal/"
    :background-heal-status  "/rustfs/admin/v3/background-heal/status"
    :replacement-recovery    "/rustfs/admin/v4/heal/replacement-recovery"
    :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
    :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
    :account-permissions     "/rustfs/admin/v4/account/permissions"
-   :delete-recovery         "/rustfs/admin/v3/scanner/status"
+   :delete-recovery         "/rustfs/admin/v5/scanner?view=DETAIL"
    :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
-   :top-locks               "/rustfs/admin/v3/top/locks"
+   :top-locks               "/rustfs/admin/v5/topLocks"
+   :multipart-realtime      "/rustfs/admin/media/v5/realtime?n=1&types=512"
    :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
    :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
 
@@ -445,19 +501,23 @@
           (cond-> sample reason (assoc :reason reason)))))))
 
 (defn get-top-locks!
-  "Inspect active distributed locks via `GET /rustfs/admin/v3/top/locks`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:top-locks paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  "Inspect active distributed locks via `GET /rustfs/admin/v5/topLocks`."
+  [opts]
+  (admin-request! (assoc (select-keys opts [:http :endpoint :admin-endpoint :observation-route
+                                           :access-key :secret-key :timeout-ms])
+                         :method "GET" :path (:top-locks paths))))
+
+(defn lock-entries
+  "An incomplete lock snapshot cannot establish that a bucket has no leaked locks."
+  [doc]
+  (let [rows (if (vector? doc) doc (get doc "locks"))]
+    (when (and (vector? rows)
+               (not (true? (get doc "truncated")))
+               (every? #(string? (or (get % "resource") (get % "path"))) rows))
+      rows)))
 
 (defn transient-fresh-lock?
-  "True when a `/rustfs/admin/v3/top/locks` entry explicitly reports an age
+  "True when a `/rustfs/admin/v5/topLocks` entry explicitly reports an age
   (`elapsed_secs` / `elapsedSecs`) strictly below 2 seconds, which occurs for
   transient peer GET READ locks or post-restart background `delete-recovery`
   locks rather than genuinely leaked locks."
@@ -470,7 +530,7 @@
 
 (defn lock-identity
   "Return the identity tuple `[resource type version owner since]` for a
-  `/rustfs/admin/v3/top/locks` entry so consecutive polls can distinguish a
+  `/rustfs/admin/v5/topLocks` entry so consecutive polls can distinguish a
   genuinely persisted lock from newly acquired transient scanner/heal locks."
   [entry]
   [(get entry "resource" (get entry "path"))
@@ -480,7 +540,7 @@
    (get entry "since")])
 
 (defn poll-leaked-locks!
-  "Inspect `/rustfs/admin/v3/top/locks` for active locks matching `bucket-prefixes`.
+  "Inspect `/rustfs/admin/v5/topLocks` for active locks matching `bucket-prefixes`.
   Retries up to `max-attempts` (sleeping `poll-ms` between attempts) on transient
   transport/keep-alive exceptions after cluster restart OR while checking whether
   active locks persist across consecutive polls.
@@ -493,7 +553,7 @@
   If matching locks are all fresh (`elapsed_secs < 2`) and completely disjoint
   from the previous poll across 2 consecutive transitions (indicating rotating
   transient background scanner/heal locks), returns `:leaked []`."
-  [{:keys [http endpoint access-key secret-key bucket-prefixes timeout-ms
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key bucket-prefixes timeout-ms
            max-attempts poll-ms filter-lock-types?]
     :or {timeout-ms 5000 max-attempts 6 poll-ms 1000 filter-lock-types? false}}]
   (let [prefixes (vec (remove str/blank? (map str bucket-prefixes)))
@@ -505,15 +565,14 @@
       (let [res (try
                   (let [resp (get-top-locks! {:http http
                                               :endpoint endpoint
+                                              :admin-endpoint admin-endpoint
+                                              :observation-route observation-route
                                               :access-key access-key
                                               :secret-key secret-key
                                               :timeout-ms timeout-ms})
                         ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
                         doc (when ok? (response-json resp))
-                        locks (cond
-                                (vector? doc) doc
-                                (vector? (get doc "locks")) (get doc "locks")
-                                :else [])
+                        locks (lock-entries doc)
                         matching (vec
                                   (filter (fn [entry]
                                             (let [res-path (str (get entry "resource" (get entry "path" "")))
@@ -526,7 +585,7 @@
                                                                (str/starts-with? res-path (str b "/"))))
                                                          prefixes))))
                                           locks))]
-                    {:checked? ok? :status (:status resp) :matching matching :transient-err? false})
+                    {:checked? (some? locks) :status (:status resp) :matching matching :transient-err? false})
                   (catch Throwable e
                     {:checked? false :status 0 :matching [] :error (.getMessage e) :transient-err? true}))]
         (cond
@@ -740,10 +799,12 @@
                      :timeout-ms timeout-ms})))
 
 (defn get-storage-info!
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
+                   :admin-endpoint admin-endpoint
+                   :observation-route observation-route
                    :method "GET"
                    :path (:storage-info paths)
                    :access-key access-key
@@ -896,11 +957,13 @@
                    :timeout-ms timeout-ms}))
 
 (defn scanner-status!
-  "Fetch `GET /rustfs/admin/v3/scanner/status`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  "Fetch `GET /rustfs/admin/v5/scanner?view=DETAIL`."
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
+                   :admin-endpoint admin-endpoint
+                   :observation-route observation-route
                    :method "GET"
                    :path (:scanner-status paths)
                    :access-key access-key
@@ -908,11 +971,13 @@
                    :timeout-ms timeout-ms}))
 
 (defn data-usage!
-  "Fetch `GET /rustfs/admin/v3/datausageinfo`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  "Fetch `GET /rustfs/admin/v5/dataUsage?view=DETAIL`."
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
+                   :admin-endpoint admin-endpoint
+                   :observation-route observation-route
                    :method "GET"
                    :path (:data-usage paths)
                    :access-key access-key

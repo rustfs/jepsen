@@ -10,12 +10,13 @@
             [rustfs.jepsen.topology :as topo]))
 
 (def ^:private payload (byte-array 1024))
-(def ^:private usage-path "/rustfs/admin/v3/datausageinfo?view=snapshot")
-(def ^:private account-path "/rustfs/admin/v3/accountinfo?view=snapshot")
+(def ^:private usage-path (:data-usage admin/paths))
+(def ^:private account-path (:account-info admin/paths))
 
 (defn- options [test node http]
   (assoc (select-keys test [:access-key :secret-key])
          :endpoint (topo/endpoint-url node (:s3-port test 9000))
+         :observation-route (admin/observation-route test)
          :timeout-ms (:request-timeout-ms test 5000)
          :http http))
 

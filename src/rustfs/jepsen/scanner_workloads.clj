@@ -46,13 +46,14 @@
               lk)))))
 
 (defn- probe-admin
-  "Issue a SigV4-authenticated GET to a RustFS Admin v3/v4 endpoint."
+  "Issue a SigV4-authenticated GET to a RustFS Admin endpoint."
   [http test endpoint path]
   (try
     (admin/admin-request! {:http http
                            :endpoint endpoint
                            :method "GET"
                            :path path
+                           :observation-route (admin/observation-route test)
                            :access-key (:access-key test)
                            :secret-key (:secret-key test)
                            :timeout-ms (:request-timeout-ms test 5000)})
@@ -218,7 +219,7 @@
 
 (defn- fetch-quiet-triad-surfaces
   "After a certified `datausageinfo` snapshot arrives in the quiet verify phase,
-  fetch `accountinfo?view=snapshot` and `/info` with bounded retries so transient
+  fetch `account/usage?view=DETAIL` and `cluster?view=DETAIL` with bounded retries so transient
   publication skew settles before checking three-surface numeric equality.
   Re-polls `datausageinfo` on retry when `live?` so a newer quiet cycle aligns
   `:certified-at-ms`, incarnation, and cluster totals across all three surfaces."
@@ -237,9 +238,9 @@
                                  (get cur-doc "objects_total_size"))
             cur-certified-at-ms (timestamp->ms (:certified-at cur-measured))
             cur-bucket-inc (non-blank-str (:bucket-incarnation cur-measured))
-            acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+            acct-resp (probe-admin http test endpoint (:account-info admin/paths))
             acct-doc (admin/response-json acct-resp)
-            info-resp (probe-admin http test endpoint (:info admin/paths))
+            info-resp (probe-admin http test endpoint (:cluster admin/paths))
             info-doc (admin/response-json info-resp)
             acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
             acct-bucket (when acct-ok?
@@ -348,7 +349,7 @@
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (usage-wait-sec test) 0))))]
     (loop []
-      (let [path (str (:data-usage admin/paths) (when (:snapshot-view? test) "?view=snapshot"))
+      (let [path (:data-usage admin/paths)
             resp (probe-admin http test endpoint path)
             doc (admin/response-json resp)
             measured (when (or (not (:snapshot-view? test)) (true? (get doc "snapshot_view")))
@@ -819,21 +820,21 @@
                                          (not (str/blank? (str (get-in b ["usage" "error"] ""))))))))
               {:keys [resp document acct-resp acct-doc info-resp info-doc]}
               (if legacy-mode?
-                (let [r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))]
+                (let [r (probe-admin http test endpoint (:data-usage admin/paths))]
                   {:resp r :document (admin/response-json r)})
                 (loop [attempt 0
-                       r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                       r (probe-admin http test endpoint (:data-usage admin/paths))
                        d (admin/response-json r)]
-                  (let [ar (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+                  (let [ar (probe-admin http test endpoint (:account-info admin/paths))
                         ad (admin/response-json ar)
-                        ir (probe-admin http test endpoint (:info admin/paths))
+                        ir (probe-admin http test endpoint (:cluster admin/paths))
                         id (admin/response-json ir)]
                     (if (and (< attempt 2)
                              (http-2xx? (:status r))
                              (http-2xx? (:status ir))
                              (true? (get d "usage_snapshot_converged"))
                              (info-unavail? id))
-                      (let [nr (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                      (let [nr (probe-admin http test endpoint (:data-usage admin/paths))
                             nd (admin/response-json nr)]
                         (if (and (http-2xx? (:status nr))
                                  (not= (pub-key d) (pub-key nd)))

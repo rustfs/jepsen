@@ -545,6 +545,7 @@
   (some (fn [member]
           (try
             (let [resp (admin/scanner-status! {:http http
+                                               :observation-route (admin/observation-route test)
                                                :endpoint (topo/endpoint-url member (:s3-port test 9000))
                                                :access-key (:access-key test)
                                                :secret-key (:secret-key test)
@@ -586,6 +587,7 @@
     (loop []
       (let [resp (try
                    (admin/data-usage! {:http http
+                                       :observation-route (admin/observation-route test)
                                        :endpoint endpoint
                                        :access-key (:access-key test)
                                        :secret-key (:secret-key test)
@@ -855,6 +857,7 @@
         :telemetry-poll
         (try
           (let [resp (admin/scanner-status! {:http http
+                                             :observation-route (admin/observation-route test)
                                              :endpoint endpoint
                                              :access-key (:access-key test)
                                              :secret-key (:secret-key test)
