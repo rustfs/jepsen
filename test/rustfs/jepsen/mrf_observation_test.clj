@@ -58,7 +58,11 @@
           (is (= [{:type :undischarged-mrf-loop :pending (bigdec active)}] (:errors result))))))
     (testing "a missing or timed-out owner cannot prove convergence"
       (is (= :unknown (:valid? (verify nil))))
-      (is (= :unknown (:valid? (verify (assoc-in (last-page 0 720) ["nodes" 0 "state"] "timed_out"))))))
+      (is (= :unknown (:valid? (verify (-> (last-page 0 720)
+                                          (assoc "pageComplete" false)
+                                          (dissoc "pending_count" "scanner_heal_executed" "read_repair_executed" "recreate_failed_loops")
+                                          (assoc-in ["nodes" 0 "state"] "timed_out")
+                                          (update-in ["nodes" 0] dissoc "reply")))))))
     (testing "poll again until the final owner has cleared its durable repairs"
       (let [polls (atom 0)
             final-owner #(if (= 1 (swap! polls inc)) (last-page 1332 180) (last-page 0 360))
@@ -100,3 +104,22 @@
         (is (false? (:valid? (run-mrf (head s) (head l)
                                      (assoc routes (str (:mrf-responsibilities admin/paths) "?cursor=token")
                                             (tail unreadable))))))))))
+
+(deftest same-set-fixture-rejects-unsupported-layouts
+  (doseq [test [{:nodes ["n1" "n2"] :topology :4x4}
+                {:nodes ["n1" "n2" "n3" "n4"] :topology :4x2}
+                {:nodes ["n1" "n2" "n3" "n4"] :topology :4x4 :pools 2}]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"disposable single-pool"
+                          (#'sw/same-set-rejoin! test nil "fixture")))))
+
+(deftest same-set-physical-proof-is-required
+  (let [check (:checker (sw/scanner-mrf-discharge-workload {:bucket "fixture"}))
+        verify (fn [proof]
+                 (checker/check check {} [{:type :ok :f :scanner-mrf-verify
+                                           :value {:pending-mrf 0 :recreate-failed-loops 0
+                                                   :scanner-heal-executed 1 :read-repair-executed 1
+                                                   :stranded-backup-converged? true :valid-child-preserved? true
+                                                   :same-set-recovered? proof}}] {}))]
+    (is (true? (:valid? (verify true))))
+    (is (= :unknown (:valid? (verify nil))))
+    (is (= [{:type :same-set-repair-incomplete}] (:errors (verify false))))))

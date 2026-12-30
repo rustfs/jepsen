@@ -580,6 +580,37 @@
         (finally (s3/close-client! conn))))
     (catch Exception e {:error (.getMessage e)})))
 
+(defn- same-set-rejoin! [test conn bucket]
+  (let [nodes (topo/site-a-nodes test)
+        peer (last nodes)
+        prefix (str "mrf/rejoin-" (random-uuid))
+        residue (mapv #(str prefix "/residue-" %) (range 16))
+        repair (str prefix "/repair")]
+    (when-not (and (= :4x4 (:topology test)) (= 4 (count nodes))
+                   (= 1 (db/active-pool-count test)) (re-matches #"[a-z0-9][a-z0-9.-]+" bucket))
+      (throw (ex-info "Same-set MRF requires a disposable single-pool 4x4 fixture" {})))
+    (doseq [k residue] (s3/put-object! conn bucket k "inline-residue"))
+    ;; Preserve one copy per host and move only freshly seeded fixture files.
+    (c/on-nodes test nodes
+                (fn [_ _]
+                  (c/su
+                   (c/exec :bash :-ec
+                           (str/join "; " (for [k residue d (range 1 5)
+                                               :let [path (str (topo/data-dir d) "/" bucket "/" k "/xl.meta")]]
+                                            (str "test -s " path
+                                                 (when (> d 1) (str "; mv " path " " path ".held-11068")))))))))
+    (let [written (try
+                    (c/on-nodes test [peer] (fn [t n] (c/su (db/stop-node! t n))))
+                    (let [result (s3/put-object! conn bucket repair "acknowledged-during-outage")]
+                      (c/on-nodes test [peer]
+                                  (fn [_ _] (c/su (doseq [d (range 1 5)]
+                                                    (c/exec :test :! :-e (str (topo/data-dir d) "/" bucket "/" repair "/xl.meta"))))))
+                      result)
+                    (finally
+                      (c/on-nodes test [peer] (fn [t n] (c/su (db/start-node! t n))))
+                      (db/wait-ready! test peer)))]
+      {:residue residue :repair {:key repair :sha256 (:sha256 written)}})))
+
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
   (open! [this test node]
@@ -643,6 +674,8 @@
 
               :scanner-mrf-discharge
               (do
+                (when (= "1" (System/getenv "JEPSEN_MRF_SAME_SET"))
+                  (swap! state assoc :same-set (same-set-rejoin! test c bucket)))
                 (try
                   (let [child-k "mrf/parent/valid-child-0"
                         child-res (s3/put-object! c bucket child-k "mrf-valid-child-payload")
@@ -927,6 +960,8 @@
 
         (:scanner-mrf-poll :scanner-delete-recovery-poll)
         (let [route (if (= :scanner-mrf-poll (:f op)) :mrf-status :delete-recovery)
+              _ (doseq [key (get-in @state [:same-set :residue])]
+                  (try (s3/get-object! conn bucket key) (catch Exception _ nil)))
               resp (probe-admin http test endpoint (route admin/paths))
               document (admin/response-json resp)]
           (when (and (= :scanner-mrf-poll (:f op)) (:read-repair-key @state) conn)
@@ -1129,6 +1164,18 @@
                             (when (some? pending) (count-stranded-backups! test bucket)))
               stranded-ok? (when (number? bkp-count) (zero? bkp-count))
               valid-child (:valid-child @state)
+              repair (get-in @state [:same-set :repair])
+              recovered? (when repair
+                           (try
+                             (let [paths (for [d (range 1 5)] (str (topo/data-dir d) "/" bucket "/" (:key repair) "/xl.meta"))
+                                   script (str "for p in " (str/join " " paths) "; do test -s $p || { echo missing; exit 0; }; done; echo ok")
+                                   results (c/on-nodes test (topo/site-a-nodes test)
+                                                       (fn [_ _] (c/su (c/exec :bash :-c script))))]
+                               (when (= 4 (count results))
+                                 (and (every? #{"ok"} (vals results))
+                                      (seq (:sha256 repair))
+                                      (= (:sha256 repair) (:sha256 (s3/get-object! conn bucket (:key repair)))))))
+                             (catch Exception _ nil)))
               valid-child-ok? (when valid-child
                                 (try
                                   (= (:sha256 valid-child)
@@ -1139,6 +1186,7 @@
                                  :admin-unavailable? (not (:complete? coverage))
                                  :mrf-coverage coverage
                                  :observed doc}
+                          repair (assoc :same-set-recovered? recovered?)
                           (some? bg-heal) (assoc :background-heal bg-heal)
                           (boolean? readable?) (assoc :checkpoint-readable? readable?)
                           (number? admission-failures) (assoc :durable-admission-failures admission-failures)

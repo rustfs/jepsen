@@ -995,6 +995,9 @@
               (and v (pos? (or (:pending-mrf v) 0)))
               (conj {:type :undischarged-mrf-loop :pending (:pending-mrf v)})
 
+              (and v (false? (:same-set-recovered? raw)))
+              (conj {:type :same-set-repair-incomplete})
+
               (and v (pos? (or (:recreate-failed-loops v) 0)))
               (conj {:type :absent-object-recreate-failed-loop :count (:recreate-failed-loops v)})
 
@@ -1009,7 +1012,10 @@
 
               (and v (false? (:valid-child-preserved? v)))
               (conj {:type :parent-heal-deleted-valid-child}))]
-        (let [res (verdict :scanner-mrf-verify final-op v errors)]
+        (let [res (verdict :scanner-mrf-verify final-op v errors)
+              res (if (and (contains? raw :same-set-recovered?) (nil? (:same-set-recovered? raw)) (empty? errors))
+                    (-> res (assoc :valid? :unknown) (update :missing-evidence conj :same-set-recovered?))
+                    res)]
           (if (and (seq nodes) (or (not covered?) (not (true? (:checkpoint-readable? raw)))))
             (-> res
                 (assoc :valid? (if (seq errors) false :unknown))
