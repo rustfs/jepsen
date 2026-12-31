@@ -16,6 +16,7 @@
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-checkers :as scheck]
             [rustfs.jepsen.scanner-hdd-debt :as hdd-debt]
+            [rustfs.jepsen.scanner-prefix-usage :as prefix-usage]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- node-client
@@ -630,7 +631,9 @@
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
   (open! [this test node]
-    (let [target-node (topo/site-a-peer-for-node test node)]
+    (let [target-node (if (= domain :scanner-prefix-usage)
+                        (first (topo/site-a-nodes test))
+                        (topo/site-a-peer-for-node test node))]
       (assoc this
              :conn (node-client test target-node)
              :http (admin/make-http-client (:request-timeout-ms test 5000))
@@ -763,6 +766,9 @@
   (invoke! [_ test op]
     (let [endpoint (topo/endpoint-url node (:s3-port test))]
       (case (:f op)
+        :scanner-prefix-read
+        (prefix-usage/observe! #(probe-admin http test endpoint %) bucket test op)
+
         :scanner-put
         (let [{:keys [key body seed size]} (:value op)
               payload (cond
@@ -1624,8 +1630,7 @@
     (s3/close-client! conn)
     (admin/close-http-client! http)))
 
-(defn- mk-scanner-workload
-  [domain opts gen-fn final-f chk]
+(defn- scanner-fixture [domain opts]
   {:client (ScannerJepsenClient. nil nil nil (:bucket opts) domain (atom {:written {} :deleted #{} :key-locks {}}))
    :db-env {:RUSTFS_SCANNER_ENABLED "true"
             :RUSTFS_SCANNER_CYCLE "5"
@@ -1635,10 +1640,18 @@
             :RUSTFS_HEAL_MRF_ENABLE "true"
             :RUSTFS_SHARD_INTEGRITY_WRITE "true"
             :RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED "true"
-            :RUSTFS_ILM_DEBUG_DAY_SECS "10"}
-   :generator gen-fn
-   :final-generator (gen/once {:type :invoke :f final-f})
-   :checker chk})
+            :RUSTFS_ILM_DEBUG_DAY_SECS "10"}})
+
+(defn- mk-scanner-workload [domain opts gen-fn final-f chk]
+  (assoc (scanner-fixture domain opts)
+         :generator gen-fn
+         :final-generator (gen/once {:type :invoke :f final-f})
+         :checker chk))
+
+(defn scanner-prefix-usage-workload [opts]
+  (let [opts (assoc opts :bucket (str "prefix-" (random-uuid)))]
+    (merge (scanner-fixture :scanner-prefix-usage opts)
+           (prefix-usage/generators opts))))
 
 (defn scanner-checkpoint-failover-workload
   [opts]

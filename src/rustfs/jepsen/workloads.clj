@@ -1011,6 +1011,7 @@
    :list-pressure lp/workload
    :s3-tables-merge ino/workload
    :scanner-hot-observation hot/workload
+   :scanner-prefix-usage swork/scanner-prefix-usage-workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :mixed-version-replication mixed-repl/workload
    :ec0-fail-closed (partial shard/workload 0)

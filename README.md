@@ -60,6 +60,12 @@ The proposed `accountinfo?view=snapshot` bucket field `observed_usage` carries `
 
 Run `lein test rustfs.jepsen.scanner-hot-observation-test` without a cluster for the generator, wire decoding and mutation tests. They replay an accepted history, inject individual regressions while keeping the final result healthy, and separately invalidate the final certificate and inventory.
 
+### Concurrent prefix usage reads
+
+Run `lein run test --workload scanner-prefix-usage --topology 4x4 --pools 1 --faults none --concurrency 4 --time-limit 10 --scanner-usage-wait-sec 75` on a disposable single-set cluster. The scanner client pins all requests to one node and creates a fresh bucket. A write to one prefix triggers a burst of two identical reads, a read with another limit and a sibling prefix read. The checker requires overlapping same-key operations, correct scopes, bounded responses and eventual exact counts and sizes for both prefixes. Missing overlap or transport failures make the result inconclusive. Server-side load counts need separate instrumentation.
+
+Run `lein test rustfs.jepsen.scanner-prefix-usage-test` locally for simulated histories and negative controls.
+
 ## Nemesis Fault Matrix
 
 Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):
