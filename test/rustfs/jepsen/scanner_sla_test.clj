@@ -610,9 +610,9 @@
     (is (contains? workloads/scanner-workloads :scanner-foreground-sla))
     (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
     (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
-    (is (= "/rustfs/admin/v3/site-replication/add" (:site-repl-add admin/paths)))
-    (is (= "/rustfs/admin/v3/site-replication/remove" (:site-repl-remove admin/paths)))
-    (is (= "/rustfs/admin/v3/site-replication/resync/op" (:site-repl-resync admin/paths)))))
+    (is (= "/rustfs/admin/v3/site-replication/add" (:site-repl-add admin/historical-paths)))
+    (is (= "/rustfs/admin/v3/site-replication/remove" (:site-repl-remove admin/historical-paths)))
+    (is (= "/rustfs/admin/v3/site-replication/resync/op" (:site-repl-resync admin/historical-paths)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Admin v3/v4 Request Serialization & Response Contract Tests
@@ -625,7 +625,8 @@
                                            (reset! captured req)
                                            {:status 200 :body "{\"success\":true}"})]
         (let [resp (admin/site-replication-add!
-                    {:endpoint "http://a1:9000"
+                    {:observation-route {:historical? true}
+          :endpoint "http://a1:9000"
                      :sites [{:name "site-a" :endpoints "http://a1:9000" :access-key "ak" :secret-key "sk"}
                              {:name "site-b" :endpoint "http://b1:9000" :access-key "ak" :secret-key "sk"}]})]
           (is (= "PUT" (:method @captured)))
@@ -644,7 +645,8 @@
                                            (reset! captured req)
                                            {:status 200 :body "{}"})]
         (admin/site-replication-resync!
-         {:endpoint "http://a1:9000"
+         {:observation-route {:historical? true}
+          :endpoint "http://a1:9000"
           :operation "start"
           :deployment-id "dep-site-b"
           :peer-endpoint "http://b1:9000"})
@@ -653,7 +655,7 @@
         (is (str/includes? (:body @captured) "\"deploymentId\":\"dep-site-b\""))
         (is (str/includes? (:body @captured) "\"endpoint\":\"http://b1:9000\"")))))
 
-  (testing "background-heal-status! uses POST and parses camelCase BgHealStatus without fake zero counts"
+  (testing "background-heal-status! uses V5 GET and still parses historical BgHealStatus without fake zero counts"
     (let [captured (atom nil)]
       (with-redefs [admin/admin-request! (fn [req]
                                            (reset! captured req)
@@ -661,8 +663,8 @@
                                             :body "{\"healQueueLength\":2,\"healActiveTasks\":1,\"healOperations\":9}"})]
         (let [resp (admin/background-heal-status! {:endpoint "http://a1:9000"})
               parsed (admin/parse-background-heal-status resp)]
-          (is (= "POST" (:method @captured)))
-          (is (= "/rustfs/admin/v3/background-heal/status" (:path @captured)))
+          (is (= "GET" (:method @captured)))
+          (is (= "/rustfs/admin/v5/backgroundHeal" (:path @captured)))
           (is (= {:queue-length 2 :active-tasks 1 :operations 9
                   :healed-items nil :read-repair-count nil :eexist-failures nil}
                  parsed))))
@@ -681,9 +683,10 @@
                                            (swap! paths-seen conj (:path req))
                                            {:status 200 :body "{\"TotalFailedCount\":3,\"QueuedCount\":2}"})]
         (let [resp (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl"})
-              _ (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl" :aggregate? false})
+              _ (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl" :aggregate? false
+                                          :observation-route {:historical? true}})
               counts (admin/parse-replication-mrf-counts resp)]
-          (is (= ["/rustfs/admin/v3/replication/mrf?bucket=bkt-bucket-repl&aggregate=true"
+          (is (= ["/rustfs/admin/v5/replicationFailures?bucket=bkt-bucket-repl&view=DETAIL"
                   "/rustfs/admin/v3/replication/mrf?bucket=bkt-bucket-repl"]
                  @paths-seen))
           (is (= 2 (:queued counts)))

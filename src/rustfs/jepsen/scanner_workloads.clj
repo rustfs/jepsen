@@ -463,6 +463,7 @@
       (let [resp (admin/set-remote-replication-target!
                   {:http h
                    :endpoint endpoint
+                   :observation-route (admin/observation-route test)
                    :source-bucket bucket
                    :target-bucket target-bkt
                    :target-endpoint target-ep
@@ -470,12 +471,7 @@
                    :target-secret-key (:secret-key test)
                    :access-key (:access-key test)
                    :secret-key (:secret-key test)})
-            raw-arn (when (and (number? (:status resp)) (<= 200 (:status resp) 299))
-                      (let [parsed (admin/response-json resp)]
-                        (cond
-                          (string? parsed) parsed
-                          (string? (get parsed "arn")) (get parsed "arn")
-                          :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+            raw-arn (admin/replication-target-arn resp)]
         (when (seq raw-arn)
           (s3/put-bucket-replication! c bucket raw-arn
                                       :rule-id "s6-repl-backfill"
@@ -1113,7 +1109,7 @@
                                       (true? (get doc "usage_snapshot_converged"))
                                       (not (str/includes? (str/lower-case pub-reason) "floor_load_failed"))))
               ilm-decrement-ok? (when (and measured (some? visible)
-                                           (or ilm-seeded-key (seq deleted) (map? (get ilm-doc "lifecycle_expiry"))))
+                                           (or ilm-seeded-key (seq deleted) (map? (admin/expiry-counters ilm-doc))))
                                   (== (:observed-objects measured) (count visible)))
               ;; Also run a post-certification quota probe when measured is certified so quota-503-count is always populated
               post-q-resp (when (and measured (not (:scanner-append-only? test)))
@@ -1152,6 +1148,7 @@
               (mrf/await-discharge test #(probe-admin http test endpoint %))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
@@ -1244,6 +1241,7 @@
               scan-snap (:scan-snap wait-res)
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
@@ -1348,6 +1346,7 @@
               (loop []
                 (let [mrf-resp (try
                                  (admin/replication-mrf! {:http http
+                                                          :observation-route (admin/observation-route test)
                                                           :endpoint endpoint
                                                           :bucket bucket
                                                           :aggregate? true
@@ -1364,6 +1363,7 @@
                     (do (Thread/sleep 500) (recur)))))
               tier-stats-resp (try
                                 (admin/tier-stats! {:http http
+                                                    :observation-route (admin/observation-route test)
                                                     :endpoint endpoint
                                                     :access-key (:access-key test)
                                                     :secret-key (:secret-key test)
@@ -1380,8 +1380,8 @@
                                  (when (every? some? statuses)
                                    (every? #{:visible} statuses))))
               already-del-storm (cond
-                                  (number? (get-in ilm-doc ["lifecycle_expiry" "delete_failed"]))
-                                  (long (get-in ilm-doc ["lifecycle_expiry" "delete_failed"]))
+                                  (number? (get (admin/expiry-counters ilm-doc) "delete_failed"))
+                                  (long (get (admin/expiry-counters ilm-doc) "delete_failed"))
                                   (number? (get-in scan-doc ["metrics" "lifecycle_expiry" "delete_failed"]))
                                   (long (get-in scan-doc ["metrics" "lifecycle_expiry" "delete_failed"]))
                                   :else nil)
@@ -1445,6 +1445,8 @@
                                               (long (get ilm-map "delete_restored_version" 0))))))
               configured-tiers (when (map? tier-stats-doc)
                                  (cond
+                                   (= "tierStats" (get tier-stats-doc "name"))
+                                   (when (vector? (get tier-stats-doc "entries")) (get tier-stats-doc "entries"))
                                    (map? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (sequential? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (map? (get tier-stats-doc "TierStats")) (get tier-stats-doc "TierStats")
@@ -1470,7 +1472,7 @@
                  :value (cond-> {:admin-status (:status resp)
                                  :ilm-expiry-status (:status ilm-resp)
                                  :lifetime-ilm (get-in scan-doc ["metrics" "life_time_ilm"])
-                                 :lifecycle-expiry (get ilm-doc "lifecycle_expiry")
+                                 :lifecycle-expiry (admin/expiry-counters ilm-doc)
                                  :repl-config-reloads (long (or repl-config-reloads 0))}
                           (boolean? still-present?) (assoc :deleted-rule-still-expiring? (not still-present?))
                           (number? already-del-storm) (assoc :already-deleted-error-storm already-del-storm)
@@ -1489,7 +1491,7 @@
               scan-doc (admin/response-json resp)
               snapshot (scanner-snapshot scan-doc)
               storage-doc (admin/response-json (probe-admin http test endpoint (:storage-info admin/paths)))
-              cache-doc (admin/response-json (probe-admin http test endpoint (:object-data-cache-stats admin/paths)))
+              cache-doc (admin/cache-counts (admin/response-json (probe-admin http test endpoint (:object-data-cache-stats admin/paths))))
               rebal-doc (admin/response-json (probe-admin http test endpoint (:rebalance-status admin/paths)))
               offline-disks (get-in storage-doc ["backend" "offlineDisks"])
               list-result (try (s3/list-objects! conn bucket) :ok

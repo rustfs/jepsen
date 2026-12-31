@@ -49,7 +49,7 @@
                                "scanner_heal_executed" executed "read_repair_executed" executed
                                "nodes" [(row 4 :summary)])
                         (assoc-in ["nodes" 0 "reply" "summary" "activeResponsibilityCount"] active)))
-        tail-path (str (:mrf-status admin/paths) "?cursor=last")
+        tail-path (str (:mrf-status admin/paths) "&cursor=last")
         verify #(run-mrf first-page listing {tail-path %} nodes)]
     (testing "scanner activity and empty siblings do not discharge the final peer"
       (doseq [[active executed] [[1332 180] [1312 360] [1 540]]]
@@ -97,12 +97,12 @@
     (testing "independent summary and list cursors, including cyclic continuation"
       (let [head #(assoc % "nodes" [(first (get % "nodes"))] "nextCursor" "token")
             tail #(assoc % "nodes" [(last (get % "nodes"))])
-            routes {(str (:mrf-status admin/paths) "?cursor=token") (tail s)
-                    (str (:mrf-responsibilities admin/paths) "?cursor=token") (tail l)}]
+            routes {(str (:mrf-status admin/paths) "&cursor=token") (tail s)
+                    (str (:mrf-responsibilities admin/paths) "&cursor=token") (tail l)}]
         (is (true? (:valid? (run-mrf (head s) (head l) routes))))
-        (is (= :unknown (:valid? (run-mrf (head s) l {(str (:mrf-status admin/paths) "?cursor=token") (head s)}))))
+        (is (= :unknown (:valid? (run-mrf (head s) l {(str (:mrf-status admin/paths) "&cursor=token") (head s)}))))
         (is (false? (:valid? (run-mrf (head s) (head l)
-                                     (assoc routes (str (:mrf-responsibilities admin/paths) "?cursor=token")
+                                     (assoc routes (str (:mrf-responsibilities admin/paths) "&cursor=token")
                                             (tail unreadable))))))))))
 
 (deftest same-set-fixture-rejects-unsupported-layouts

@@ -241,10 +241,17 @@
 (defn- node-endpoint [test node]
   (topo/endpoint-url node (:s3-port test)))
 
+(defn- admin-options [test http node]
+  (merge (select-keys test [:access-key :secret-key])
+         {:http http :endpoint (node-endpoint test node)
+          :pool-endpoints (mapv #(node-endpoint test %) (:nodes test))
+          :observation-route (admin/observation-route test) :timeout-ms 20000}))
+
 (defn- request! [test http node route & [body]]
   (admin/admin-request!
    (merge (select-keys test [:access-key :secret-key])
           {:http http :endpoint (node-endpoint test node) :path (admin/paths route)
+           :observation-route (admin/observation-route test)
            :method (if body "POST" "GET")
            :body body :headers (if body {"content-type" "application/json"} {})
            :timeout-ms (if (#{:pool-maintenance-exit :pool-reload} route) 180000 20000)})))
@@ -253,13 +260,17 @@
   (admin/admin-request!
    (merge (select-keys test [:access-key :secret-key])
           {:http http :endpoint (node-endpoint test node) :path path
+           :observation-route (admin/observation-route test)
            :method "POST"
            :body body :headers (if (seq body) {"content-type" "application/json"} {})
            :timeout-ms 20000})))
 
 (defn- record-response!
   [trace test http node route & [body]]
-  (let [response (request! test http node route body)]
+  (let [response (if (#{:pool-maintenance-status :pool-maintenance-enter :pool-maintenance-exit
+                        :pool-config-check :pool-preflight :pool-reload} route)
+                   (admin/pool-request! (admin-options test http node) trace route body)
+                   (request! test http node route body))]
     (swap! trace conj {:node node :route route :status (:status response) :body (:body response)})
     response))
 
@@ -433,6 +444,7 @@
                    (extract-entry (get doc "message"))
                    (extract-entry (get doc "peerErrors"))
                    (extract-entry (get doc "candidatePools"))
+                   (extract-entry (get doc "issues"))
                    (extract-entry (get doc "checks")))
            (remove str/blank?)
            distinct
@@ -453,7 +465,7 @@
   #"new pool \d+ \(`[^`]+`\) has only \d+/\d+ reachable drives; all drives must be online before expansion")
 
 (defn classify-preflight-response
-  "Classify a `/rustfs/admin/v3/pools/preflight` HTTP response during hot
+  "Classify a `/rustfs/admin/v5/pools:preflightReload` HTTP response during hot
   expansion (Bug #17):
     - `:ready` (`:retryable? false`): preflight converged (`status=200`,
       `readyForHotReload=true`, `maintenanceActive=true`).
@@ -2467,9 +2479,8 @@
   "Verify that while cluster maintenance is active, rebalance and decommission
   are rejected (409 Conflict on multi-pool; never 2xx)."
   [trace test http coordinator multi-pool?]
-  (let [reb (raw-post! test http coordinator (:rebalance-start admin/paths) "")
-        decomm (raw-post! test http coordinator
-                          (str (:pool-decommission-start admin/paths) "?pool=0&by-id=true") "")]
+  (let [reb (raw-post! test http coordinator (:rebalance-start admin/paths) "{}")
+        decomm (admin/try-start-decommission! (admin-options test http coordinator))]
     (swap! trace conj {:node coordinator :route :rebalance-start-during-maintenance
                        :status (:status reb) :body (:body reb)})
     (swap! trace conj {:node coordinator :route :decommission-start-during-maintenance
@@ -2910,7 +2921,7 @@
     {:steps steps :restarted after-rolling :objects objects}))
 
 (defn classify-rebalance-status
-  "Pure classifier for `GET /rustfs/admin/v3/rebalance/status` polling.
+  "Pure classifier for `GET /rustfs/admin/v5/rebalance?view=DETAIL` polling.
   Requires a non-blank `rebalance-id` matching the response document and
   strictly delegates to `admin/movement-state` (requiring positive movement
   counters for `:completed`; stale IDs and zero-movement completed entries
@@ -2994,7 +3005,7 @@
      :objects objects}))
 
 (defn classify-decommission-rebalance-probe
-  "Decide the outcome of probing `POST /rustfs/admin/v3/rebalance/start` during
+  "Decide the outcome of probing `POST /rustfs/admin/v5/cluster:startRebalance` during
   pool decommission:
     - `:skip-already-completed` when pre-probe status is already `:completed`
     - `:decommission-failed` when pre-probe or post-probe status is `:failed`
@@ -3073,7 +3084,7 @@
             :decommission-failed
             (throw (ex-info "Pool decommission failed before conflict probe." {:response pre-resp}))
 
-            (let [reb (raw-post! test http coordinator (:rebalance-start admin/paths) "")
+            (let [reb (raw-post! test http coordinator (:rebalance-start admin/paths) "{}")
                   reb-doc (admin/parse-json-body reb)
                   reb-id (when (map? reb-doc) (get reb-doc "id"))
                   post-resp (record-response! trace test http coordinator :pool-decommission)
@@ -3151,8 +3162,7 @@
           (ready! test remaining)))
       ;; Single-pool decommission safety: retiring the last surviving pool must be rejected.
       (when (== 1 new-pool-count)
-        (let [last-pool-attempt (raw-post! test http coordinator
-                                           (str (:pool-decommission-start admin/paths) "?pool=0&by-id=true") "")]
+        (let [last-pool-attempt (admin/try-start-decommission! (admin-options test http coordinator))]
           (swap! trace conj {:node coordinator :route :decommission-last-pool-check
                              :status (:status last-pool-attempt) :body (:body last-pool-attempt)})
           (require! (not (<= 200 (:status last-pool-attempt) 299))
@@ -3380,10 +3390,15 @@
                  (rejected-by-policy? scenario preflight-text)
                  (rejected-by-policy? scenario (:body preflight))))
         apply-rejected?
-        (if (= 412 apply-status)
+        (cond
+          (:unplanned-reload-rejected? apply-response)
+          (and (= 400 apply-status) (false? (get preflight-doc "valid"))
+               (seq (get preflight-doc "issues")) (not (contains? preflight-doc "planId")))
+          (= 412 apply-status)
           (and (string? (:body apply-response))
                (rejected-by-policy? scenario
                                     (second (re-matches maintenance-precondition-error (str/trim (:body apply-response))))))
+          :else
           (and (#{400 409 422} apply-status)
                (or (rejected-by-policy? scenario apply-text)
                    (rejected-by-policy? scenario (:body apply-response)))))]
@@ -3412,7 +3427,10 @@
                               (>= (System/nanoTime) deadline))
                         reply
                         (do (Thread/sleep 750) (recur)))))
-        apply-response (record-response! trace test http coordinator :pool-maintenance-exit "{\"apply\":true}")
+        apply-response (if (and (false? (get (admin/response-json preflight) "valid"))
+                                (seq (get (admin/response-json preflight) "issues")))
+                         (admin/reject-unplanned-reload! (admin-options test http coordinator) trace)
+                         (record-response! trace test http coordinator :pool-maintenance-exit "{\"apply\":true}"))
         verdict (evaluate-hot-rejection scenario check preflight apply-response)]
     (require! (:valid? verdict)
               "The invalid topology did not produce a concrete RustFS policy rejection."
@@ -3860,7 +3878,7 @@
   (let [remaining (- deadline (recovery-ms))]
     (if (pos? remaining)
       (try
-        (let [response (admin/admin-request! {:http http :endpoint endpoint :path path
+        (let [response (admin/admin-request! {:observation-route (admin/observation-route test) :http http :endpoint endpoint :path path
                                               :timeout-ms (min remaining 2000)})]
           {:status (:status response) :body (admin/parse-json-body response)})
         (catch java.io.IOException _ {:status :unreachable}))

@@ -661,6 +661,7 @@
                                                      :filter-lock-types? false})
                 cache-resp (try
                              (admin/get-object-data-cache-stats! {:http http
+                                                                  :observation-route (admin/observation-route test)
                                                                   :endpoint endpoint
                                                                   :access-key (:access-key test)
                                                                   :secret-key (:secret-key test)})

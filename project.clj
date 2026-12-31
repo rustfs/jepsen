@@ -6,6 +6,7 @@
   ;; AWS SDK v2 transitively references SLF4J 1.7; pin SLF4J 2.0.16 to match
   ;; Jepsen 0.3.16's Logback 1.5 runtime cleanly.
   :dependencies [[org.clojure/clojure "1.12.7"]
+                 [org.clojure/data.json "2.5.1"]
                  [org.slf4j/slf4j-api "2.0.16"]
                  [jepsen "0.3.16"]
                  [software.amazon.awssdk/s3 "2.29.45" :exclusions [org.slf4j/slf4j-api]]

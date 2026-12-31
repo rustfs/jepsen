@@ -40,12 +40,13 @@
       (s3/put-object! src bucket object-key payload)
       (let [response (admin/set-remote-replication-target!
                       (assoc (request-options test source http)
+                             :observation-route (admin/observation-route test)
                              :source-bucket bucket
                              :target-bucket replica
                              :target-endpoint (endpoint test target)
                              :target-access-key (:access-key test)
                              :target-secret-key (:secret-key test)))
-            arn (admin/response-json response)]
+            arn (admin/replication-target-arn response)]
         (when-not (and (string? arn) (str/starts-with? arn "arn:"))
           (throw (ex-info "Failed to register the replication target" {:status (:status response)})))
         (s3/put-bucket-replication! src bucket arn

@@ -433,14 +433,14 @@
                      :worm-bucket worm-bkt
                      :worm {"xpool-worm-0" {:version-id (:version-id w-res) :sha256 (:sha256 w-res)}}
                      :last-etag (:etag seed-res)))
-            (let [p-resp (try (admin/admin-request! {:http h :endpoint ep :path (:pools-list admin/paths)
+            (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http h :endpoint ep :path (:pools-list admin/paths)
                                                      :access-key (:access-key test) :secret-key (:secret-key test)})
                               (catch Throwable _ nil))
                   pool-cnt (count (or (admin/pool-entries (when p-resp (admin/response-json p-resp))) []))]
               (swap! state assoc :pool-count pool-cnt)
               (when (>= pool-cnt 2)
                 (try
-                  (admin/start-pool-rebalance! {:http h :endpoint ep
+                  (admin/start-pool-rebalance! {:observation-route (admin/observation-route test) :http h :endpoint ep
                                                 :access-key (:access-key test) :secret-key (:secret-key test)
                                                 :budget-ms 15000})
                   (swap! state assoc :rebalance-started? true)
@@ -518,7 +518,7 @@
 
         :xpool-final-verify
         (try
-          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
+          (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http http :endpoint endpoint :path (:pools-list admin/paths)
                                                    :access-key (:access-key test) :secret-key (:secret-key test)})
                             (catch Throwable _ nil))
                 pools (admin/pool-entries (admin/response-json p-resp))
@@ -1202,7 +1202,7 @@
                     (and (topo/dual-site? (:topology test)) (seq site-b-ep))
                     (try
                       (let [r (admin/site-replication-add!
-                               {:http h :endpoint site-a-ep
+                               {:observation-route (admin/observation-route test) :http h :endpoint site-a-ep
                                 :sites [{:name "site-a" :endpoints site-a-ep
                                          :access-key (:access-key test) :secret-key (:secret-key test)}
                                         {:name "site-b" :endpoints site-b-ep
@@ -1695,7 +1695,7 @@
       :fresh-mrf-delete
       (if-let [keys (not-empty (:keys @state))]
         (try
-          (let [opts {:http http :endpoint endpoint :access-key (:access-key test)
+          (let [opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                       :secret-key (:secret-key test)}
                 candidate (if (get-in op [:value :held-only?])
                             (wait-for-held-delete-candidate opts bucket keys)
@@ -1718,7 +1718,7 @@
 
       :fresh-mrf-verify
       (try
-        (let [mrf-opts {:http http :endpoint endpoint :access-key (:access-key test)
+        (let [mrf-opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                         :secret-key (:secret-key test)}
               witnesses (:mrf-witnesses @state)
               topology (:topology (first witnesses))
@@ -1739,10 +1739,10 @@
                                    {:mrf-observation-complete? complete? :retained-witnesses retained}
                                    (do (Thread/sleep 1000) (recur))))))
               key-evidence (when (seq witnesses) (observe-deleted-mrf-keys test bucket witnesses))
-              resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
+              resp-r (admin/mrf-responsibilities! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)})
-              resp-c (admin/mrf-status! {:http http :endpoint endpoint
+              resp-c (admin/mrf-status! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                          :access-key (:access-key test)
                                          :secret-key (:secret-key test)})
               held (or (admin/extract-held-unverified-legacy-count resp-r)

@@ -116,7 +116,7 @@
 
 (defn- bootstrap-site-replication!
   "When running on `:dual-3x2`, bootstrap bidirectional Site A <-> Site B
-  site replication via `PUT /rustfs/admin/v3/site-replication/add` and verify
+  site replication via `POST /rustfs/admin/v5/siteReplication:addSites` and verify
   both HTTP 2xx status and JSON response body."
   [http test site-a-ep site-b-ep]
   (when (and (topo/dual-site? (:topology test))
@@ -124,7 +124,7 @@
              (not= site-a-ep site-b-ep))
     (try
       (let [resp (admin/site-replication-add!
-                  {:http http
+                  {:observation-route (admin/observation-route test) :http http
                    :endpoint site-a-ep
                    :sites [{:name "site-a"
                             :endpoints site-a-ep
@@ -172,6 +172,7 @@
       (let [tier-name "JEPSEN-ALL6-COLD"
             tresp (try
                     (admin/add-s3-tier! {:http http
+                                         :observation-route (admin/observation-route test)
                                          :endpoint site-a-ep
                                          :tier-name tier-name
                                          :target-endpoint site-b-ep
@@ -182,7 +183,7 @@
                                          :access-key (:access-key test)
                                          :secret-key (:secret-key test)})
                     (catch Throwable _ {:status 0}))
-            tier-ok? (and (number? (:status tresp)) (or (<= 200 (:status tresp) 299) (= 409 (:status tresp))))
+            tier-ok? (admin/tier-registered? tresp)
             rules (cond-> [{:id "all6-expire-short"
                             :prefix "exp/"
                             :expire-days 1}
@@ -274,6 +275,7 @@
                     (admin/set-remote-replication-target!
                      {:http http
                       :endpoint site-a-ep
+                      :observation-route (admin/observation-route test)
                       :source-bucket (:bucket-repl all-in-one-buckets)
                       :target-bucket (:repl-target all-in-one-buckets)
                       :target-endpoint site-b-ep
@@ -282,12 +284,7 @@
                       :access-key (:access-key test)
                       :secret-key (:secret-key test)})
                     (catch Throwable _ {:status 0}))
-            raw-arn (when (and (number? (:status rresp)) (<= 200 (:status rresp) 299))
-                      (let [parsed (admin/response-json rresp)]
-                        (cond
-                          (string? parsed) parsed
-                          (string? (get parsed "arn")) (get parsed "arn")
-                          :else (str/replace (str/trim (str (:body rresp))) #"^\"|\"$" ""))))]
+            raw-arn (admin/replication-target-arn rresp)]
         (when (seq raw-arn)
           (s3/put-bucket-replication! c-a (:bucket-repl all-in-one-buckets) raw-arn
                                       :rule-id "all6-bucket-repl"
@@ -976,6 +973,7 @@
                   (loop []
                     (let [r (try
                               (admin/replication-mrf! {:http http
+                                                       :observation-route (admin/observation-route test)
                                                        :endpoint site-a-ep
                                                        :bucket (:bucket-repl bkts)
                                                        :aggregate? true

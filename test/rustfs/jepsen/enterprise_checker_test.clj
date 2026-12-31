@@ -37,15 +37,15 @@
   (is (= 2 (count workloads/composite-workloads)))
   (is (= 14 (count workloads/advanced-workloads)))
   (is (= 2 (count workloads/upgrade-workloads)))
-  (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
-  (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
-  (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
-  (is (= "/rustfs/admin/v3/site-replication/info" (:site-repl-info admin/paths)))
-  (is (= "/rustfs/admin/v3/site-replication/status" (:site-repl-status admin/paths)))
+  (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/historical-paths)))
+  (is (= "/rustfs/admin/v5/replicationMetrics" (:replication-metrics admin/paths)))
+  (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/historical-paths)))
+  (is (= "/rustfs/admin/v3/site-replication/info" (:site-repl-info admin/historical-paths)))
+  (is (= "/rustfs/admin/v3/site-replication/status" (:site-repl-status admin/historical-paths)))
   (is (= "/rustfs/admin/v5/auditTargets" (:audit-targets admin/paths)))
-  (is (= "/rustfs/admin/v3/oidc/config" (:oidc-config admin/paths)))
-  (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/paths)))
-  (is (= "/rustfs/admin/v4/heal/mrf/cluster" (:mrf-status admin/paths)))
+  (is (= "/rustfs/admin/v5/identityProviders" (:oidc-config admin/paths)))
+  (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/historical-paths)))
+  (is (= "/rustfs/admin/v5/healResponsibilities?view=SUMMARY" (:mrf-status admin/paths)))
   (is (= "/rustfs/admin/v5/healJobs" (:heal admin/paths)))
   (is (= "/iceberg/v1/config" (:s3-tables-config admin/paths)))
   (is (= "/rustfs/admin/v5/buckets/my-bucket/quota?view=CONFIG" (admin/quota-bucket-path "my-bucket")))
@@ -171,9 +171,9 @@
         verify {:process 0 :type :invoke :f :migration-check}]
     (with-redefs [admin/admin-request!
                   (fn [{:keys [path]}]
-                    (is (= "/rustfs/admin/v3/on-demand-migration/fixture/status" path))
-                    {:status 200 :body (format (str "{\"configured\":true,\"enabled\":true,\"module_enabled\":true,"
-                                                   "\"counters\":{\"pulled_objects_total\":{\"inline\":%d}}}") @pulled)})
+                    (is (= "/rustfs/admin/v5/buckets/fixture/migrationStatus" path))
+                    {:status 200 :body (format (str "{\"configured\":true,\"enabled\":true,\"moduleEnabled\":true,\"name\":\"buckets/fixture/migrationStatus\","
+                                                   "\"counters\":{\"pulledObjectsTotal\":{\"inline\":\"%d\",\"background\":\"0\"}}}") @pulled)})
                   s3/get-object! (fn [_ bucket key]
                                    (is (= ["fixture" "source-only"] [bucket key]))
                                    {:sha256 @digest})]
@@ -583,7 +583,7 @@
                     s3/put-bucket-notification-webhook! (constantly :ok)
                     admin/make-http-client (constantly :h)
                     admin/close-http-client! (constantly nil)
-                    admin/set-webhook-notification-target! (constantly {:status 200 :body "{}"})
+                    admin/set-webhook-notification-target! (constantly {:status 200 :historical? true :body "{}"})
                     admin/list-notification-arns! (constantly {:status 200 :body "[\"arn:rustfs:sqs::jepsen:webhook\"]"})
                     admin/remove-webhook-notification-target! (constantly {:status 200 :body "{}"})
                     sink/start-sink! (constantly {:url "http://control:12345/webhook" :mode (atom :healthy)})

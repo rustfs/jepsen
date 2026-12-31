@@ -27,7 +27,7 @@
   (is (= "/rustfs/admin/v5/scanner?view=DETAIL" (:scanner-status admin/paths)))
   (is (= "/rustfs/admin/v5/account/usage?view=DETAIL" (:account-info admin/paths)))
   (is (= "/rustfs/admin/v5/dataUsage?view=DETAIL" (:data-usage admin/paths)))
-  (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/paths))))
+  (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/historical-paths))))
 
 (deftest scanner-checkpoint-failover-checker-test
   (let [chk (sc/scanner-checkpoint-failover-checker)
@@ -355,7 +355,7 @@
                                         {:versions []
                                          :delete-markers [{:key "ilm-repl/del-churn-0" :version-id "dm-1" :latest? true}]})
                     admin/admin-request! (fn [{:keys [path]}]
-                                           (if (clojure.string/includes? path "replication/mrf")
+                                           (if (clojure.string/includes? path "replicationFailures")
                                              {:status 200 :body "{\"PendingCount\":0,\"QueuedCount\":0,\"TotalFailedCount\":0,\"InFlightCount\":0}"}
                                              {:status 200 :body "{}"}))]
         (let [rel-op (client/invoke! c {:s3-port 9000}
@@ -403,7 +403,7 @@
                                             {:versions [{:key target-key :version-id "v1" :latest? true}]
                                              :delete-markers []})))
                     admin/admin-request! (fn [{:keys [path]}]
-                                           (if (clojure.string/includes? path "replication/mrf")
+                                           (if (clojure.string/includes? path "replicationFailures")
                                              {:status 200 :body "{\"PendingCount\":0,\"QueuedCount\":0,\"TotalFailedCount\":0,\"InFlightCount\":0}"}
                                              {:status 200 :body "{}"}))]
         (let [f1 (future

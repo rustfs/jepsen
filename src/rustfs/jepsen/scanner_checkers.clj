@@ -421,7 +421,7 @@
                                  (boolean (some-> (get bucket-views target-bucket) bucket-view-evidenced?))
                                  (boolean (some bucket-view-evidenced? (vals bucket-views)))))
         target (get bucket-views target-bucket)
-        ;; Strict /rustfs/admin/v3/info only serves certified/carried totals once
+        ;; Strict /rustfs/admin/v5/cluster?view=DETAIL only serves certified/carried totals once
         ;; BOTH datausageinfo and accountinfo independently certify/carry every
         ;; visible bucket and no uncertified observation projection or incomplete
         ;; snapshot is pending (#10828 / admin_server_info.rs).
@@ -667,7 +667,7 @@
 (defn- quiet-triad-verify-analysis
   "Verify numeric convergence, raw AccountInfo consistency, target-bucket
   identity, and certificate/incarnation fencing across `datausageinfo`,
-  `accountinfo`, and `/rustfs/admin/v3/info` on the quiet, post-fence
+  `accountinfo`, and `/rustfs/admin/v5/cluster?view=DETAIL` on the quiet, post-fence
   `:scanner-usage-verify` op. Synchronous equality is intentionally NOT enforced
   during active writes in `:scanner-usage-poll`.
 

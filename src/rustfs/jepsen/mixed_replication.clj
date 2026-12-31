@@ -57,10 +57,10 @@
                    :http http :endpoint (endpoint test a))]
     (try
       (let [resp (admin/set-remote-replication-target!
-                  (assoc req :source-bucket src :target-bucket dst :target-endpoint (endpoint test b)
+                  (assoc req :observation-route (admin/observation-route test)
+                         :source-bucket src :target-bucket dst :target-endpoint (endpoint test b)
                          :target-access-key (:access-key test) :target-secret-key (:secret-key test)))
-            doc (admin/response-json resp)
-            arn (if (string? doc) doc (get doc "arn"))]
+            arn (admin/replication-target-arn resp)]
         (when-not (and (string? arn) (str/starts-with? arn "arn:"))
           (throw (ex-info "Replication target was not registered" {:status (:status resp)})))
         (let [xml (config-xml arn)

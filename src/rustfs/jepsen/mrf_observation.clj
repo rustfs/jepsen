@@ -1,5 +1,5 @@
 (ns rustfs.jepsen.mrf-observation
-  "The v4 summary and legacy-responsibility list have independent cursors.
+  "The V5 summary and detailed responsibility list have independent cursors.
   A page can be complete without covering the whole cluster."
   (:require [clojure.string :as str]
             [rustfs.jepsen.admin :as admin]
@@ -9,7 +9,7 @@
 
 (defn- pages [fetch path]
   (loop [cursor nil seen #{} out []]
-    (let [resp (fetch (cond-> path cursor (str "?cursor=" (URLEncoder/encode ^String cursor StandardCharsets/UTF_8))))
+    (let [resp (fetch (cond-> path cursor (str "&cursor=" (URLEncoder/encode ^String cursor StandardCharsets/UTF_8))))
           doc (admin/response-json resp)
           next-cursor (get doc "nextCursor")
           out (conj out {:status (:status resp) :doc doc
