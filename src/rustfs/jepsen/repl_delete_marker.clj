@@ -330,6 +330,7 @@
                     read-in-flight (fn []
                                      (try
                                        (let [r (admin/replication-mrf! {:http http
+                                                                        :observation-route (admin/observation-route test)
                                                                         :endpoint endpoint
                                                                         :bucket bucket
                                                                         :aggregate? true

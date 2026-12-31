@@ -8,7 +8,7 @@
        `lifecycle_transition`, `usage_freshness`)
     2. `/rustfs/admin/v5/dataUsage?view=DETAIL`
     3. `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
-    4. `/rustfs/admin/v3/replicationmetrics` & `/rustfs/admin/v3/replication/mrf`
+    4. `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL` & `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
     5. `/rustfs/admin/v3/site-replication/status`
     6. Prometheus exposition endpoint (configurable `--metrics-path`, default `/metrics`)
 
@@ -506,8 +506,8 @@
     - `/rustfs/admin/v5/scanner?view=DETAIL`
     - `/rustfs/admin/v5/dataUsage?view=DETAIL`
     - `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
-    - `/rustfs/admin/v3/replicationmetrics`
-    - `/rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=true`
+    - `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL`
+    - `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
     - `/rustfs/admin/v3/site-replication/status`
     - Prometheus metrics endpoint (`(:metrics-path test \"/metrics\")`)."
   [http test node]

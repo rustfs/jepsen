@@ -35,6 +35,9 @@
         opts {:http http :endpoint (origin s3) :admin-endpoint (origin api)
               :access-key "test-user" :secret-key "test-signing-fixture"}
         read-all (fn [options]
+                   (admin/tier-stats! options)
+                   (admin/get-replication-metrics! (assoc options :bucket "photos"))
+                   (admin/replication-mrf! (assoc options :bucket "photos"))
                    (admin/background-heal-status! options)
                    (admin/mrf-status! options)
                    (admin/mrf-responsibilities! (assoc options :cursor "a+b"))
@@ -43,19 +46,27 @@
       (testing "current nodes never contact the object listener"
         (read-all opts)
         (is (empty? @objects))
-        (is (= [["GET" "/rustfs/admin/v5/backgroundHeal" true]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (admin/replication-mrf! (assoc opts :bucket "photos" :aggregate? false))))
+        (is (= [["GET" "/rustfs/admin/v5/tierStats" true]
+                ["GET" "/rustfs/admin/v5/replicationMetrics?bucket=photos&view=DETAIL" true]
+                ["GET" "/rustfs/admin/v5/replicationFailures?bucket=photos&view=DETAIL" true]
+                ["GET" "/rustfs/admin/v5/backgroundHeal" true]
                 ["GET" "/rustfs/admin/v5/healResponsibilities?view=SUMMARY" true]
                 ["GET" "/rustfs/admin/v5/healResponsibilities?view=DETAIL&cursor=a%2Bb" true]
                 ["GET" "/rustfs/admin/v5/nodes/peer/healResponsibilities/record?view=DETAIL" true]]
                @management)))
       (testing "only explicitly historical nodes retain the old methods and cursors"
         (read-all (assoc opts :observation-route (admin/observation-route {:version "1.0.7"})))
-        (is (= [["POST" "/rustfs/admin/v3/background-heal/status" true]
+        (is (= [["GET" "/rustfs/admin/v3/tier-stats" true]
+                ["GET" "/rustfs/admin/v3/replicationmetrics?bucket=photos" true]
+                ["GET" "/rustfs/admin/v3/replication/mrf?bucket=photos&aggregate=true" true]
+                ["POST" "/rustfs/admin/v3/background-heal/status" true]
                 ["GET" "/rustfs/admin/v4/heal/mrf/cluster" true]
                 ["GET" "/rustfs/admin/v4/heal/mrf/cluster/responsibilities?cursor=a%2Bb" true]
                 ["GET" "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/peer/record" true]]
                @objects))
-        (is (= 4 (count @management))))
+        (is (= 7 (count @management))))
       (finally
         (.stop api 0)
         (.stop s3 0)

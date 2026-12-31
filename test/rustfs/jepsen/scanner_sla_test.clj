@@ -681,9 +681,10 @@
                                            (swap! paths-seen conj (:path req))
                                            {:status 200 :body "{\"TotalFailedCount\":3,\"QueuedCount\":2}"})]
         (let [resp (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl"})
-              _ (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl" :aggregate? false})
+              _ (admin/replication-mrf! {:endpoint "http://a1:9000" :bucket "bkt-bucket-repl" :aggregate? false
+                                          :observation-route {:historical? true}})
               counts (admin/parse-replication-mrf-counts resp)]
-          (is (= ["/rustfs/admin/v3/replication/mrf?bucket=bkt-bucket-repl&aggregate=true"
+          (is (= ["/rustfs/admin/v5/replicationFailures?bucket=bkt-bucket-repl&view=DETAIL"
                   "/rustfs/admin/v3/replication/mrf?bucket=bkt-bucket-repl"]
                  @paths-seen))
           (is (= 2 (:queued counts)))

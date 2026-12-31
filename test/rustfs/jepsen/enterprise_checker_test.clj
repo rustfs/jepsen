@@ -38,7 +38,7 @@
   (is (= 14 (count workloads/advanced-workloads)))
   (is (= 2 (count workloads/upgrade-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
-  (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
+  (is (= "/rustfs/admin/v5/replicationMetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
   (is (= "/rustfs/admin/v3/site-replication/info" (:site-repl-info admin/paths)))
   (is (= "/rustfs/admin/v3/site-replication/status" (:site-repl-status admin/paths)))

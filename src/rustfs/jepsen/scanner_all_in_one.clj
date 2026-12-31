@@ -976,6 +976,7 @@
                   (loop []
                     (let [r (try
                               (admin/replication-mrf! {:http http
+                                                       :observation-route (admin/observation-route test)
                                                        :endpoint site-a-ep
                                                        :bucket (:bucket-repl bkts)
                                                        :aggregate? true

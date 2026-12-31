@@ -1350,6 +1350,7 @@
               (loop []
                 (let [mrf-resp (try
                                  (admin/replication-mrf! {:http http
+                                                          :observation-route (admin/observation-route test)
                                                           :endpoint endpoint
                                                           :bucket bucket
                                                           :aggregate? true
@@ -1366,6 +1367,7 @@
                     (do (Thread/sleep 500) (recur)))))
               tier-stats-resp (try
                                 (admin/tier-stats! {:http http
+                                                    :observation-route (admin/observation-route test)
                                                     :endpoint endpoint
                                                     :access-key (:access-key test)
                                                     :secret-key (:secret-key test)
@@ -1447,6 +1449,8 @@
                                               (long (get ilm-map "delete_restored_version" 0))))))
               configured-tiers (when (map? tier-stats-doc)
                                  (cond
+                                   (= "tierStats" (get tier-stats-doc "name"))
+                                   (when (vector? (get tier-stats-doc "entries")) (get tier-stats-doc "entries"))
                                    (map? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (sequential? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (map? (get tier-stats-doc "TierStats")) (get tier-stats-doc "TierStats")

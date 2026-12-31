@@ -200,7 +200,8 @@
      :port port}))
 
 (def ^:private historical-reads
-  {"/rustfs/admin/v5/backgroundHeal" "/rustfs/admin/v3/background-heal/status"
+  {"/rustfs/admin/v5/tierStats" "/rustfs/admin/v3/tier-stats"
+   "/rustfs/admin/v5/backgroundHeal" "/rustfs/admin/v3/background-heal/status"
    "/rustfs/admin/v5/healthReport?view=DETAIL" "/rustfs/admin/v3/healthinfo"
    "/rustfs/admin/v5/replacementRecovery?view=DETAIL" "/rustfs/admin/v4/heal/replacement-recovery"
    "/rustfs/admin/v5/scanner?view=DETAIL" "/rustfs/admin/v3/scanner/status"
@@ -214,6 +215,10 @@
 
 (defn- historical-read [path]
   (or (historical-reads path)
+      (when-let [[_ bucket] (re-matches #"/rustfs/admin/v5/replicationMetrics\?bucket=([^&]+)&view=DETAIL" path)]
+        (str "/rustfs/admin/v3/replicationmetrics?bucket=" bucket))
+      (when-let [[_ bucket] (re-matches #"/rustfs/admin/v5/replicationFailures\?bucket=([^&]+)&view=DETAIL" path)]
+        (str "/rustfs/admin/v3/replication/mrf?bucket=" bucket "&aggregate=true"))
       (when-let [[_ view cursor] (re-matches #"/rustfs/admin/v5/healResponsibilities\?view=(SUMMARY|DETAIL)(?:&cursor=([^&]+))?" path)]
         (str "/rustfs/admin/v4/heal/mrf/cluster"
              (when (= view "DETAIL") "/responsibilities")
@@ -221,15 +226,17 @@
       (when-let [[_ node id] (re-matches #"/rustfs/admin/v5/nodes/([^/?]+)/healResponsibilities/([^/?]+)\?view=DETAIL" path)]
         (str "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/" node "/" id))))
 
+(defn- historical-node? [^URI uri route]
+  (or (:historical? route)
+      (contains? (some-> (:historical-nodes route) deref) (.getHost uri))))
+
 (defn- request-target [endpoint admin-endpoint path route]
   (if-not (or (str/starts-with? path "/rustfs/admin/v5/")
               (str/starts-with? path "/rustfs/admin/media/v5/"))
     [endpoint path]
-    (let [uri (URI/create endpoint)
-          historical? (or (:historical? route)
-                          (contains? (some-> (:historical-nodes route) deref) (.getHost uri)))]
+    (let [uri (URI/create endpoint)]
       (cond
-        historical? [endpoint (or (historical-read path)
+        (historical-node? uri route) [endpoint (or (historical-read path)
                                   (throw (ex-info "No historical observation for this method" {})))]
         admin-endpoint [admin-endpoint path]
         :else
@@ -308,7 +315,7 @@
    :rebalance-stop          "/rustfs/admin/v3/rebalance/stop"
    :rebalance-status        "/rustfs/admin/v3/rebalance/status"
    :tier                    "/rustfs/admin/v3/tier"
-   :tier-stats              "/rustfs/admin/v3/tier-stats"
+   :tier-stats              "/rustfs/admin/v5/tierStats"
    :audit-targets           "/rustfs/admin/v5/auditTargets"
    :notification-arns       "/rustfs/admin/v3/target/arns"
    :notification-targets    "/rustfs/admin/v3/target/list"
@@ -319,8 +326,8 @@
    :set-remote-target       "/rustfs/admin/v3/set-remote-target"
    :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
    :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
-   :replication-metrics     "/rustfs/admin/v3/replicationmetrics"
-   :replication-mrf         "/rustfs/admin/v3/replication/mrf"
+   :replication-metrics     "/rustfs/admin/v5/replicationMetrics"
+   :replication-mrf         "/rustfs/admin/v5/replicationFailures"
    :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
    :s3-tables-config        "/iceberg/v1/config"
    :s3-tables-buckets       "/iceberg/v1/buckets"
@@ -731,16 +738,14 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
+(defn- bucket-report-path [path bucket]
+  (when (str/blank? bucket)
+    (throw (ex-info "Replication report requires a bucket" {})))
+  (str path "?bucket=" (encode-segment bucket) "&view=DETAIL"))
+
 (defn get-replication-metrics!
-  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (str (:replication-metrics paths) "?bucket=" (encode-segment bucket))
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  [{:keys [bucket] :as opts}]
+  (admin-request! (assoc opts :method "GET" :path (bucket-report-path (:replication-metrics paths) bucket))))
 
 (defn add-s3-tier!
   "Register a remote S3 or RustFS cold storage tier via `PUT /rustfs/admin/v3/tier`."
@@ -1168,35 +1173,20 @@
           :else nil)))))
 
 (defn replication-mrf-path
-  "Build `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>[&aggregate=true]`."
+  "V5 reports aggregate counts. Only old servers expose an NDJSON stream."
   ([bucket]
-   (replication-mrf-path bucket true))
+   (bucket-report-path (:replication-mrf paths) bucket))
   ([bucket aggregate?]
-   (let [qs (->> (cond-> []
-                   (seq (str bucket)) (conj (str "bucket=" (encode-segment bucket)))
-                   aggregate? (conj "aggregate=true"))
-                 (str/join "&"))]
-     (if (seq qs)
-       (str (:replication-mrf paths) "?" qs)
-       (:replication-mrf paths)))))
+   (if aggregate?
+     (replication-mrf-path bucket)
+     (str "/rustfs/admin/v3/replication/mrf?bucket=" (encode-segment bucket)))))
 
 (defn replication-mrf!
-  "Fetch `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=<bool>`.
-  RustFS requires `:bucket` (returning 400 Bad Request when omitted). Defaults
-  `:aggregate?` to `true` when querying summary counts."
-  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}
-    :as opts}]
-  (let [aggregate? (if (contains? opts :aggregate?)
-                     (boolean (:aggregate? opts))
-                     true)]
-    (admin-request! {:http http
-                     :endpoint endpoint
-                     :method "GET"
-                     :path (replication-mrf-path bucket aggregate?)
-                     :access-key access-key
-                     :secret-key secret-key
-                     :timeout-ms timeout-ms})))
+  [{:keys [bucket aggregate? observation-route endpoint] :or {aggregate? true} :as opts}]
+  (when (and (not aggregate?)
+             (not (historical-node? (URI/create endpoint) observation-route)))
+    (throw (ex-info "Streaming replication MRF requires a historical node" {})))
+  (admin-request! (assoc opts :method "GET" :path (replication-mrf-path bucket aggregate?))))
 
 (def ^:private mrf-ndjson-entry-keys
   #{"bucket" "Bucket" "object" "Object" "key" "Key" "arn" "Arn"
@@ -1261,7 +1251,7 @@
      :head405-retries nil}))
 
 (defn parse-replication-mrf-counts
-  "Parse RustFS `/rustfs/admin/v3/replication/mrf` output in either aggregate
+  "Parse the V5 replication failure report or legacy output in either aggregate
   mode (`TotalFailedCount`, `QueuedCount`, `PendingCount`, `FailedCount` or
   snake_case equivalents) or streaming NDJSON mode (one JSON record per line).
   Returns `nil` (NEVER `0`) when HTTP status is non-2xx, JSON is malformed, or an
@@ -1311,16 +1301,9 @@
     :else nil))
 
 (defn tier-stats!
-  "Fetch `GET /rustfs/admin/v3/tier-stats`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:tier-stats paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  "Read tier statistics from the configured management origin."
+  [opts]
+  (admin-request! (assoc opts :method "GET" :path (:tier-stats paths))))
 
 (defn ilm-expiry-status!
   "Fetch `GET /rustfs/admin/v3/ilm/expiry/status`."
