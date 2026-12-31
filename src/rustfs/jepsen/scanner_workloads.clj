@@ -1152,6 +1152,7 @@
               (mrf/await-discharge test #(probe-admin http test endpoint %))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
@@ -1244,6 +1245,7 @@
               scan-snap (:scan-snap wait-res)
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)

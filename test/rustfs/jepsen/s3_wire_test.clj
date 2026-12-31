@@ -883,7 +883,8 @@
                  (#'admin/request-target s3 nil path (admin/observation-route test)))
         scanner (:scanner-status admin/paths)]
     (doseq [k [:scanner-status :account-info :data-usage :storage-info :cluster :delete-recovery
-               :top-locks :audit-targets :multipart-realtime]]
+               :top-locks :audit-targets :multipart-realtime :background-heal-status
+               :replacement-recovery :mrf-status :mrf-responsibilities :health-info]]
       (let [path (k admin/paths)]
         (is (= ["http://n1:9001" path] (target current path)))))
     (doseq [path ["/" "/iceberg/v1/config" "/rustfs/admin/v3/info"]]

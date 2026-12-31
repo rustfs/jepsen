@@ -45,7 +45,7 @@
   (is (= "/rustfs/admin/v5/auditTargets" (:audit-targets admin/paths)))
   (is (= "/rustfs/admin/v3/oidc/config" (:oidc-config admin/paths)))
   (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/paths)))
-  (is (= "/rustfs/admin/v4/heal/mrf/cluster" (:mrf-status admin/paths)))
+  (is (= "/rustfs/admin/v5/healResponsibilities?view=SUMMARY" (:mrf-status admin/paths)))
   (is (= "/rustfs/admin/v5/healJobs" (:heal admin/paths)))
   (is (= "/iceberg/v1/config" (:s3-tables-config admin/paths)))
   (is (= "/rustfs/admin/v5/buckets/my-bucket/quota?view=CONFIG" (admin/quota-bucket-path "my-bucket")))

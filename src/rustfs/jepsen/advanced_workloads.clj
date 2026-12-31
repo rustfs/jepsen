@@ -1695,7 +1695,7 @@
       :fresh-mrf-delete
       (if-let [keys (not-empty (:keys @state))]
         (try
-          (let [opts {:http http :endpoint endpoint :access-key (:access-key test)
+          (let [opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                       :secret-key (:secret-key test)}
                 candidate (if (get-in op [:value :held-only?])
                             (wait-for-held-delete-candidate opts bucket keys)
@@ -1718,7 +1718,7 @@
 
       :fresh-mrf-verify
       (try
-        (let [mrf-opts {:http http :endpoint endpoint :access-key (:access-key test)
+        (let [mrf-opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                         :secret-key (:secret-key test)}
               witnesses (:mrf-witnesses @state)
               topology (:topology (first witnesses))
@@ -1739,10 +1739,10 @@
                                    {:mrf-observation-complete? complete? :retained-witnesses retained}
                                    (do (Thread/sleep 1000) (recur))))))
               key-evidence (when (seq witnesses) (observe-deleted-mrf-keys test bucket witnesses))
-              resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
+              resp-r (admin/mrf-responsibilities! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)})
-              resp-c (admin/mrf-status! {:http http :endpoint endpoint
+              resp-c (admin/mrf-status! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                          :access-key (:access-key test)
                                          :secret-key (:secret-key test)})
               held (or (admin/extract-held-unverified-legacy-count resp-r)

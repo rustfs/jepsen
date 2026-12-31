@@ -200,7 +200,10 @@
      :port port}))
 
 (def ^:private historical-reads
-  {"/rustfs/admin/v5/scanner?view=DETAIL" "/rustfs/admin/v3/scanner/status"
+  {"/rustfs/admin/v5/backgroundHeal" "/rustfs/admin/v3/background-heal/status"
+   "/rustfs/admin/v5/healthReport?view=DETAIL" "/rustfs/admin/v3/healthinfo"
+   "/rustfs/admin/v5/replacementRecovery?view=DETAIL" "/rustfs/admin/v4/heal/replacement-recovery"
+   "/rustfs/admin/v5/scanner?view=DETAIL" "/rustfs/admin/v3/scanner/status"
    "/rustfs/admin/v5/dataUsage?view=DETAIL" "/rustfs/admin/v3/datausageinfo?view=snapshot"
    "/rustfs/admin/v5/account/usage?view=DETAIL" "/rustfs/admin/v3/accountinfo?view=snapshot"
    "/rustfs/admin/v5/storage?view=DETAIL" "/rustfs/admin/v3/storageinfo"
@@ -208,6 +211,15 @@
    "/rustfs/admin/v5/topLocks" "/rustfs/admin/v3/top/locks"
    "/rustfs/admin/v5/auditTargets" "/rustfs/admin/v3/audit/target/list"
    "/rustfs/admin/media/v5/realtime?n=1&types=512" "/rustfs/admin/v3/realtime?n=1&types=512"})
+
+(defn- historical-read [path]
+  (or (historical-reads path)
+      (when-let [[_ view cursor] (re-matches #"/rustfs/admin/v5/healResponsibilities\?view=(SUMMARY|DETAIL)(?:&cursor=([^&]+))?" path)]
+        (str "/rustfs/admin/v4/heal/mrf/cluster"
+             (when (= view "DETAIL") "/responsibilities")
+             (when cursor (str "?cursor=" cursor))))
+      (when-let [[_ node id] (re-matches #"/rustfs/admin/v5/nodes/([^/?]+)/healResponsibilities/([^/?]+)\?view=DETAIL" path)]
+        (str "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/" node "/" id))))
 
 (defn- request-target [endpoint admin-endpoint path route]
   (if-not (or (str/starts-with? path "/rustfs/admin/v5/")
@@ -217,7 +229,7 @@
           historical? (or (:historical? route)
                           (contains? (some-> (:historical-nodes route) deref) (.getHost uri)))]
       (cond
-        historical? [endpoint (or (historical-reads path)
+        historical? [endpoint (or (historical-read path)
                                   (throw (ex-info "No historical observation for this method" {})))]
         admin-endpoint [admin-endpoint path]
         :else
@@ -237,6 +249,7 @@
   [{:keys [^HttpClient http endpoint admin-endpoint observation-route method path body headers access-key secret-key region service timeout-ms]
     :or {method "GET" body "" headers {} region "us-east-1" service "s3" timeout-ms 5000}}]
   (let [[origin path] (request-target endpoint admin-endpoint path observation-route)
+        method (if (= path "/rustfs/admin/v3/background-heal/status") "POST" method)
         url (str (str/replace origin #"/$" "") path)
         uri (URI/create url)
         norm-headers (into {} (map (fn [[k v]] [(str/lower-case (name k)) (str v)])) headers)
@@ -269,7 +282,7 @@
   {:info                    "/rustfs/admin/v5/cluster?view=DETAIL"
    :cluster                 "/rustfs/admin/v5/cluster?view=DETAIL"
    :storage-info            "/rustfs/admin/v5/storage?view=DETAIL"
-   :health-info             "/rustfs/admin/v3/healthinfo"
+   :health-info             "/rustfs/admin/v5/healthReport?view=DETAIL"
    :health-cluster          "/minio/health/cluster"
    :health-cluster-read     "/minio/health/cluster/read"
    :pools-list              "/rustfs/admin/v3/pools/list"
@@ -316,10 +329,10 @@
    :account-info            "/rustfs/admin/v5/account/usage?view=DETAIL"
    :data-usage              "/rustfs/admin/v5/dataUsage?view=DETAIL"
    :heal                    "/rustfs/admin/v5/healJobs"
-   :background-heal-status  "/rustfs/admin/v3/background-heal/status"
-   :replacement-recovery    "/rustfs/admin/v4/heal/replacement-recovery"
-   :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
-   :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
+   :background-heal-status  "/rustfs/admin/v5/backgroundHeal"
+   :replacement-recovery    "/rustfs/admin/v5/replacementRecovery?view=DETAIL"
+   :mrf-status              "/rustfs/admin/v5/healResponsibilities?view=SUMMARY"
+   :mrf-responsibilities    "/rustfs/admin/v5/healResponsibilities?view=DETAIL"
    :account-permissions     "/rustfs/admin/v4/account/permissions"
    :delete-recovery         "/rustfs/admin/v5/scanner?view=DETAIL"
    :top-locks               "/rustfs/admin/v5/topLocks"
@@ -972,19 +985,13 @@
   (some #(when (contains? m %) (opt-long (get m %))) ks))
 
 (defn background-heal-status!
-  "Fetch `POST /rustfs/admin/v3/background-heal/status` (registered only on POST in RustFS)."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "POST"
-                   :path (:background-heal-status paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  "Read the serving node's V5 background Heal state."
+  [opts]
+  (admin-request! (assoc opts :method "GET" :path (:background-heal-status paths))))
+
 
 (defn parse-background-heal-status
-  "Decode RustFS `POST /rustfs/admin/v3/background-heal/status` response (or
+  "Decode RustFS `GET /rustfs/admin/v5/backgroundHeal` response (or
   decoded JSON map) with camelCase fields (`healQueueLength`, `healActiveTasks`,
   `healOperations`) and snake_case / legacy test fallbacks when present.
   Returns `nil` when HTTP status is non-2xx or no recognized heal status fields exist."
@@ -994,17 +1001,17 @@
               (response-json resp-or-doc)
               (map? resp-or-doc) resp-or-doc
               :else nil)]
-    (when (map? doc)
-      (let [q-len (first-opt-long doc ["healQueueLength" "heal_queue_length"])
-            active (first-opt-long doc ["healActiveTasks" "heal_active_tasks"])
+    (when (and (map? doc) (not (true? (get doc "partial"))))
+      (let [q-len (first-opt-long doc ["queueLength" "healQueueLength" "heal_queue_length"])
+            active (first-opt-long doc ["activeTasks" "healActiveTasks" "heal_active_tasks"])
             raw-ops (or (get doc "healOperations") (get doc "heal_operations"))
             ops (cond
                   (number? raw-ops) (long raw-ops)
                   (sequential? raw-ops) (count raw-ops)
                   (map? raw-ops) (first-opt-long raw-ops ["totalTasks" "total_tasks" "completedTasks" "completed_tasks"])
                   :else (opt-long raw-ops))
-            healed (first-opt-long doc ["healed_items" "items_healed"])
-            rr (first-opt-long doc ["read_repair_count"])
+            healed (first-opt-long doc ["healedItems" "healed_items" "items_healed"])
+            rr (first-opt-long doc ["readRepairCount" "read_repair_count"])
             eexist (first-opt-long doc ["eexist_failures"])]
         (when (some some? [q-len active ops healed rr eexist])
           {:queue-length q-len
@@ -1015,36 +1022,25 @@
            :eexist-failures eexist})))))
 
 (defn mrf-status!
-  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:mrf-status paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  "Read the V5 cluster MRF summary."
+  [opts]
+  (admin-request! (assoc opts :method "GET" :path (:mrf-status paths))))
+
 
 (defn mrf-responsibilities!
-  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster/responsibilities`."
-  [{:keys [http endpoint access-key secret-key timeout-ms cursor]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (cond-> (:mrf-responsibilities paths)
-                           cursor (str "?cursor=" (encode-segment cursor)))
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+  "Inspect the cluster's V5 MRF responsibility page."
+  [{:keys [cursor] :as opts}]
+  (admin-request! (assoc opts :method "GET"
+                        :path (cond-> (:mrf-responsibilities paths)
+                                cursor (str "&cursor=" (encode-segment cursor))))))
+
 
 (defn mrf-responsibility!
   "Read one MRF responsibility from its owner through the cluster admin route."
   [{:keys [node id] :as opts}]
   (admin-request! (assoc opts :method "GET"
-                        :path (str (:mrf-responsibilities paths) "/"
-                                   (encode-segment node) "/" (encode-segment id)))))
+                        :path (str "/rustfs/admin/v5/nodes/" (encode-segment node)
+                                   "/healResponsibilities/" (encode-segment id) "?view=DETAIL"))))
 
 (defn- active-mrf-responsibility?
   [item]
@@ -1569,7 +1565,7 @@
 
 (defn extract-held-unverified-legacy-count
   "Extract the count of `held_unverified_legacy` MRF responsibilities from
-  `/rustfs/admin/v4/heal/mrf/cluster/responsibilities` or `/v4/heal/mrf/cluster`.
+  `/rustfs/admin/v5/healResponsibilities?view=DETAIL` or `/v4/heal/mrf/cluster`.
   Returns `nil` when the response is incomplete or has no exact legacy count."
   [resp-or-doc]
   (let [doc (cond

@@ -653,7 +653,7 @@
         (is (str/includes? (:body @captured) "\"deploymentId\":\"dep-site-b\""))
         (is (str/includes? (:body @captured) "\"endpoint\":\"http://b1:9000\"")))))
 
-  (testing "background-heal-status! uses POST and parses camelCase BgHealStatus without fake zero counts"
+  (testing "background-heal-status! uses V5 GET and still parses historical BgHealStatus without fake zero counts"
     (let [captured (atom nil)]
       (with-redefs [admin/admin-request! (fn [req]
                                            (reset! captured req)
@@ -661,8 +661,8 @@
                                             :body "{\"healQueueLength\":2,\"healActiveTasks\":1,\"healOperations\":9}"})]
         (let [resp (admin/background-heal-status! {:endpoint "http://a1:9000"})
               parsed (admin/parse-background-heal-status resp)]
-          (is (= "POST" (:method @captured)))
-          (is (= "/rustfs/admin/v3/background-heal/status" (:path @captured)))
+          (is (= "GET" (:method @captured)))
+          (is (= "/rustfs/admin/v5/backgroundHeal" (:path @captured)))
           (is (= {:queue-length 2 :active-tasks 1 :operations 9
                   :healed-items nil :read-repair-count nil :eexist-failures nil}
                  parsed))))
