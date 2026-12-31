@@ -266,7 +266,7 @@
 ;; Admin V5 detail views preserve the wire fields checked by Scanner workloads.
 ;; The rolling-upgrade fixture also boots pre-V5 binaries.
 (def paths
-  {:info                    "/rustfs/admin/v3/info"
+  {:info                    "/rustfs/admin/v5/cluster?view=DETAIL"
    :cluster                 "/rustfs/admin/v5/cluster?view=DETAIL"
    :storage-info            "/rustfs/admin/v5/storage?view=DETAIL"
    :health-info             "/rustfs/admin/v3/healthinfo"
@@ -296,8 +296,6 @@
    :rebalance-status        "/rustfs/admin/v3/rebalance/status"
    :tier                    "/rustfs/admin/v3/tier"
    :tier-stats              "/rustfs/admin/v3/tier-stats"
-   :quota                   "/rustfs/admin/v3/get-bucket-quota"
-   :set-bucket-quota        "/rustfs/admin/v3/set-bucket-quota"
    :audit-targets           "/rustfs/admin/v5/auditTargets"
    :notification-arns       "/rustfs/admin/v3/target/arns"
    :notification-targets    "/rustfs/admin/v3/target/list"
@@ -317,14 +315,13 @@
    :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
    :account-info            "/rustfs/admin/v5/account/usage?view=DETAIL"
    :data-usage              "/rustfs/admin/v5/dataUsage?view=DETAIL"
-   :heal                    "/rustfs/admin/v3/heal/"
+   :heal                    "/rustfs/admin/v5/healJobs"
    :background-heal-status  "/rustfs/admin/v3/background-heal/status"
    :replacement-recovery    "/rustfs/admin/v4/heal/replacement-recovery"
    :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
    :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
    :account-permissions     "/rustfs/admin/v4/account/permissions"
    :delete-recovery         "/rustfs/admin/v5/scanner?view=DETAIL"
-   :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
    :top-locks               "/rustfs/admin/v5/topLocks"
    :multipart-realtime      "/rustfs/admin/media/v5/realtime?n=1&types=512"
    :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
@@ -336,128 +333,107 @@
 (defn migration-status-path [bucket]
   (str (:on-demand-migration paths) "/" (encode-segment bucket) "/status"))
 
-(defn heal-bucket-path
-  "Build `POST /rustfs/admin/v3/heal/{bucket}` (with optional prefix)."
-  ([bucket]
-   (str "/rustfs/admin/v3/heal/" (encode-segment bucket)))
-  ([bucket prefix]
-   (if (str/blank? prefix)
-     (heal-bucket-path bucket)
-     (str "/rustfs/admin/v3/heal/" (encode-segment bucket) "/" prefix))))
+(defn- quota-resource [bucket]
+  (str "/rustfs/admin/v5/buckets/" (encode-segment bucket) "/quota"))
 
 (defn quota-bucket-path [bucket]
-  (str "/rustfs/admin/v3/quota/" (encode-segment bucket)))
+  (str (quota-resource bucket) "?view=CONFIG"))
 
 (defn quota-stats-path [bucket]
-  (str "/rustfs/admin/v3/quota-stats/" (encode-segment bucket)))
+  (str (quota-resource bucket) "?view=FULL"))
 
 (defn quota-check-path [bucket]
-  (str "/rustfs/admin/v3/quota-check/" (encode-segment bucket)))
+  (str (quota-resource bucket) ":check"))
 
 (defn get-bucket-quota-path [bucket]
-  (str (:quota paths) "?bucket=" (encode-segment bucket)))
+  (quota-bucket-path bucket))
 
 (defn table-bucket-path [warehouse]
   (str (:s3-tables-buckets paths) "/" (encode-segment warehouse)))
 
 (defn trigger-bucket-heal!
-  "Trigger `POST /rustfs/admin/v3/heal/{bucket}` with deep bitrot scan (`scanMode: 2`)
-  or normal scan (`scanMode: 1`)."
-  [{:keys [http endpoint bucket prefix scan-mode recursive? dry-run? access-key secret-key timeout-ms]
-    :or {scan-mode 2 recursive? true dry-run? false timeout-ms 30000}}]
-  (let [body (format "{\"recursive\":%s,\"dryRun\":%s,\"remove\":false,\"recreate\":false,\"scanMode\":%d,\"updateParity\":false,\"nolock\":false}"
-                     (boolean recursive?) (boolean dry-run?) (long scan-mode))]
-    (admin-request! {:http http
-                     :endpoint endpoint
-                     :method "POST"
-                     :path (heal-bucket-path bucket prefix)
-                     :body body
-                     :headers {"content-type" "application/json"}
-                     :access-key access-key
-                     :secret-key secret-key
-                     :timeout-ms timeout-ms})))
+  "Start one V5 traversal. Bucket and prefix are JSON fields, including keys containing slashes."
+  [{:keys [bucket prefix scan-mode recursive? dry-run? timeout-ms]
+    :or {scan-mode 2 recursive? true dry-run? false timeout-ms 30000} :as opts}]
+  (let [body (cond-> {"bucket" bucket
+                      "options" {"recursive" (boolean recursive?) "dryRun" (boolean dry-run?)
+                                 "remove" false "recreate" false "scanMode" (long scan-mode)
+                                 "updateParity" false "nolock" false}}
+               (not (str/blank? prefix)) (assoc "prefix" prefix))]
+    (admin-request! (assoc opts :method "POST" :path (:heal paths)
+                           :body (.writeValueAsString (com.fasterxml.jackson.databind.ObjectMapper.) body)
+                           :headers {"content-type" "application/json"} :timeout-ms timeout-ms))))
 
 (defn wait-bucket-heal!
-  "Trigger `POST /rustfs/admin/v3/heal/{bucket}` and poll `?clientToken=<token>`
-  until the background heal traversal settles or `wait-timeout-ms` elapses."
-  [{:keys [http endpoint bucket prefix access-key secret-key wait-timeout-ms]
-    :or {wait-timeout-ms 45000}
-    :as opts}]
-  (let [start-resp (trigger-bucket-heal! opts)
-        start-doc (response-json start-resp)
-        token (or (get start-doc "clientToken")
-                  (get start-doc "client_token")
-                  (get-in start-doc ["result" "clientToken"]))]
-    (if (or (not (<= 200 (:status start-resp 0) 299))
-            (not (string? token))
-            (str/blank? token))
-      start-resp
-      (let [deadline (+ (System/currentTimeMillis) (long wait-timeout-ms))
-            poll-path (str (heal-bucket-path bucket prefix) "?clientToken=" (encode-segment token))]
-        (loop [last-resp start-resp]
-          (if (>= (System/currentTimeMillis) deadline)
-            last-resp
-            (let [r (admin-request! {:http http
-                                     :endpoint endpoint
-                                     :method "POST"
-                                     :path poll-path
-                                     :body ""
-                                     :headers {"content-type" "application/json"}
-                                     :access-key access-key
-                                     :secret-key secret-key
-                                     :timeout-ms 15000})
-                  doc (response-json r)
-                  summary (str/lower-case (str (or (get doc "summary") (get doc "healStatus") "")))
-                  done? (or (= "finished" summary)
-                            (= "stopped" summary)
-                            (false? (get doc "healing"))
-                            (= 404 (:status r)))]
-              (if done?
-                (assoc start-resp
-                       :poll-status (:status r)
-                       :heal-complete? (boolean (and (map? doc) (not= "stopped" summary)
-                                                     (or (= "finished" summary)
-                                                         (false? (get doc "healing"))))))
-                (do (Thread/sleep 500)
-                    (recur r))))))))))
+  "Poll the returned job and require terminal success on the same traversal."
+  [{:keys [wait-timeout-ms] :or {wait-timeout-ms 45000} :as opts}]
+  (let [response (trigger-bucket-heal! opts)
+        resource (get (response-json response) "name")
+        deadline (+ (System/nanoTime) (* 1000000 (long wait-timeout-ms)))]
+    (if-not (<= 200 (:status response 0) 299)
+      response
+      (do
+        (when-not (and (string? resource) (re-matches #"healJobs/[A-Za-z0-9_-]+" resource))
+          (throw (ex-info "Invalid heal job receipt" {})))
+        (loop [last-response response]
+          (let [doc (response-json last-response)
+                state (get-in doc ["progress" "state"])]
+            (cond
+              (not= resource (get doc "name"))
+              (throw (ex-info "Missing or unrelated heal job" {:status (:status last-response)}))
 
-(defn set-bucket-quota!
-  "Configure a bucket quota via `PUT /rustfs/admin/v3/quota/{bucket}`."
-  [{:keys [http endpoint bucket quota-bytes quota-type reservation-protocol access-key secret-key timeout-ms]
-    :or {quota-type "hard" timeout-ms 10000}}]
-  (let [body (format "{\"quota\":%d,\"quota_type\":\"%s\"%s}"
-                     (long quota-bytes) (name quota-type)
-                     (if reservation-protocol
-                       (format ",\"reservation_protocol\":%d" (long reservation-protocol)) ""))]
-    (admin-request! {:http http
-                     :endpoint endpoint
-                     :method "PUT"
-                     :path (quota-bucket-path bucket)
-                     :body body
-                     :headers {"content-type" "application/json"}
-                     :access-key access-key
-                     :secret-key secret-key
-                     :timeout-ms timeout-ms})))
+              (= "SUCCEEDED" state)
+              (assoc last-response :poll-status (:status last-response) :heal-complete? true)
 
-(defn get-bucket-quota-stats!
-  "Read bucket quota usage statistics via `GET /rustfs/admin/v3/quota-stats/{bucket}`."
-  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (quota-stats-path bucket)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+              (and (#{"RUNNING" "ACCEPTED"} state) (< (System/nanoTime) deadline))
+              (do (Thread/sleep 250)
+                  (recur (admin-request! (assoc opts :method "GET" :path (str "/rustfs/admin/v5/" resource)))))
+
+              :else (throw (ex-info "Heal traversal did not succeed" {:state state})))))))))
+
+(defn quota-bucket [doc]
+  (some->> (get doc "name") (re-matches #"buckets/([^/]+)/quota") second))
 
 (defn- quota-bytes [x]
-  ;; Admin JSON numbers are BigDecimals. Reject fractions instead of truncating.
-  (when (and (number? x) (<= 0 x Long/MAX_VALUE) (== x (long x))) (long x)))
+  (cond
+    (and (number? x) (<= 0 x Long/MAX_VALUE) (== x (long x))) (long x)
+    (and (string? x) (re-matches #"0|[1-9][0-9]*" x)) (parse-long x)))
+
+(defn set-bucket-quota!
+  "Read the current configuration revision and conditionally apply a hard quota."
+  [{:keys [bucket quota-bytes quota-type reservation-protocol] :or {quota-type "hard"} :as opts}]
+  (let [request (select-keys opts [:http :endpoint :admin-endpoint :observation-route :access-key :secret-key :timeout-ms])
+        current (admin-request! (assoc request :method "GET" :path (quota-bucket-path bucket)))
+        doc (response-json current)
+        etag (get doc "etag")]
+    (if-not (= 200 (:status current))
+      current
+      (do
+        (when-not (and (= bucket (quota-bucket doc)) (= "hard" (str/lower-case (name quota-type)))
+                       (integer? quota-bytes) (pos? quota-bytes) (contains? #{nil 1 2} reservation-protocol)
+                       (string? etag) (re-matches #"\"[^\"\\\r\n]+\"" etag))
+          (throw (ex-info "Invalid quota or unsatisfied quota precondition" {:bucket bucket})))
+        (let [mask (if reservation-protocol "limitBytes%2CreservationProtocol" "limitBytes")
+              body (str "{\"name\":" (pr-str (get doc "name")) ",\"etag\":" (pr-str etag)
+                        ",\"limitBytes\":\"" quota-bytes "\""
+                        (when reservation-protocol (str ",\"reservationProtocol\":" reservation-protocol)) "}")
+              response (admin-request! (assoc request :method "PATCH" :body body
+                                              :headers {"content-type" "application/json"}
+                                              :path (str (quota-resource bucket) "?updateMask=" mask)))
+              result (response-json response)]
+          (when (and (= 200 (:status response))
+                     (not (and (= "COMPLETE" (get result "reloadState")) (= bucket (quota-bucket result))
+                               (= (str quota-bytes) (get result "limitBytes")))))
+            (throw (ex-info "Quota update was not confirmed" {:bucket bucket})))
+          response)))))
+
+(defn get-bucket-quota-stats! [{:keys [bucket] :as opts}]
+  (admin-request! (assoc (select-keys opts [:http :endpoint :admin-endpoint :observation-route :access-key :secret-key :timeout-ms])
+                         :method "GET" :path (quota-stats-path bucket))))
 
 (defn quota-evidence?
   "Both reads must independently identify the requested bucket and hard limit.
-  QuotaStats deliberately has no reservation_protocol field."
+  The configuration view is authoritative for the reservation protocol."
   [bucket protocol limit v]
   (and (string? bucket) (= bucket (:bucket v) (:stats-bucket v))
        (= 200 (:config-status v) (:stats-status v))
@@ -467,11 +443,11 @@
 
 (defn await-quota-evidence!
   "Read configuration and usage from this endpoint. A successful stats response
-  with current_usage=null is an unmeasured scanner baseline, never zero.
+  with usageState=UNKNOWN is an unmeasured scanner baseline, never zero.
   Retain the last HTTP and wire evidence on timeout."
   [{:keys [endpoint bucket protocol limit-bytes live-bytes quota-wait-ms] :as opts}]
   (let [deadline (+ (System/nanoTime) (* 1000000 (long (or quota-wait-ms 45000))))
-        request (select-keys opts [:http :endpoint :bucket :access-key :secret-key])
+        request (select-keys opts [:http :endpoint :admin-endpoint :observation-route :bucket :access-key :secret-key])
         read! (fn [f req] (try (f req) (catch java.io.IOException _ {:status 0})))]
     (loop []
       (let [config-resp (read! admin-request! (assoc request :method "GET" :path (quota-bucket-path bucket)))
@@ -479,12 +455,12 @@
             config (response-json config-resp)
             stats (response-json stats-resp)
             sample {:endpoint endpoint :config-status (:status config-resp) :stats-status (:status stats-resp)
-                    :bucket (get config "bucket") :stats-bucket (get stats "bucket")
-                    :mode (when (= "hard" (some-> (get config "quota_type") str str/lower-case)) :hard)
-                    :protocol (quota-bytes (get config "reservation_protocol"))
-                    :config-limit-bytes (quota-bytes (get config "quota"))
-                    :limit-bytes (quota-bytes (get stats "quota_limit"))
-                    :reported-used-bytes (quota-bytes (get stats "current_usage"))}
+                    :bucket (quota-bucket config) :stats-bucket (quota-bucket stats)
+                    :mode (when (= "hard" (some-> (get config "mode") str str/lower-case)) :hard)
+                    :protocol (quota-bytes (get config "reservationProtocol"))
+                    :config-limit-bytes (quota-bytes (get config "limitBytes"))
+                    :limit-bytes (quota-bytes (get stats "limitBytes"))
+                    :reported-used-bytes (when (= "MEASURED" (get stats "usageState")) (quota-bytes (get stats "usedBytes")))}
             known? (quota-evidence? bucket protocol limit-bytes sample)
             reason (cond
                      (not= 200 (:config-status sample)) :quota-config-unavailable

@@ -215,11 +215,13 @@
         (let [http (admin/make-http-client 2000)
               ep (str "http://127.0.0.1:" (.getPort (.getAddress srv)))]
           (try
-            (let [resp (admin/trigger-bucket-heal! {:http http :endpoint ep :bucket "jepsen"
+            (let [resp (admin/trigger-bucket-heal! {:http http :endpoint "http://127.0.0.1:9000" :admin-endpoint ep :bucket "jepsen" :prefix "nested/a b"
                                                     :access-key "ak" :secret-key "sk"})]
               (is (= 200 (:status resp)))
               (is (= "POST" (:method @captured)))
-              (is (= "/rustfs/admin/v3/heal/jepsen" (:path @captured)))
+              (is (= "/rustfs/admin/v5/healJobs" (:path @captured)))
+              (is (= "jepsen" (get (admin/parse-json-body @captured) "bucket")))
+              (is (= "nested/a b" (get (admin/parse-json-body @captured) "prefix")))
               (is (str/includes? (:body @captured) "\"scanMode\":2"))
               (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date")))
             ;; Also verify byte[] body does not throw ClassCastException
@@ -904,3 +906,15 @@
                  (target (assoc current :rustfs-env {:RUSTFS_CONSOLE_ADDRESS ":9000"}) scanner)))
     (is (thrown? clojure.lang.ExceptionInfo (admin/management-port 65535)))
     (is (thrown? clojure.lang.ExceptionInfo (#'admin/request-target "http://n1" nil scanner nil)))))
+
+(deftest wait-for-v5-traversal
+  (let [reply (fn [job state]
+                {:status 200 :body (format "{\"name\":\"healJobs/%s\",\"progress\":{\"state\":\"%s\"}}" job state)})]
+    (doseq [[job state] [["other" "SUCCEEDED"] ["one" "FAILED"] ["one" "PARTIAL"] ["one" "CANCELLED"] ["one" "SUCCEEDED"]]]
+      (let [poll (atom nil)]
+        (with-redefs [admin/trigger-bucket-heal! (constantly (reply "one" "RUNNING"))
+                      admin/admin-request! (fn [request] (reset! poll request) (reply job state))]
+          (if (and (= "one" job) (= "SUCCEEDED" state))
+            (is (:heal-complete? (admin/wait-bucket-heal! {})))
+            (is (thrown? clojure.lang.ExceptionInfo (admin/wait-bucket-heal! {}))))
+          (is (= ["GET" "/rustfs/admin/v5/healJobs/one"] ((juxt :method :path) @poll))))))))
