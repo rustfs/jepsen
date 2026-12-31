@@ -233,39 +233,45 @@
               (is (= "{\"quota\":4096}" (:body @captured))))
             ;; Verify webhook, replication target, tier, and ILM transition Admin v3 wire calls
             (admin/set-webhook-notification-target!
-             {:http http :endpoint ep :target-name "jepsen" :webhook-url "http://control:9999/webhook"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :target-name "jepsen" :webhook-url "http://control:9999/webhook"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/target/notify_webhook/jepsen" (:path @captured)))
             (is (str/includes? (:body @captured) "http://control:9999/webhook"))
             (admin/set-remote-replication-target!
-             {:http http :endpoint ep :source-bucket "src" :target-bucket "dst"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :source-bucket "src" :target-bucket "dst"
               :target-endpoint "http://n1:9000" :target-access-key "ak" :target-secret-key "sk"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/set-remote-target" (:path @captured)))
             (is (str/includes? (:body @captured) "\"targetbucket\":\"dst\""))
             (admin/add-s3-tier!
-             {:http http :endpoint ep :tier-name "JEPSEN-COLD" :target-endpoint "http://n1:9000"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :tier-name "JEPSEN-COLD" :target-endpoint "http://n1:9000"
               :target-bucket "cold-bkt" :target-access-key "ak" :target-secret-key "sk"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/tier" (:path @captured)))
             (is (str/includes? (:body @captured) "\"name\":\"JEPSEN-COLD\""))
             (admin/trigger-ilm-transition-run!
-             {:http http :endpoint ep :bucket "jepsen" :prefix "cold-" :tier "JEPSEN-COLD"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :bucket "jepsen" :prefix "cold-" :tier "JEPSEN-COLD"
               :access-key "ak" :secret-key "sk"})
             (is (= "POST" (:method @captured)))
             (is (= "/rustfs/admin/v3/ilm/transition/run" (:path @captured)))
-            ;; Verify Admin v4 Console Bucket Settings batch permission query (#10673)
-            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]]
+            ;; Verify current and historical Console bucket permission checks (#10673).
+            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]
+                    [route expected] [[{} "/rustfs/admin/v5/account:checkPermissions"]
+                                      [{:historical? true} "/rustfs/admin/v4/account/permissions"]]]
               (let [checks (admin/bucket-settings-permission-checks "jepsen" cors-action)
                     resp (admin/query-account-permissions!
-                          {:http http :endpoint ep :checks checks
+                          {:http http :endpoint ep :admin-endpoint ep :checks checks :observation-route route
                            :access-key "ak" :secret-key "sk"})]
                 (is (= 200 (:status resp)))
                 (is (= "POST" (:method @captured)))
-                (is (= "/rustfs/admin/v4/account/permissions" (:path @captured)))
+                (is (= expected (:path @captured)))
                 (is (str/includes? (:body @captured) (str "\"id\":\"3\",\"action\":\"" cors-action "\"")))
                 (is (str/includes? (:body @captured) "\"id\":\"6\",\"action\":\"admin:SetBucketQuota\""))
                 (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))))

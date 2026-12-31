@@ -41,6 +41,7 @@
       :missing-cold-target
       (try
         (let [response (admin/add-s3-tier! {:http http :endpoint endpoint :tier-type :rustfs
+                                            :observation-route (admin/observation-route test)
                                             :tier-name transition-storage-class :target-endpoint cold-tier-endpoint
                                             :target-bucket cold-tier-bucket :prefix (str key "/")
                                             :target-access-key (:access-key test) :target-secret-key (:secret-key test)
@@ -94,6 +95,7 @@
             (assoc op :type :fail :error [:cold-tier-not-configured (:tier-setup @versions)])
             (let [result (admin/trigger-ilm-transition-run!
                           {:http http :endpoint endpoint :bucket bucket :prefix key :tier tier :async? false
+                           :observation-route (admin/observation-route test)
                            :access-key (:access-key test) :secret-key (:secret-key test)
                            :timeout-ms (:request-timeout-ms test 5000)})]
               (-> op (assoc :type (if (<= 200 (:status result) 299) :ok :fail))

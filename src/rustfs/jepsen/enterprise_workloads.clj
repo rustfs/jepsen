@@ -82,15 +82,10 @@
   (let [path (admin/migration-status-path bucket)
         documents (mapv #(admin/response-json
                           (signed-admin-get http test (topo/endpoint-url % (:s3-port test)) path))
-                        (:nodes test))]
-    (when (and (seq documents)
-               (every? (fn [doc] (every? #(true? (get doc %)) ["configured" "enabled" "module_enabled"]))
-                       documents))
-      (zipmap (:nodes test)
-              (map (fn [document]
-                     (let [counts (get-in document ["counters" "pulled_objects_total"])]
-                       (reduce + (filter number? (map #(get counts %) ["inline" "background"])))))
-                   documents)))))
+                        (:nodes test))
+        counts (mapv #(admin/migration-pull-count % bucket) documents)]
+    (when (and (seq counts) (every? some? counts))
+      (zipmap (:nodes test) counts))))
 
 (defn- movement-snapshot [http test endpoint mode identity]
   (let [path (get admin/paths (if (= mode :decommission) :pool-decommission :rebalance-status))
@@ -201,11 +196,12 @@
           (try
             (s3/ensure-bucket! c cold-bkt :versioned? false)
             (let [tresp (admin/add-s3-tier! {:http h :endpoint ep :tier-name tier-name
+                                             :observation-route (admin/observation-route test)
                                              :target-endpoint ep :target-bucket cold-bkt
                                              :prefix "cold/" :target-access-key (:access-key test)
                                              :target-secret-key (:secret-key test)
                                              :access-key (:access-key test) :secret-key (:secret-key test)})]
-              (when (or (<= 200 (:status tresp) 299) (= 409 (:status tresp)))
+              (when (admin/tier-registered? tresp)
                 (s3/put-bucket-lifecycle-rules!
                  c bucket
                  [{:id "jepsen-cold-transition"
@@ -225,16 +221,12 @@
           (try
             (s3/ensure-bucket! tc target-bkt :versioned? true)
             (let [resp (admin/set-remote-replication-target!
-                        {:http h :endpoint ep :source-bucket bucket :target-bucket target-bkt
+                        {:http h :endpoint ep :observation-route (admin/observation-route test)
+                         :source-bucket bucket :target-bucket target-bkt
                          :target-endpoint target-ep :target-access-key (:access-key test)
                          :target-secret-key (:secret-key test)
                          :access-key (:access-key test) :secret-key (:secret-key test)})
-                  raw-arn (when (<= 200 (:status resp) 299)
-                            (let [parsed (admin/response-json resp)]
-                              (cond
-                                (string? parsed) parsed
-                                (string? (get parsed "arn")) (get parsed "arn")
-                                :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+                  raw-arn (admin/replication-target-arn resp)]
               (when (seq raw-arn)
                 (s3/put-bucket-replication! c bucket raw-arn :prefix "prod/")
                 (swap! state assoc :replication-configured? true
@@ -252,20 +244,18 @@
           (when ws
             (swap! state assoc :webhook-sink ws)
             (try
-              (let [tresp (admin/set-webhook-notification-target!
-                           {:http h :endpoint ep :target-name "jepsen"
-                            :webhook-url (:url ws)
-                            :access-key (:access-key test) :secret-key (:secret-key test)})
-                    arns-resp (when (<= 200 (:status tresp) 299)
-                                (admin/list-notification-arns!
-                                 {:http h :endpoint ep
-                                  :access-key (:access-key test) :secret-key (:secret-key test)}))
-                    arns (admin/response-json arns-resp)
-                    arn (or (first (filter #(and (string? %) (str/includes? % "jepsen")) (when (sequential? arns) arns)))
-                            (when (<= 200 (:status tresp) 299) "arn:rustfs:sqs::jepsen:webhook"))]
-                (when (seq arn)
-                  (s3/put-bucket-notification-webhook! c bucket arn :prefix "uploads/" :suffix ".json")
-                  (swap! state assoc :notification-configured? true :notification-arn arn)))
+              (let [opts {:http h :endpoint ep :target-name "jepsen"
+                          :observation-route (admin/observation-route test)
+                          :access-key (:access-key test) :secret-key (:secret-key test)}
+                    target (admin/set-webhook-notification-target! (assoc opts :webhook-url (:url ws)))]
+                (when (<= 200 (:status target) 299)
+                  (swap! state assoc :webhook-registration target)
+                  (when-let [arn (admin/webhook-arn opts target)]
+                    (s3/put-bucket-notification-webhook! c bucket arn :prefix "uploads/" :suffix ".json")
+                    (let [revision (when-not (:historical? target)
+                                     (admin/webhook-rule-revision (assoc opts :bucket bucket) arn))]
+                      (swap! state assoc :notification-configured? true :notification-arn arn
+                             :notification-rule-revision revision)))))
               (catch Throwable _))))
 
         nil)
@@ -517,6 +507,7 @@
               (let [resp (admin/trigger-ilm-transition-run!
                           {:http http :endpoint endpoint :bucket bucket
                            :prefix "cold-" :tier tier :async? false
+                           :observation-route (admin/observation-route test)
                            :access-key (:access-key test) :secret-key (:secret-key test)})]
                 (if (<= 200 (:status resp) 299)
                   (assoc op :type :ok :value {:tier tier :status (:status resp)})
@@ -720,6 +711,7 @@
           (try
             (let [resp (admin/admin-request! {:http http
                                               :endpoint endpoint
+                                              :observation-route (admin/observation-route test)
                                               :method (or method "GET")
                                               :path path
                                               :body (or body "")
@@ -982,9 +974,12 @@
           (let [h (admin/make-http-client 5000)
                 ep (topo/endpoint-url (first (:nodes test)) (:s3-port test 9000))]
             (try
-              (admin/remove-webhook-notification-target!
-               {:http h :endpoint ep :target-name "jepsen"
-                :access-key (:access-key test) :secret-key (:secret-key test)})
+              (when-let [target (:webhook-registration @state)]
+                (admin/remove-webhook-notification-target!
+                 {:http h :endpoint ep :target-name "jepsen" :registration target
+                  :bucket bucket :rule-revision (:notification-rule-revision @state)
+                  :observation-route (admin/observation-route test)
+                  :access-key (:access-key test) :secret-key (:secret-key test)}))
               (catch Throwable _)
               (finally (admin/close-http-client! h))))))))
 
@@ -999,6 +994,7 @@
     (cond-> {:client (EnterpriseS3Client. nil nil nil (:bucket opts) domain state lock-map)
              :generator gen-fn
              :checker checker-inst}
+      (= domain :notification) (assoc :db-env {:RUSTFS_NOTIFY_ENABLE "true"})
       final-op (assoc :final-generator (gen/once {:type :invoke :f final-op})))))
 
 ;; ---------------------------------------------------------------------------

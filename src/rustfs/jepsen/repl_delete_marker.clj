@@ -165,6 +165,7 @@
             (let [resp (admin/set-remote-replication-target!
                         {:http h
                          :endpoint source-endpoint
+                         :observation-route (admin/observation-route test)
                          :source-bucket bucket
                          :target-bucket target-bucket
                          :target-endpoint target-endpoint
@@ -173,12 +174,7 @@
                          :access-key (:access-key test)
                          :secret-key (:secret-key test)})
                   status (:status resp)
-                  raw-arn (when (and (number? status) (<= 200 status 299))
-                            (let [parsed (admin/response-json resp)]
-                              (cond
-                                (string? parsed) parsed
-                                (string? (get parsed "arn")) (get parsed "arn")
-                                :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+                  raw-arn (admin/replication-target-arn resp)]
               (when-not (and (number? status) (<= 200 status 299) (not (str/blank? raw-arn)))
                 (throw (ex-info "Failed to configure remote replication target for repl-delete-marker-chaos"
                                 {:source-endpoint source-endpoint

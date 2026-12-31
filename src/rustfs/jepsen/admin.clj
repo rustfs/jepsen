@@ -200,7 +200,12 @@
      :port port}))
 
 (def ^:private historical-reads
-  {"/rustfs/admin/v5/tierStats" "/rustfs/admin/v3/tier-stats"
+  {"/rustfs/admin/v5/identityProviders" "/rustfs/admin/v3/oidc/config"
+   "/rustfs/admin/v5/notificationTargets?view=ARN" "/rustfs/admin/v3/target/arns"
+   "/rustfs/admin/v5/objectDataCache?view=DETAIL" "/rustfs/admin/v3/object-data-cache/stats"
+   "/rustfs/admin/v5/expiryStatus?view=DETAIL" "/rustfs/admin/v3/ilm/expiry/status"
+   "/rustfs/admin/v5/account:checkPermissions" "/rustfs/admin/v4/account/permissions"
+   "/rustfs/admin/v5/tierStats" "/rustfs/admin/v3/tier-stats"
    "/rustfs/admin/v5/backgroundHeal" "/rustfs/admin/v3/background-heal/status"
    "/rustfs/admin/v5/healthReport?view=DETAIL" "/rustfs/admin/v3/healthinfo"
    "/rustfs/admin/v5/replacementRecovery?view=DETAIL" "/rustfs/admin/v4/heal/replacement-recovery"
@@ -215,6 +220,8 @@
 
 (defn- historical-read [path]
   (or (historical-reads path)
+      (when-let [[_ bucket] (re-matches #"/rustfs/admin/v5/buckets/([^/?]+)/migrationStatus" path)]
+        (str "/rustfs/admin/v3/on-demand-migration/" bucket "/status"))
       (when-let [[_ bucket] (re-matches #"/rustfs/admin/v5/replicationMetrics\?bucket=([^&]+)&view=DETAIL" path)]
         (str "/rustfs/admin/v3/replicationmetrics?bucket=" bucket))
       (when-let [[_ bucket] (re-matches #"/rustfs/admin/v5/replicationFailures\?bucket=([^&]+)&view=DETAIL" path)]
@@ -317,12 +324,11 @@
    :tier                    "/rustfs/admin/v3/tier"
    :tier-stats              "/rustfs/admin/v5/tierStats"
    :audit-targets           "/rustfs/admin/v5/auditTargets"
-   :notification-arns       "/rustfs/admin/v3/target/arns"
-   :notification-targets    "/rustfs/admin/v3/target/list"
-   :oidc-config             "/rustfs/admin/v3/oidc/config"
+   :notification-arns       "/rustfs/admin/v5/notificationTargets?view=ARN"
+   :notification-targets    "/rustfs/admin/v5/notificationTargets"
+   :oidc-config             "/rustfs/admin/v5/identityProviders"
    :oidc-providers          "/rustfs/admin/v3/oidc/providers"
    :oidc-validate           "/rustfs/admin/v3/oidc/validate"
-   :on-demand-migration     "/rustfs/admin/v3/on-demand-migration"
    :set-remote-target       "/rustfs/admin/v3/set-remote-target"
    :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
    :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
@@ -332,7 +338,7 @@
    :s3-tables-config        "/iceberg/v1/config"
    :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v5/scanner?view=DETAIL"
-   :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
+   :ilm-expiry-status       "/rustfs/admin/v5/expiryStatus?view=DETAIL"
    :account-info            "/rustfs/admin/v5/account/usage?view=DETAIL"
    :data-usage              "/rustfs/admin/v5/dataUsage?view=DETAIL"
    :heal                    "/rustfs/admin/v5/healJobs"
@@ -340,18 +346,18 @@
    :replacement-recovery    "/rustfs/admin/v5/replacementRecovery?view=DETAIL"
    :mrf-status              "/rustfs/admin/v5/healResponsibilities?view=SUMMARY"
    :mrf-responsibilities    "/rustfs/admin/v5/healResponsibilities?view=DETAIL"
-   :account-permissions     "/rustfs/admin/v4/account/permissions"
+   :account-permissions     "/rustfs/admin/v5/account:checkPermissions"
    :delete-recovery         "/rustfs/admin/v5/scanner?view=DETAIL"
    :top-locks               "/rustfs/admin/v5/topLocks"
    :multipart-realtime      "/rustfs/admin/media/v5/realtime?n=1&types=512"
-   :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
+   :object-data-cache-stats "/rustfs/admin/v5/objectDataCache?view=DETAIL"
    :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
 
 (defn- encode-segment [s]
   (URLEncoder/encode ^String (str s) StandardCharsets/UTF_8))
 
 (defn migration-status-path [bucket]
-  (str (:on-demand-migration paths) "/" (encode-segment bucket) "/status"))
+  (str "/rustfs/admin/v5/buckets/" (encode-segment bucket) "/migrationStatus"))
 
 (defn- quota-resource [bucket]
   (str "/rustfs/admin/v5/buckets/" (encode-segment bucket) "/quota"))
@@ -414,10 +420,21 @@
 (defn quota-bucket [doc]
   (some->> (get doc "name") (re-matches #"buckets/([^/]+)/quota") second))
 
-(defn- quota-bytes [x]
+(defn- nonnegative-long [x]
   (cond
     (and (number? x) (<= 0 x Long/MAX_VALUE) (== x (long x))) (long x)
     (and (string? x) (re-matches #"0|[1-9][0-9]*" x)) (parse-long x)))
+
+(defn migration-pull-count [doc bucket]
+  (let [current? (contains? doc "moduleEnabled")
+        enabled (if current? "moduleEnabled" "module_enabled")
+        field (if current? "pulledObjectsTotal" "pulled_objects_total")
+        counters (get-in doc ["counters" field])
+        totals (map #(nonnegative-long (get counters %)) ["inline" "background"])]
+    (when (and (every? #(true? (get doc %)) ["configured" "enabled" enabled])
+               (or (not current?) (= (get doc "name") (str "buckets/" bucket "/migrationStatus")))
+               (every? some? totals))
+      (reduce +' totals))))
 
 (defn set-bucket-quota!
   "Read the current configuration revision and conditionally apply a hard quota."
@@ -477,10 +494,10 @@
             sample {:endpoint endpoint :config-status (:status config-resp) :stats-status (:status stats-resp)
                     :bucket (quota-bucket config) :stats-bucket (quota-bucket stats)
                     :mode (when (= "hard" (some-> (get config "mode") str str/lower-case)) :hard)
-                    :protocol (quota-bytes (get config "reservationProtocol"))
-                    :config-limit-bytes (quota-bytes (get config "limitBytes"))
-                    :limit-bytes (quota-bytes (get stats "limitBytes"))
-                    :reported-used-bytes (when (= "MEASURED" (get stats "usageState")) (quota-bytes (get stats "usedBytes")))}
+                    :protocol (nonnegative-long (get config "reservationProtocol"))
+                    :config-limit-bytes (nonnegative-long (get config "limitBytes"))
+                    :limit-bytes (nonnegative-long (get stats "limitBytes"))
+                    :reported-used-bytes (when (= "MEASURED" (get stats "usageState")) (nonnegative-long (get stats "usedBytes")))}
             known? (quota-evidence? bucket protocol limit-bytes sample)
             reason (cond
                      (not= 200 (:config-status sample)) :quota-config-unavailable
@@ -631,12 +648,29 @@
               :else
               {:checked? true :status (:status res) :leaked aged})))))))
 
+(defn expiry-counters [doc]
+  (case (get doc "name")
+    "expiryStatus" (get doc "lifecycleExpiry")
+    (get doc "lifecycle_expiry")))
+
+(defn cache-counts [doc]
+  (if (= "objectDataCache" (get doc "name"))
+    (let [counter (fn [k] (let [v (get doc k)]
+                            (when (and (string? v) (re-matches #"(0|[1-9][0-9]*)" v))
+                              (parse-long v))))]
+      {"entries" (counter "entries")
+       "peak_entries" (counter "peakEntries")
+       "max_entries" (counter "maxEntries")})
+    doc))
+
 (defn get-object-data-cache-stats!
-  "Inspect object data cache telemetry via `GET /rustfs/admin/v3/object-data-cache/stats`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  "Inspect object data cache telemetry via `GET /rustfs/admin/v5/objectDataCache?view=DETAIL`."
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
+                   :admin-endpoint admin-endpoint
+                   :observation-route observation-route
                    :method "GET"
                    :path (:object-data-cache-stats paths)
                    :access-key access-key
@@ -668,7 +702,13 @@
   [target-type target-name]
   (str "/rustfs/admin/v3/target/" (encode-segment target-type) "/" (encode-segment target-name)))
 
-(defn set-webhook-notification-target!
+(defn- v5-component [value]
+  (-> (encode-segment value)
+      (str/replace "+" "%20")
+      (str/replace "*" "%2A")
+      (str/replace "%7E" "~")))
+
+(defn- historical-webhook!
   "Register or update a RustFS `notify_webhook` target via
   `PUT /rustfs/admin/v3/target/notify_webhook/{target_name}`."
   [{:keys [http endpoint target-name webhook-url queue-limit access-key secret-key timeout-ms]
@@ -685,7 +725,7 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
-(defn remove-webhook-notification-target!
+(defn- remove-historical-webhook!
   [{:keys [http endpoint target-name access-key secret-key timeout-ms]
     :or {target-name "jepsen" timeout-ms 5000}}]
   (admin-request! {:http http
@@ -696,18 +736,75 @@
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
 
-(defn list-notification-arns!
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:notification-arns paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+(defn set-webhook-notification-target!
+  "Create a test-owned notification target. Retain its revision for cleanup."
+  [{:keys [endpoint observation-route target-name webhook-url queue-limit timeout-ms]
+    :or {target-name "jepsen" queue-limit 10000 timeout-ms 10000} :as opts}]
+  (if (historical-node? (URI/create endpoint) observation-route)
+    (assoc (historical-webhook! opts) :historical? true)
+    (let [id (str "webhook:" target-name)
+          body (format (str "{\"kind\":\"webhook\",\"settings\":{\"endpoint\":\"%s\","
+                            "\"queue_limit\":\"%d\"}}")
+                       (json-escape webhook-url) (long queue-limit))
+          response (admin-request! (assoc opts :method "POST"
+                                          :path (str (:notification-targets paths) "?targetId=" (v5-component id)
+                                                     "&requestId=" (random-uuid))
+                                          :body body :headers {"content-type" "application/json"}
+                                          :timeout-ms timeout-ms))
+          doc (response-json response)]
+      (when (and (<= 200 (:status response) 299)
+                 (not (and (= (str "notificationTargets/" id) (get doc "name"))
+                           (true? (get doc "enabled"))
+                           (seq (get doc "etag")) (seq (get doc "arn")))))
+        (throw (ex-info "Notification target creation did not confirm the target" {:status (:status response)})))
+      response)))
 
-(defn set-remote-replication-target!
+(defn webhook-rule-revision
+  "Record the bucket revision immediately after installing the test subscription."
+  [{:keys [bucket] :as opts} arn]
+  (let [path (str "/rustfs/admin/v5/buckets/" (v5-component bucket) "/notifications")
+        doc (response-json (admin-request! (assoc opts :method "GET" :path path)))
+        version (get-in doc ["rules" "etag"])
+        entries (filter #(= "jepsen-notify" (get % "ruleId")) (get doc "subscriptions"))]
+    (when-not (and (string? version) (seq version)
+                   (= 1 (count entries))
+                   (= arn (get-in (first entries) ["rule" "target"]))
+                   (false? (get (first entries) "readOnly")))
+      (throw (ex-info "Cannot confirm the installed notification rule" {:bucket bucket})))
+    version))
+
+(defn remove-webhook-notification-target!
+  [{:keys [target-name registration bucket rule-revision] :or {target-name "jepsen"} :as opts}]
+  (if (:historical? registration)
+    (remove-historical-webhook! opts)
+    (let [id (str "webhook:" target-name)
+          doc (response-json registration)
+          etag (get doc "etag")]
+      (when-not (and (= (get doc "name") (str "notificationTargets/" id)) (string? etag) (seq etag))
+        (throw (ex-info "No matching notification target revision" {})))
+      (when rule-revision
+        (let [result (admin-request!
+                      (assoc opts :method "POST"
+                             :path (str "/rustfs/admin/v5/buckets/" (v5-component bucket) "/notifications:removeRule")
+                             :headers {"content-type" "application/json"}
+                             :body (str "{\"ruleId\":\"jepsen-notify\",\"etag\":\"" (json-escape rule-revision) "\"}")))]
+          (when-not (<= 200 (:status result) 299)
+            (throw (ex-info "Notification rule removal failed" {:status (:status result)})))))
+      (admin-request! (assoc opts :method "DELETE"
+                             :path (str (:notification-targets paths) "/" (v5-component id)
+                                        "?etag=" (v5-component etag) "&requestId=" (random-uuid)))))))
+
+(defn list-notification-arns! [opts]
+  (admin-request! (assoc opts :method "GET" :path (:notification-arns paths))))
+
+(defn webhook-arn [opts registration]
+  (if (:historical? registration)
+    (let [arns (response-json (list-notification-arns! opts))]
+      (or (first (filter #(and (string? %) (str/includes? % ":jepsen:webhook")) (when (sequential? arns) arns)))
+          "arn:rustfs:sqs::jepsen:webhook"))
+    (get (response-json registration) "arn")))
+
+(defn- historical-replication-target!
   "Register a bucket replication target via `PUT /rustfs/admin/v3/set-remote-target?bucket=<src>`."
   [{:keys [http endpoint source-bucket target-bucket target-endpoint target-access-key target-secret-key
            region sync? access-key secret-key timeout-ms]
@@ -738,6 +835,35 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
+(defn set-remote-replication-target!
+  "Register a destination on the source node's management listener."
+  [{:keys [endpoint observation-route source-bucket target-bucket target-endpoint
+           target-access-key target-secret-key region sync? timeout-ms]
+    :or {region "us-east-1" sync? false timeout-ms 10000} :as opts}]
+  (if (historical-node? (URI/create endpoint) observation-route)
+    (historical-replication-target! opts)
+    (let [remote (str/trim (str target-endpoint))
+          origin (if (re-find #"(?i)^https?://" remote) remote (str "http://" remote))
+          body (format (str "{\"source\":{\"provider\":\"S3\",\"endpoint\":\"%s\","
+                            "\"bucket\":\"%s\",\"region\":\"%s\"},"
+                            "\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},"
+                            "\"options\":{\"replicationSync\":%s}}")
+                       (json-escape origin) (json-escape target-bucket) (json-escape region)
+                       (json-escape target-access-key) (json-escape target-secret-key) (boolean sync?))]
+      (admin-request! (assoc opts :method "POST"
+                             :path (str "/rustfs/admin/v5/buckets/" (encode-segment source-bucket) "/replicationTargets")
+                             :body body :headers {"content-type" "application/json"} :timeout-ms timeout-ms)))))
+
+(defn replication-target-arn [response]
+  (when (and (number? (:status response)) (<= 200 (:status response) 299))
+    (let [doc (response-json response)
+          arn (cond
+                (string? doc) doc
+                (map? doc) (get doc "arn")
+                (string? (:body response)) (str/trim (:body response)))]
+      (when (and (string? arn) (str/starts-with? arn "arn:"))
+        arn))))
+
 (defn- bucket-report-path [path bucket]
   (when (str/blank? bucket)
     (throw (ex-info "Replication report requires a bucket" {})))
@@ -747,7 +873,7 @@
   [{:keys [bucket] :as opts}]
   (admin-request! (assoc opts :method "GET" :path (bucket-report-path (:replication-metrics paths) bucket))))
 
-(defn add-s3-tier!
+(defn- historical-add-s3-tier!
   "Register a remote S3 or RustFS cold storage tier via `PUT /rustfs/admin/v3/tier`."
   [{:keys [http endpoint tier-name target-endpoint target-bucket prefix target-access-key target-secret-key
            region access-key secret-key timeout-ms tier-type]
@@ -774,7 +900,57 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
-(defn trigger-ilm-transition-run!
+(defn- matching-tier? [opts expected]
+  (loop [token nil seen #{}]
+    (let [path (str "/rustfs/admin/v5/tiers?view=WITH_STATS"
+                    (when token (str "&pageToken=" (v5-component token))))
+          doc (response-json (admin-request! (assoc opts :method "GET" :path path)))
+          tiers (get doc "tiers")
+          cursor (get doc "nextPageToken")]
+      (cond
+        (not (vector? tiers)) false
+        (some #(= expected (select-keys % (keys expected))) tiers) true
+        (and (string? cursor) (seq cursor) (not (contains? seen cursor)))
+        (recur cursor (conj seen cursor))
+        :else false))))
+
+(defn tier-registered? [response]
+  (or (and (number? (:status response)) (<= 200 (:status response) 299))
+      (true? (:matching-tier? response))))
+
+(defn add-s3-tier!
+  "Create a tier and verify the returned resource before installing lifecycle rules."
+  [{:keys [endpoint observation-route tier-name target-endpoint target-bucket prefix
+           target-access-key target-secret-key region timeout-ms tier-type]
+    :or {prefix "cold/" region "us-east-1" tier-type :s3 timeout-ms 10000} :as opts}]
+  (if (historical-node? (URI/create endpoint) observation-route)
+    (historical-add-s3-tier! opts)
+    (let [id (v5-component tier-name)
+          provider (case tier-type :s3 "s3" :rustfs "rustfs")
+          body (format (str "{\"source\":{\"provider\":\"%s\",\"endpoint\":\"%s\","
+                            "\"bucket\":\"%s\",\"prefix\":\"%s\",\"region\":\"%s\"},"
+                            "\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"}}")
+                       provider
+                       (json-escape target-endpoint) (json-escape target-bucket)
+                       (json-escape prefix) (json-escape region)
+                       (json-escape target-access-key) (json-escape target-secret-key))
+          response (admin-request! (assoc opts :method "POST"
+                                          :path (str "/rustfs/admin/v5/tiers?tierId=" id
+                                                     "&requestId=" (random-uuid))
+                                          :body body :headers {"content-type" "application/json"}
+                                          :timeout-ms timeout-ms))]
+      (when (and (<= 200 (:status response) 299)
+                 (not= (str "tiers/" id) (get (response-json response) "name")))
+        (throw (ex-info "Tier creation did not return the requested tier" {:status (:status response)})))
+      (if (and (= 409 (:status response))
+               (some #(= "TIER_ALREADY_EXISTS" (get % "reason"))
+                     (get-in (parse-json-body response) ["error" "details"])))
+        (assoc response :matching-tier?
+               (matching-tier? opts {"name" tier-name "provider" provider "endpoint" target-endpoint
+                                     "bucket" target-bucket "prefix" prefix "region" region}))
+        response))))
+
+(defn- historical-transition-run!
   "Trigger synchronous or asynchronous ILM transition execution via
   `POST /rustfs/admin/v3/ilm/transition/run?bucket=<bucket>&tier=<tier>&async=false`."
   [{:keys [http endpoint bucket prefix tier async? access-key secret-key timeout-ms]
@@ -791,6 +967,40 @@
                      :access-key access-key
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
+
+(defn trigger-ilm-transition-run!
+  "Submit exactly one transition. Synchronous callers wait for that job's successful completion."
+  [{:keys [endpoint observation-route bucket prefix tier async? timeout-ms]
+    :or {async? false timeout-ms 30000} :as opts}]
+  (if (historical-node? (URI/create endpoint) observation-route)
+    (historical-transition-run! opts)
+    (let [deadline (+ (System/nanoTime) (* timeout-ms 1000000))
+          body (str "{\"mode\":\"ASYNC\",\"bucket\":\"" (json-escape bucket) "\""
+                    (when (seq prefix) (str ",\"prefix\":\"" (json-escape prefix) "\""))
+                    (when (seq tier) (str ",\"tier\":\"" (json-escape tier) "\"")) "}")
+          created (admin-request! (assoc opts :method "POST"
+                                         :path (str "/rustfs/admin/v5/transitionJobs?requestId=" (random-uuid))
+                                         :body body :headers {"content-type" "application/json"}
+                                         :timeout-ms timeout-ms))
+          job (get (response-json created) "name")]
+      (loop [response created]
+        (if-not (<= 200 (:status response) 299)
+          response
+          (let [doc (response-json response)
+                state (get-in doc ["progress" "state"])]
+            (when-not (and (string? job) (re-matches #"transitionJobs/[0-9a-f-]{36}" job)
+                           (= job (get doc "name")) (= bucket (get doc "bucket"))
+                           (#{"RUNNING" "SUCCEEDED"} state) (nil? (get-in doc ["progress" "lastError"])))
+              (throw (ex-info "Transition job did not confirm progress" {:state state})))
+            (if (or async? (= "SUCCEEDED" state))
+              response
+              (do
+                (Thread/sleep 100)
+                (let [remaining (quot (- deadline (System/nanoTime)) 1000000)]
+                  (when-not (pos? remaining)
+                    (throw (ex-info "Timed out waiting for transition job" {:job job})))
+                  (recur (admin-request! (assoc opts :method "GET" :path (str "/rustfs/admin/v5/" job)
+                                                :timeout-ms remaining))))))))))))
 
 (defn get-storage-info!
   [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
@@ -1306,11 +1516,13 @@
   (admin-request! (assoc opts :method "GET" :path (:tier-stats paths))))
 
 (defn ilm-expiry-status!
-  "Fetch `GET /rustfs/admin/v3/ilm/expiry/status`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  "Fetch `GET /rustfs/admin/v5/expiryStatus?view=DETAIL`."
+  [{:keys [http endpoint admin-endpoint observation-route access-key secret-key timeout-ms]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
+                   :admin-endpoint admin-endpoint
+                   :observation-route observation-route
                    :method "GET"
                    :path (:ilm-expiry-status paths)
                    :access-key access-key
@@ -1648,9 +1860,9 @@
     {"id" "7" "action" "s3:PutBucketObjectLockConfiguration" "bucket" bucket "authType" "REST-HEADER"}]))
 
 (defn query-account-permissions!
-  "Invoke `POST /rustfs/admin/v4/account/permissions` with an ordered vector of
+  "Invoke `POST /rustfs/admin/v5/account:checkPermissions` with an ordered vector of
   advisory permission check maps."
-  [{:keys [http endpoint checks access-key secret-key session-token timeout-ms]
+  [{:keys [http endpoint admin-endpoint observation-route checks access-key secret-key session-token timeout-ms]
     :or {timeout-ms 10000}}]
   (let [check-json (fn [item]
                      (str "{"
@@ -1671,11 +1883,13 @@
         body (str "{\"checks\":[" (str/join "," (map check-json checks)) "]}")]
     (admin-request! {:http http
                      :endpoint endpoint
+                     :admin-endpoint admin-endpoint
+                     :observation-route observation-route
                      :method "POST"
                      :path (:account-permissions paths)
                      :body body
-                     :headers {"content-type" "application/json"}
+                     :headers (cond-> {"content-type" "application/json"}
+                                (seq session-token) (assoc "x-amz-security-token" session-token))
                      :access-key access-key
                      :secret-key secret-key
-                     :session-token session-token
                      :timeout-ms timeout-ms})))
