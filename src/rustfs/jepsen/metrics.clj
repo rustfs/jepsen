@@ -9,7 +9,7 @@
     2. `/rustfs/admin/v5/dataUsage?view=DETAIL`
     3. `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
     4. `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL` & `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
-    5. `/rustfs/admin/v3/site-replication/status`
+    5. `/rustfs/admin/v5/siteReplication/status`
     6. Prometheus exposition endpoint (configurable `--metrics-path`, default `/metrics`)
 
   Persists time-series snapshots to `telemetry.jsonl` and computes per-phase
@@ -508,7 +508,7 @@
     - `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
     - `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL`
     - `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
-    - `/rustfs/admin/v3/site-replication/status`
+    - `/rustfs/admin/v5/siteReplication/status`
     - Prometheus metrics endpoint (`(:metrics-path test \"/metrics\")`)."
   [http test node]
   (let [endpoint (topo/endpoint-url node (:s3-port test 9000))

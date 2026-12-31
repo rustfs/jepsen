@@ -1776,7 +1776,7 @@
        on concurrent in-flight PUTs, while strictly rejecting corrupt/unwritten
        digests, stale superseded reads, and post-quiescence divergence).
     2. Actual on-disk corruption was injected on physical `part.*` or `xl.meta` files.
-    3. Deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode: 2`) succeeded and
+    3. Deep heal (`POST /rustfs/admin/v5/healJobs`, `scanMode: 2`) succeeded and
        physically restored corrupted shards on disk (verified via on-disk checksums)."
   []
   (reify checker/Checker
@@ -1996,7 +1996,7 @@
        agrees on ETag, Content-Length, and SHA-256 (zero stale cache vs metadata skew).
     2. After post-heal quiescence, all nodes serve the exact same latest value for every
        overwritten key (zero stale node-local object cache).
-    3. Post-heal `/rustfs/admin/v3/top/locks` reports zero leaked/orphaned locks for the
+    3. Post-heal `/rustfs/admin/v5/topLocks` reports zero leaked/orphaned locks for the
        test bucket after partition/kill recovery."
   []
   (reify checker/Checker

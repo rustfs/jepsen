@@ -116,7 +116,7 @@
 
 (defn- bootstrap-site-replication!
   "When running on `:dual-3x2`, bootstrap bidirectional Site A <-> Site B
-  site replication via `PUT /rustfs/admin/v3/site-replication/add` and verify
+  site replication via `POST /rustfs/admin/v5/siteReplication:addSites` and verify
   both HTTP 2xx status and JSON response body."
   [http test site-a-ep site-b-ep]
   (when (and (topo/dual-site? (:topology test))
@@ -124,7 +124,7 @@
              (not= site-a-ep site-b-ep))
     (try
       (let [resp (admin/site-replication-add!
-                  {:http http
+                  {:observation-route (admin/observation-route test) :http http
                    :endpoint site-a-ep
                    :sites [{:name "site-a"
                             :endpoints site-a-ep

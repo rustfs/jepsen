@@ -229,9 +229,9 @@
            (expansion/direct-volumes-payload "expand" "http://n1:9000/d1 http://n2:9000/d1" true))))
 
   (testing "admin paths include pool-reload and rebalance routes"
-    (is (= "/rustfs/admin/v3/pools/reload" (:pool-reload admin/paths)))
-    (is (= "/rustfs/admin/v3/rebalance/start" (:rebalance-start admin/paths)))
-    (is (= "/rustfs/admin/v3/rebalance/status" (:rebalance-status admin/paths)))))
+    (is (= "/rustfs/admin/v3/pools/reload" (:pool-reload admin/historical-paths)))
+    (is (= "/rustfs/admin/v3/rebalance/start" (:rebalance-start admin/historical-paths)))
+    (is (= "/rustfs/admin/v3/rebalance/status" (:rebalance-status admin/historical-paths)))))
 
 (deftest one-node-loss-quorums
   (is (= {:remaining 2 :read-quorum 2 :write-quorum 3 :read-available? true :write-available? false}

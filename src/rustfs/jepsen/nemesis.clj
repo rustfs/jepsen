@@ -239,7 +239,7 @@
      :injected? (pos? (+ (or pf 0) (or pt 0) (or mc 0)))}))
 
 (defn trigger-deep-heal!
-  "Trigger RustFS deep bitrot heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode: 2`)."
+  "Trigger RustFS deep bitrot heal (`POST /rustfs/admin/v5/healJobs`, `scanMode: 2`)."
   [test]
   (let [node (first (target-active-nodes test))
         endpoint (topo/endpoint-url node (:s3-port test 9000))

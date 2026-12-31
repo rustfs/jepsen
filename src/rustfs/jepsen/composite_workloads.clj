@@ -9,9 +9,9 @@
        objects across 4 buckets (S3 CRUD/Copy/CAS/Multipart, Versioned, WORM
        COMPLIANCE + LegalHold, and Tagged objects).
     2. Cold-expand the cluster to Pool 0 + Pool 1 (`6x2` or `8x4`) via
-       `db/expand-cluster-pools!` and verify `/rustfs/admin/v3/pools/list`.
-    3. Trigger background Pool 0 Decommission (`/rustfs/admin/v3/pools/decommission`)
-       or Cross-Pool Rebalance (`/rustfs/admin/v3/rebalance/start`).
+       `db/expand-cluster-pools!` and verify `/rustfs/admin/v5/pools?view=DETAIL`.
+    3. Trigger background Pool 0 Decommission (`/rustfs/admin/v5/decommissions`)
+       or Cross-Pool Rebalance (`/rustfs/admin/v5/cluster:startRebalance`).
     4. Concurrently drive mixed S3 CRUD, Overwrite, Delete, CopyObject,
        Conditional `If-Match` CAS, Multipart Upload, Bucket Versioning, WORM
        Compliance/LegalHold enforcement, Object Tagging, and Admin v3
@@ -142,27 +142,27 @@
                      (:nodes (get topo/topologies (:topology test))))
               (rdb/expand-cluster-pools! test target-pools)))
 
-          ;; Verify Admin v3 pools/list & start Decommission or Rebalance!
-          (let [pools-resp (admin/admin-request! {:http http
+          ;; Verify Admin V5 pools & start Decommission or Rebalance!
+          (let [pools-resp (admin/admin-request! {:observation-route (admin/observation-route test) :http http
                                                   :endpoint endpoint
                                                   :path (:pools-list admin/paths)
                                                   :access-key (:access-key test)
                                                   :secret-key (:secret-key test)
                                                   :timeout-ms 10000})]
-            (info "Admin v3 pools/list after expansion:" (:status pools-resp) (:body pools-resp))
+            (info "Admin V5 pools after expansion:" (:status pools-resp) (:body pools-resp))
             (swap! state assoc
                    :pools-list-status (:status pools-resp)
                    :listed-pools (count (admin/pool-entries (admin/response-json pools-resp)))))
 
           (if (= mode :decommission)
-            (let [resp (admin/start-pool-decommission! {:http http
+            (let [resp (admin/start-pool-decommission! {:observation-route (admin/observation-route test) :http http
                                                         :endpoint endpoint
                                                         :pool-id 0
                                                         :access-key (:access-key test)
                                                         :secret-key (:secret-key test)})]
               (info "Started Pool 0 Decommission:" (:status resp) (:body resp))
               (swap! state assoc :movement-started? true :movement-id 0))
-            (let [resp (admin/start-pool-rebalance! {:http http
+            (let [resp (admin/start-pool-rebalance! {:observation-route (admin/observation-route test) :http http
                                                      :endpoint endpoint
                                                      :access-key (:access-key test)
                                                      :secret-key (:secret-key test)})]
@@ -376,7 +376,7 @@
           (let [status-path (if (= mode :decommission)
                               (:pool-decommission admin/paths)
                               (:rebalance-status admin/paths))
-                m-resp (admin/admin-request! {:http http
+                m-resp (admin/admin-request! {:observation-route (admin/observation-route test) :http http
                                               :endpoint endpoint
                                               :path status-path
                                               :access-key (:access-key test)
@@ -404,7 +404,7 @@
                 deadline (+ started-ms (:movement-verify-timeout-ms test 180000))
                 final-move-resp
                 (loop []
-                  (let [r (admin/admin-request! {:http http
+                  (let [r (admin/admin-request! {:observation-route (admin/observation-route test) :http http
                                                  :endpoint endpoint
                                                  :path status-path
                                                  :access-key (:access-key test)
@@ -425,14 +425,14 @@
                           (when-not (:post-chaos-resumed? @state)
                             (try
                               (if (= mode :decommission)
-                                (let [sr (admin/start-pool-decommission! {:http http
+                                (let [sr (admin/start-pool-decommission! {:observation-route (admin/observation-route test) :http http
                                                                           :endpoint pool0-ep
                                                                           :pool-id 0
                                                                           :access-key (:access-key test)
                                                                           :secret-key (:secret-key test)
                                                                           :budget-ms 30000})]
                                   (info "Post-chaos resumed Pool 0 Decommission:" (:status sr)))
-                                (let [sr (admin/start-pool-rebalance! {:http http
+                                (let [sr (admin/start-pool-rebalance! {:observation-route (admin/observation-route test) :http http
                                                                        :endpoint pool0-ep
                                                                        :access-key (:access-key test)
                                                                        :secret-key (:secret-key test)

@@ -433,14 +433,14 @@
                      :worm-bucket worm-bkt
                      :worm {"xpool-worm-0" {:version-id (:version-id w-res) :sha256 (:sha256 w-res)}}
                      :last-etag (:etag seed-res)))
-            (let [p-resp (try (admin/admin-request! {:http h :endpoint ep :path (:pools-list admin/paths)
+            (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http h :endpoint ep :path (:pools-list admin/paths)
                                                      :access-key (:access-key test) :secret-key (:secret-key test)})
                               (catch Throwable _ nil))
                   pool-cnt (count (or (admin/pool-entries (when p-resp (admin/response-json p-resp))) []))]
               (swap! state assoc :pool-count pool-cnt)
               (when (>= pool-cnt 2)
                 (try
-                  (admin/start-pool-rebalance! {:http h :endpoint ep
+                  (admin/start-pool-rebalance! {:observation-route (admin/observation-route test) :http h :endpoint ep
                                                 :access-key (:access-key test) :secret-key (:secret-key test)
                                                 :budget-ms 15000})
                   (swap! state assoc :rebalance-started? true)
@@ -518,7 +518,7 @@
 
         :xpool-final-verify
         (try
-          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
+          (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http http :endpoint endpoint :path (:pools-list admin/paths)
                                                    :access-key (:access-key test) :secret-key (:secret-key test)})
                             (catch Throwable _ nil))
                 pools (admin/pool-entries (admin/response-json p-resp))
@@ -1202,7 +1202,7 @@
                     (and (topo/dual-site? (:topology test)) (seq site-b-ep))
                     (try
                       (let [r (admin/site-replication-add!
-                               {:http h :endpoint site-a-ep
+                               {:observation-route (admin/observation-route test) :http h :endpoint site-a-ep
                                 :sites [{:name "site-a" :endpoints site-a-ep
                                          :access-key (:access-key test) :secret-key (:secret-key test)}
                                         {:name "site-b" :endpoints site-b-ep

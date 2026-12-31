@@ -2,7 +2,8 @@
   "RustFS Admin, STS/OIDC, and S3 Tables REST
   helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
   signing."
-  (:require [clojure.set :as set]
+  (:require [clojure.data.json :as json]
+            [clojure.set :as set]
             [clojure.string :as str])
   (:import [java.net URI URLEncoder]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
@@ -44,7 +45,13 @@
   "Decode JSON evidence from a successful Admin HTTP response."
   [{:keys [status body] :as response}]
   (when (and (number? status) (<= 200 status 299) (string? body))
-    (parse-json-body response)))
+    (let [doc (parse-json-body response)]
+      (if (and (= "rebalance" (get doc "name")) (contains? doc "detail"))
+        (let [detail (get doc "detail")]
+          (when (and (map? detail) (seq (get detail "id"))
+                     (= (str "operations/rebalance-" (get detail "id")) (get doc "operation")))
+            detail))
+        doc))))
 
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
@@ -200,7 +207,13 @@
      :port port}))
 
 (def ^:private historical-reads
-  {"/rustfs/admin/v5/identityProviders" "/rustfs/admin/v3/oidc/config"
+  {"/rustfs/admin/v5/pools?view=DETAIL" "/rustfs/admin/v3/pools/list"
+   "/rustfs/admin/v5/decommissions?view=DETAIL" "/rustfs/admin/v3/decommission/status"
+   "/rustfs/admin/v5/rebalance?view=DETAIL" "/rustfs/admin/v3/rebalance/status"
+   "/rustfs/admin/v5/siteReplication?view=HEALTH" "/rustfs/admin/v3/site-replication/info"
+   "/rustfs/admin/v5/siteReplication/status" "/rustfs/admin/v3/site-replication/status"
+   "/rustfs/admin/v5/poolMaintenance" "/rustfs/admin/v3/pools/maintenance/status"
+   "/rustfs/admin/v5/identityProviders" "/rustfs/admin/v3/oidc/config"
    "/rustfs/admin/v5/notificationTargets?view=ARN" "/rustfs/admin/v3/target/arns"
    "/rustfs/admin/v5/objectDataCache?view=DETAIL" "/rustfs/admin/v3/object-data-cache/stats"
    "/rustfs/admin/v5/expiryStatus?view=DETAIL" "/rustfs/admin/v3/ilm/expiry/status"
@@ -239,7 +252,8 @@
 
 (defn- request-target [endpoint admin-endpoint path route]
   (if-not (or (str/starts-with? path "/rustfs/admin/v5/")
-              (str/starts-with? path "/rustfs/admin/media/v5/"))
+              (str/starts-with? path "/rustfs/admin/media/v5/")
+              (str/starts-with? path "/rustfs/admin/auth/v5/"))
     [endpoint path]
     (let [uri (URI/create endpoint)]
       (cond
@@ -292,6 +306,37 @@
 
 ;; Admin V5 detail views preserve the wire fields checked by Scanner workloads.
 ;; The rolling-upgrade fixture also boots pre-V5 binaries.
+(def historical-paths
+  {:pools-list               "/rustfs/admin/v3/pools/list"
+   :pools-status             "/rustfs/admin/v3/pools/status"
+   :pool-maintenance-status  "/rustfs/admin/v3/pools/maintenance/status"
+   :pool-maintenance-enter   "/rustfs/admin/v3/pools/maintenance/enter"
+   :pool-maintenance-exit    "/rustfs/admin/v3/pools/maintenance/exit"
+   :pool-config-check        "/rustfs/admin/v3/pools/config/check"
+   :pool-preflight           "/rustfs/admin/v3/pools/preflight"
+   :pool-reload              "/rustfs/admin/v3/pools/reload"
+   :pool-decommission-start  "/rustfs/admin/v3/pools/decommission"
+   :pool-cancel              "/rustfs/admin/v3/pools/cancel"
+   :pool-clear               "/rustfs/admin/v3/pools/clear"
+   :site-repl-status         "/rustfs/admin/v3/site-replication/status"
+   :site-repl-info           "/rustfs/admin/v3/site-replication/info"
+   :site-repl-add            "/rustfs/admin/v3/site-replication/add"
+   :site-repl-remove         "/rustfs/admin/v3/site-replication/remove"
+   :site-repl-resync         "/rustfs/admin/v3/site-replication/resync/op"
+   :pool-decommission        "/rustfs/admin/v3/decommission/status"
+   :pool-status              "/rustfs/admin/v3/decommission/status"
+   :rebalance-start          "/rustfs/admin/v3/rebalance/start"
+   :rebalance-stop           "/rustfs/admin/v3/rebalance/stop"
+   :rebalance-status         "/rustfs/admin/v3/rebalance/status"
+   :tier                     "/rustfs/admin/v3/tier"
+   :oidc-providers           "/rustfs/admin/v3/oidc/providers"
+   :oidc-validate            "/rustfs/admin/v3/oidc/validate"
+   :set-remote-target        "/rustfs/admin/v3/set-remote-target"
+   :list-remote-targets      "/rustfs/admin/v3/list-remote-targets"
+   :remove-remote-target     "/rustfs/admin/v3/remove-remote-target"
+   :ilm-transition-run       "/rustfs/admin/v3/ilm/transition/run"
+   :object-data-cache-flush  "/rustfs/admin/v3/object-data-cache/flush"})
+
 (def paths
   {:info                    "/rustfs/admin/v5/cluster?view=DETAIL"
    :cluster                 "/rustfs/admin/v5/cluster?view=DETAIL"
@@ -299,42 +344,37 @@
    :health-info             "/rustfs/admin/v5/healthReport?view=DETAIL"
    :health-cluster          "/minio/health/cluster"
    :health-cluster-read     "/minio/health/cluster/read"
-   :pools-list              "/rustfs/admin/v3/pools/list"
-   :pools-status            "/rustfs/admin/v3/pools/status"
-   :pool-maintenance-status "/rustfs/admin/v3/pools/maintenance/status"
-   :pool-maintenance-enter  "/rustfs/admin/v3/pools/maintenance/enter"
-   :pool-maintenance-exit   "/rustfs/admin/v3/pools/maintenance/exit"
-   :pool-config-check       "/rustfs/admin/v3/pools/config/check"
-   :pool-preflight          "/rustfs/admin/v3/pools/preflight"
-   :pool-reload             "/rustfs/admin/v3/pools/reload"
-   :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
-   :pool-cancel             "/rustfs/admin/v3/pools/cancel"
-   :pool-clear              "/rustfs/admin/v3/pools/clear"
-   :site-repl-status        "/rustfs/admin/v3/site-replication/status"
-   :site-repl-info          "/rustfs/admin/v3/site-replication/info"
-   :site-repl-add           "/rustfs/admin/v3/site-replication/add"
-   :site-repl-remove        "/rustfs/admin/v3/site-replication/remove"
-   :site-repl-resync        "/rustfs/admin/v3/site-replication/resync/op"
+   :pools-list              "/rustfs/admin/v5/pools?view=DETAIL"
+   :pools-status            "/rustfs/admin/v5/pools?view=DETAIL"
+   :pool-maintenance-status "/rustfs/admin/v5/poolMaintenance"
+   :pool-maintenance-enter  "/rustfs/admin/v5/pools:enterMaintenance"
+   :pool-maintenance-exit   "/rustfs/admin/v5/pools:exitMaintenance"
+   :pool-config-check       "/rustfs/admin/v5/pools:checkConfig"
+   :pool-preflight          "/rustfs/admin/v5/pools:preflightReload"
+   :pool-reload             "/rustfs/admin/v5/pools:reload"
+   :pool-decommission-start "/rustfs/admin/v5/decommissions"
+   :site-repl-status        "/rustfs/admin/v5/siteReplication/status"
+   :site-repl-info          "/rustfs/admin/v5/siteReplication?view=HEALTH"
+   :site-repl-add           "/rustfs/admin/v5/siteReplication:addSites"
+   :site-repl-remove        "/rustfs/admin/v5/siteReplication:removeSites"
+   :site-repl-resync        "/rustfs/admin/v5/siteResyncs"
    :metrics-cluster         "/rustfs/v2/metrics/cluster"
-   :pool-decommission       "/rustfs/admin/v3/decommission/status"
-   :pool-status             "/rustfs/admin/v3/decommission/status"
-   :rebalance-start         "/rustfs/admin/v3/rebalance/start"
-   :rebalance-stop          "/rustfs/admin/v3/rebalance/stop"
-   :rebalance-status        "/rustfs/admin/v3/rebalance/status"
-   :tier                    "/rustfs/admin/v3/tier"
+   :pool-decommission       "/rustfs/admin/v5/decommissions?view=DETAIL"
+   :pool-status             "/rustfs/admin/v5/decommissions?view=DETAIL"
+   :rebalance-start         "/rustfs/admin/v5/cluster:startRebalance"
+   :rebalance-status        "/rustfs/admin/v5/rebalance?view=DETAIL"
+   :tier                    "/rustfs/admin/v5/tiers"
    :tier-stats              "/rustfs/admin/v5/tierStats"
    :audit-targets           "/rustfs/admin/v5/auditTargets"
    :notification-arns       "/rustfs/admin/v5/notificationTargets?view=ARN"
    :notification-targets    "/rustfs/admin/v5/notificationTargets"
    :oidc-config             "/rustfs/admin/v5/identityProviders"
-   :oidc-providers          "/rustfs/admin/v3/oidc/providers"
-   :oidc-validate           "/rustfs/admin/v3/oidc/validate"
-   :set-remote-target       "/rustfs/admin/v3/set-remote-target"
-   :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
-   :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
+   :oidc-providers          "/rustfs/admin/auth/v5/oidc/providers"
+   :set-remote-target       "/rustfs/admin/v5/replicationTargets"
+   :list-remote-targets     "/rustfs/admin/v5/replicationTargets"
    :replication-metrics     "/rustfs/admin/v5/replicationMetrics"
    :replication-mrf         "/rustfs/admin/v5/replicationFailures"
-   :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
+   :ilm-transition-run      "/rustfs/admin/v5/transitionJobs"
    :s3-tables-config        "/iceberg/v1/config"
    :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v5/scanner?view=DETAIL"
@@ -351,7 +391,7 @@
    :top-locks               "/rustfs/admin/v5/topLocks"
    :multipart-realtime      "/rustfs/admin/media/v5/realtime?n=1&types=512"
    :object-data-cache-stats "/rustfs/admin/v5/objectDataCache?view=DETAIL"
-   :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
+   :object-data-cache-flush "/rustfs/admin/v5/objectDataCache:flush"})
 
 (defn- encode-segment [s]
   (URLEncoder/encode ^String (str s) StandardCharsets/UTF_8))
@@ -685,7 +725,7 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "POST"
-                     :path (:oidc-validate paths)
+                     :path (:oidc-validate historical-paths)
                      :body body
                      :headers {"content-type" "application/json"}
                      :access-key access-key
@@ -828,7 +868,7 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "PUT"
-                     :path (str (:set-remote-target paths) "?bucket=" (encode-segment source-bucket))
+                     :path (str (:set-remote-target historical-paths) "?bucket=" (encode-segment source-bucket))
                      :body body
                      :headers {"content-type" "application/json"}
                      :access-key access-key
@@ -893,7 +933,7 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "PUT"
-                     :path (:tier paths)
+                     :path (:tier historical-paths)
                      :body body
                      :headers {"content-type" "application/json"}
                      :access-key access-key
@@ -963,7 +1003,7 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "POST"
-                     :path (str (:ilm-transition-run paths) "?" qs)
+                     :path (str (:ilm-transition-run historical-paths) "?" qs)
                      :access-key access-key
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
@@ -1015,7 +1055,7 @@
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
 
-(defn site-replication-add!
+(defn- historical-site-replication-add!
   "Bootstrap or add peer sites into a RustFS site-replication peer group via
   `PUT /rustfs/admin/v3/site-replication/add`.
   `sites` is a sequence of `{:name :endpoints (or :endpoint) :access-key :secret-key :deployment-id}` maps.
@@ -1038,7 +1078,7 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "PUT"
-                     :path (:site-repl-add paths)
+                     :path (:site-repl-add historical-paths)
                      :body body
                      :headers {"content-type" "application/json"}
                      :access-key access-key
@@ -1067,7 +1107,7 @@
                 (some? doc) true
                 :else false)))))))
 
-(defn site-replication-remove!
+(defn- historical-site-replication-remove!
   "Remove one or more sites (or `:all? true`) from site replication via
   `PUT /rustfs/admin/v3/site-replication/remove`."
   [{:keys [http endpoint sites all? access-key secret-key timeout-ms]
@@ -1077,14 +1117,14 @@
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "PUT"
-                     :path (:site-repl-remove paths)
+                     :path (:site-repl-remove historical-paths)
                      :body body
                      :headers {"content-type" "application/json"}
                      :access-key access-key
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
-(defn site-replication-resync!
+(defn- historical-site-replication-resync!
   "Trigger, query, or cancel a site-replication resync via
   `PUT /rustfs/admin/v3/site-replication/resync/op?operation=<op>` with a
   `PeerInfo` JSON payload (`{\"deploymentId\": ..., \"endpoint\": ...}`)."
@@ -1113,8 +1153,8 @@
                   (seq buckets) (conj (str "buckets=" (encode-segment (str/join "," buckets)))))
                 (str/join "&"))
         path (if (seq qs)
-               (str (:site-repl-resync paths) "?" qs)
-               (:site-repl-resync paths))
+               (str (:site-repl-resync historical-paths) "?" qs)
+               (:site-repl-resync historical-paths))
         body (str "{\"deploymentId\":\"" (json-escape dep-id) "\","
                   "\"endpoint\":\"" (json-escape target-ep) "\""
                   (when (seq (str resolved-name))
@@ -1134,31 +1174,141 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
-(defn site-replication-status!
-  "Fetch `GET /rustfs/admin/v3/site-replication/status`."
-  [{:keys [http endpoint buckets? users? policies? groups? access-key secret-key timeout-ms]
-    :or {buckets? true users? false policies? false groups? false timeout-ms 5000}}]
-  (let [qs (format "buckets=%s&users=%s&policies=%s&groups=%s"
-                   (boolean buckets?) (boolean users?) (boolean policies?) (boolean groups?))]
-    (admin-request! {:http http
-                     :endpoint endpoint
-                     :method "GET"
-                     :path (str (:site-repl-status paths) "?" qs)
-                     :access-key access-key
-                     :secret-key secret-key
-                     :timeout-ms timeout-ms})))
+(defn- configured-historical? [{:keys [endpoint observation-route]}]
+  (historical-node? (URI/create endpoint) observation-route))
 
-(defn site-replication-info!
-  "Fetch `GET /rustfs/admin/v3/site-replication/info`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 5000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:site-repl-info paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+(defn- json-request! [opts method path body]
+  (admin-request!
+   (cond-> (assoc (select-keys opts [:http :endpoint :admin-endpoint :observation-route
+                                     :access-key :secret-key :timeout-ms])
+                  :method method :path path)
+     body (assoc :body (json/write-str body) :headers {"content-type" "application/json"}))))
+
+(defn- required-json [resp]
+  (or (response-json resp)
+      (throw (ex-info "Admin request did not return a successful document" {:status (:status resp)}))))
+
+(defn- required-text [document field]
+  (let [value (get document field)]
+    (when-not (and (string? value) (not (str/blank? value)))
+      (throw (ex-info "Missing Admin response field" {:field field})))
+    value))
+
+(defn- site-binding [opts site]
+  (let [endpoint (or (:endpoint site) (:endpoints site))
+        [admin] (request-target endpoint (:admin-endpoint site) (:cluster paths) (:observation-route opts))
+        target (merge (select-keys opts [:http :observation-route :timeout-ms])
+                      (select-keys site [:access-key :secret-key])
+                      {:endpoint endpoint :admin-endpoint admin})
+        deployment (required-text (required-json (json-request! target "GET" "/rustfs/admin/v5/cluster" nil))
+                                  "deploymentId")]
+    (when (or (not= deployment (str (java.util.UUID/fromString deployment)))
+              (and (:deployment-id site) (not= deployment (:deployment-id site))))
+      (throw (ex-info "Wrong site deployment" {})))
+    (assoc target :deployment-id deployment :name (:name site))))
+
+(defn- register-sites! [members]
+  (when-not (= (count members) (count (set (map :deployment-id members))))
+    (throw (ex-info "Duplicate site deployment" {})))
+  (let [path "/rustfs/admin/v5/siteReplication/adminEndpoint"
+        missing
+        (doall
+         (for [owner members
+               peer members
+               :let [deployment (:deployment-id peer)
+                     resp (json-request! owner "GET" (str path "?deploymentId=" deployment) nil)
+                     doc (parse-json-body resp)]
+               :when (cond
+                       (and (= 404 (:status resp))
+                            (= "SITE_ADMIN_ENDPOINT_NOT_FOUND" (get-in doc ["error" "details" 0 "reason"]))) true
+                       (and (= 200 (:status resp)) (= deployment (get doc "deploymentId"))
+                            (= (:endpoint peer) (get doc "dataEndpoint"))
+                            (= (:admin-endpoint peer) (get doc "adminEndpoint"))
+                            (pos? (get doc "revision" 0))) false
+                       :else (throw (ex-info "Conflicting site endpoint registration" {:status (:status resp)})))]
+           [owner peer]))]
+    (doseq [[owner peer] missing]
+      (let [doc (required-json (json-request! owner "PUT" path
+                                             {:dataEndpoint (:endpoint peer) :adminEndpoint (:admin-endpoint peer)
+                                              :expectedDeploymentId (:deployment-id peer) :expectedRevision 0
+                                              :accessKey (:access-key peer) :secretKey (:secret-key peer)}))]
+        (when-not (and (= (:deployment-id peer) (get doc "deploymentId")) (== 1 (get doc "revision" 0)))
+          (throw (ex-info "Unexpected site endpoint receipt" {})))))))
+
+(defn- submit-sites! [opts action body]
+  (let [request-id (str (random-uuid))
+        expected (str "operations/" (when (:validateOnly body) "validate-")
+                      (if (= action :site-repl-add) "add-" "remove-") "replication-sites-" request-id)
+        deadline (+ (System/nanoTime) 90000000000)]
+    (loop [resp (json-request! opts "POST" (paths action) (assoc body :requestId request-id))]
+      (let [doc (response-json resp)]
+        (cond
+          (nil? doc) resp
+          (not= expected (get doc "name")) (throw (ex-info "Wrong site operation" {}))
+          (and (false? (get doc "done")) (< (System/nanoTime) deadline))
+          (do (Thread/sleep 500) (recur (json-request! opts "GET" (str "/rustfs/admin/v5/" expected) nil)))
+          (and (true? (get doc "done")) (not (contains? doc "error"))
+               (= "SUCCEEDED" (get-in doc ["metadata" "state"])) (map? (get doc "response"))) resp
+          :else (throw (ex-info "Site operation did not succeed" {:operation expected})))))))
+
+(defn site-replication-info! [opts]
+  (json-request! opts "GET" (:site-repl-info paths) nil))
+
+(defn site-replication-status! [opts]
+  (json-request! opts "GET" (:site-repl-status paths) nil))
+
+(defn site-replication-add! [{:keys [sites] :as opts}]
+  (if (configured-historical? opts)
+    (historical-site-replication-add! opts)
+    (let [members (mapv #(site-binding opts %) sites)]
+      (register-sites! members)
+      (submit-sites! opts :site-repl-add
+                     {:etag (required-text (required-json (site-replication-info! opts)) "etag")
+                      :sites (mapv (fn [member]
+                                     {:displayName (:name member) :s3Endpoint (:endpoint member)
+                                      :adminEndpoint (:admin-endpoint member)
+                                      :credentials {:accessKey (:access-key member) :secretKey (:secret-key member)}})
+                                   members)}))))
+
+(defn site-replication-remove! [{:keys [sites all?] :as opts}]
+  (if (configured-historical? opts)
+    (historical-site-replication-remove! opts)
+    (let [info (required-json (site-replication-info! opts))
+          remote (remove #(= (get info "localSite") (get % "name")) (get info "sites"))
+          chosen (if all? remote (filter #(some (set sites) [(get % "name") (get % "displayName")]) remote))
+          payload {:etag (required-text info "etag") :sites (mapv #(required-text % "name") chosen)}]
+      (when (or (empty? chosen) (and (not all?) (not= (count sites) (count chosen))))
+        (throw (ex-info "Unresolved site selection" {})))
+      (let [preview (get (required-json (submit-sites! opts :site-repl-remove (assoc payload :validateOnly true))) "response")]
+        (when-not (and (= "DURABLE_ALL_PEERS_V2" (get preview "removalProtocol"))
+                       (= (:etag payload) (get preview "etag")))
+          (throw (ex-info "Unconfirmed site removal plan" {})))
+        (submit-sites! opts :site-repl-remove
+                       (assoc payload :validateOnly false :planId (required-text preview "planId")))))))
+
+(defn site-replication-resync!
+  "Start by deployment ID. Read and cancel only the resource returned by start."
+  [{:keys [operation action deployment-id peer resource buckets] :as opts}]
+  (if (configured-historical? opts)
+    (historical-site-replication-resync! opts)
+    (let [op (or operation action "start")
+          id (or deployment-id (:deployment-id peer) (get peer "deploymentId"))
+          site (str "replicationSites/" (java.util.UUID/fromString id))]
+      (when (seq buckets) (throw (ex-info "V5 resync operates on a whole site" {})))
+      (if (= op "start")
+        (json-request! opts "POST" (str (:site-repl-resync paths) "?requestId=" (random-uuid)) {:site site})
+        (do
+          (when-not (and (#{"status" "cancel"} op) (re-matches #"siteResyncs/[a-zA-Z0-9_-]+" (or resource "")))
+            (throw (ex-info "Expected a resync operation resource" {})))
+          (let [path (str "/rustfs/admin/v5/" resource)
+                resp (json-request! opts "GET" path nil)
+                doc (required-json resp)]
+            (when-not (and (= resource (get doc "name")) (= site (get doc "site")))
+              (throw (ex-info "Unexpected site resync identity" {})))
+            (if (= op "status") resp
+                (json-request! opts "POST" (str path ":cancel")
+                               {:etag (required-text doc "etag") :requestId (str (random-uuid))}))))))))
+
 
 (defn scanner-status!
   "Fetch `GET /rustfs/admin/v5/scanner?view=DETAIL`."
@@ -1627,117 +1777,299 @@
       (and (= status 500)
            (str/includes? (str body) "requires a live fleet capability proof"))))
 
-(defn start-pool-decommission!
-  "Trigger `POST /rustfs/admin/v3/pools/decommission?pool=<pool-id>&by-id=true`,
-  retrying transient 503 / fleet-capability-proof responses up to `budget-ms`."
-  [{:keys [http endpoint pool-id access-key secret-key budget-ms]
-    :or {pool-id 0 budget-ms 90000}}]
-  (let [path (format "%s?pool=%d&by-id=true" (:pool-decommission-start paths) (long pool-id))
-        deadline (+ (System/currentTimeMillis) (long budget-ms))]
+(defn- pool-inventory! [opts]
+  (loop [rows [] seen #{} token nil revision nil]
+    (let [path (str "/rustfs/admin/v5/pools?view=OPERATIONS"
+                    (when token (str "&pageToken=" (encode-segment token))))
+          page (required-json (json-request! opts "GET" path nil))
+          etag (required-text page "snapshotEtag")
+          next-token (not-empty (get page "nextPageToken"))
+          entries (into rows (get page "pools"))]
+      (when (or (and revision (not= etag revision)) (contains? seen next-token))
+        (throw (ex-info "Pool inventory changed or repeated a page" {})))
+      (if next-token
+        (recur entries (conj seen next-token) next-token etag)
+        (let [pools (vec (sort-by #(get % "poolIndex") entries))
+              names (mapv #(required-text % "name") pools)]
+          (when-not (and (seq pools) (every? #(re-matches #"pools/[a-f0-9]{64}" %) names)
+                         (= (count pools) (count (set names)))
+                         (every? true? (map-indexed #(== %1 (get %2 "poolIndex" -1)) pools)))
+            (throw (ex-info "Invalid pool identities" {})))
+          {:etag etag :pools pools :names names})))))
+
+(defn- decommission-request [opts]
+  (let [{:keys [etag names]} (pool-inventory! opts)
+        pool (get names (:pool-id opts 0))]
+    (when-not pool (throw (ex-info "No such pool" {})))
+    [(str (:pool-decommission-start paths) "?requestId=" (random-uuid)) {:pools [pool] :etag etag}]))
+
+(defn try-start-decommission! [opts]
+  (let [[path body] (decommission-request opts)]
+    (json-request! opts "POST" path body)))
+
+(defn- start-movement! [opts path body]
+  (let [deadline (+ (System/currentTimeMillis) (long (:budget-ms opts 90000)))]
     (loop [delay-ms 500]
       (let [resp (try
-                   (admin-request! {:http http
-                                    :endpoint endpoint
-                                    :method "POST"
-                                    :path path
-                                    :access-key access-key
-                                    :secret-key secret-key
-                                    :timeout-ms 60000})
+                   (json-request! (assoc opts :timeout-ms 60000) "POST" path body)
                    (catch java.net.http.HttpTimeoutException _
                      {:status 503 :body "client-timeout-awaiting-fleet-proof"}))]
         (cond
-          (<= 200 (:status resp) 299)
-          resp
+          (<= 200 (:status resp) 299) resp
+          (and (capability-proof-transient? resp) (< (System/currentTimeMillis) deadline))
+          (do (Thread/sleep delay-ms) (recur (min 2000 (* 2 delay-ms))))
+          :else (throw (ex-info "Failed to start RustFS pool movement"
+                                {:path path :status (:status resp) :body (:body resp)})))))))
 
-          (and (capability-proof-transient? resp)
-               (< (System/currentTimeMillis) deadline))
-          (do
-            (Thread/sleep delay-ms)
-            (recur (min 2000 (* 2 delay-ms))))
+(defn start-pool-decommission! [opts]
+  (if (configured-historical? opts)
+    (start-movement! opts (str (:pool-decommission-start historical-paths)
+                               "?pool=" (long (:pool-id opts 0)) "&by-id=true") nil)
+    (let [[path body] (decommission-request opts)
+          resp (start-movement! opts path body)
+          receipt (required-json resp)]
+      (when-not (and (= (:pools body) (get receipt "pools"))
+                     (re-matches #"decommissions/[0-9a-f]{64}" (required-text receipt "name")))
+        (throw (ex-info "Unconfirmed decommission target" {})))
+      resp)))
 
-          :else
-          (throw (ex-info "Failed to start RustFS pool decommission."
-                          {:path path :status (:status resp) :body (:body resp)})))))))
+(defn start-pool-rebalance! [opts]
+  (if (configured-historical? opts)
+    (start-movement! opts (:rebalance-start historical-paths) nil)
+    (let [resp (start-movement! opts (:rebalance-start paths) {})
+          receipt (required-json resp)
+          [_ id] (re-matches #"operations/rebalance-([a-zA-Z0-9_-]+)" (required-text receipt "name"))]
+      (when-not (and id (boolean? (get receipt "done")) (not (contains? receipt "error")))
+        (throw (ex-info "Unconfirmed rebalance operation" {})))
+      (assoc resp :body (json/write-str (assoc receipt "id" id))))))
 
-(defn start-pool-rebalance!
-  "Trigger `POST /rustfs/admin/v3/rebalance/start`, retrying transient 503 /
-  fleet-capability-proof responses up to `budget-ms`."
-  [{:keys [http endpoint access-key secret-key budget-ms]
-    :or {budget-ms 90000}}]
-  (let [path (:rebalance-start paths)
-        deadline (+ (System/currentTimeMillis) (long budget-ms))]
-    (loop [delay-ms 500]
-      (let [resp (try
-                   (admin-request! {:http http
-                                    :endpoint endpoint
-                                    :method "POST"
-                                    :path path
-                                    :access-key access-key
-                                    :secret-key secret-key
-                                    :timeout-ms 60000})
-                   (catch java.net.http.HttpTimeoutException _
-                     {:status 503 :body "client-timeout-awaiting-fleet-proof"}))]
-        (cond
-          (<= 200 (:status resp) 299)
-          resp
+(defn rebalance-status! [opts]
+  (json-request! opts "GET" (:rebalance-status paths) nil))
 
-          (and (capability-proof-transient? resp)
-               (< (System/currentTimeMillis) deadline))
-          (do
-            (Thread/sleep delay-ms)
-            (recur (min 2000 (* 2 delay-ms))))
+(defn stop-pool-rebalance! [opts]
+  (if (configured-historical? opts)
+    (json-request! opts "POST" (:rebalance-stop historical-paths) nil)
+    (let [record (required-json (json-request! opts "GET" "/rustfs/admin/v5/rebalance" nil))
+          name (required-text record "operation")]
+      (when-not (re-matches #"operations/rebalance-[a-zA-Z0-9_-]+" name)
+        (throw (ex-info "Not a rebalance operation" {})))
+      (json-request! opts "POST" (str "/rustfs/admin/v5/" name ":cancel") {}))))
 
-          :else
-          (throw (ex-info "Failed to start RustFS pool rebalance."
-                          {:path path :status (:status resp) :body (:body resp)})))))))
+(defn- change-decommission! [opts action]
+  (let [id (:pool-id opts 0)]
+    (if (configured-historical? opts)
+      (json-request! opts "POST" (str (historical-paths (keyword (str "pool-" action))) "?pool=" id "&by-id=true") nil)
+      (let [pool (nth (:names (pool-inventory! opts)) id)
+            path (str "/rustfs/admin/v5/decommissions?pool=" (encode-segment pool))
+            results (required-json (json-request! opts "GET" path nil))
+            [row :as rows] (get results "decommissions")
+            name (required-text row "name")]
+        (when-not (and (= 1 (count rows)) (not (seq (get results "nextPageToken")))
+                       (= [pool] (get row "pools")) (re-matches #"decommissions/[0-9a-f]{64}" name))
+          (throw (ex-info "Unconfirmed decommission identity" {})))
+        (json-request! opts "POST" (str "/rustfs/admin/v5/" name ":" action)
+                       {:etag (required-text row "etag") :requestId (str (random-uuid))})))))
 
-(defn rebalance-status!
-  "Fetch `GET /rustfs/admin/v3/rebalance/status`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 10000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "GET"
-                   :path (:rebalance-status paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+(defn cancel-pool-decommission! [opts]
+  (change-decommission! opts "cancel"))
 
-(defn stop-pool-rebalance!
-  "Trigger `POST /rustfs/admin/v3/rebalance/stop`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 15000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "POST"
-                   :path (:rebalance-stop paths)
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+(defn clear-pool-decommission! [opts]
+  (change-decommission! opts "clear"))
 
-(defn cancel-pool-decommission!
-  "Trigger `POST /rustfs/admin/v3/pools/cancel?pool=<pool-id>&by-id=true`."
-  [{:keys [http endpoint pool-id access-key secret-key timeout-ms]
-    :or {pool-id 0 timeout-ms 15000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "POST"
-                   :path (format "%s?pool=%d&by-id=true" (:pool-cancel paths) (long pool-id))
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
 
-(defn clear-pool-decommission!
-  "Trigger `POST /rustfs/admin/v3/pools/clear?pool=<pool-id>&by-id=true`."
-  [{:keys [http endpoint pool-id access-key secret-key timeout-ms]
-    :or {pool-id 0 timeout-ms 15000}}]
-  (admin-request! {:http http
-                   :endpoint endpoint
-                   :method "POST"
-                   :path (format "%s?pool=%d&by-id=true" (:pool-clear paths) (long pool-id))
-                   :access-key access-key
-                   :secret-key secret-key
-                   :timeout-ms timeout-ms}))
+(defn- observation [resp doc]
+  (assoc resp :body (json/write-str doc)))
+
+(defn- maintenance! [opts]
+  (let [resp (json-request! opts "GET" "/rustfs/admin/v5/poolMaintenance?view=DETAIL" nil)
+        doc (required-json resp)
+        generation (parse-long (required-text doc "topologyGeneration"))]
+    (when-not (and (= "poolMaintenance" (get doc "name")) generation
+                   (boolean? (get doc "active")) (boolean? (get doc "pendingCommit"))
+                   (seq (get doc "activePools"))
+                   (== (count (get doc "activePools")) (get doc "activePoolCount" -1)))
+      (throw (ex-info "Incomplete maintenance state" {})))
+    (cond-> (with-meta (assoc doc "topologyGeneration" generation) {:response resp})
+      (false? (get doc "pendingCommit")) (dissoc "pendingCommit"))))
+
+(defn- candidate-config [inventory spec]
+  (if (nil? spec)
+    {:source "FILE"}
+    (let [geometry #(select-keys % ["stripeWidth" "standardParity" "rrsParity"])
+          policy (geometry (first (:pools inventory)))]
+      (when-not (and (= 3 (count policy)) (every? #(= policy (geometry %)) (:pools inventory)))
+        (throw (ex-info "Live pool stripe width or parity mismatch" {})))
+      {:source "INLINE" :pools (mapv #(assoc policy "endpoints" [%]) (str/split spec #"\s+"))})))
+
+(defn- checked-window! [opts trace]
+  (let [window (maintenance! opts)
+        entered (::entered (meta trace))]
+    (when-not (and (true? (get window "active")) (nil? (get window "pendingCommit"))
+                   (= (required-text entered "maintenanceId") (get window "maintenanceId")))
+      (throw (ex-info "Maintenance window changed" {})))
+    window))
+
+(defn- open-window! [opts trace mode]
+  (let [window (maintenance! opts)
+        inventory (pool-inventory! opts)]
+    (when (or (get window "active") (get window "pendingCommit"))
+      (throw (ex-info "Refusing to take over maintenance" {})))
+    (let [resp (json-request! opts "POST" (:pool-maintenance-enter paths)
+                              {:mode (str/upper-case mode) :reason "Jepsen expansion validation"
+                               :pools (:names inventory) :etag (required-text window "etag")
+                               :requestId (str (random-uuid))})]
+      (if-let [receipt (response-json resp)]
+        (let [entered (maintenance! opts)]
+          (when-not (= (required-text receipt "maintenanceId") (get entered "maintenanceId"))
+            (throw (ex-info "Unexpected maintenance window" {})))
+          (alter-meta! trace assoc ::entered entered ::approved nil ::submitted nil)
+          (observation resp entered))
+        resp))))
+
+(defn- validate-pool-config! [opts trace route spec]
+  (let [preflight? (= route :pool-preflight)
+        window (when preflight? (checked-window! opts trace))
+        inventory (pool-inventory! opts)
+        config (candidate-config inventory spec)
+        payload (cond-> {:config config}
+                  preflight? (assoc :maintenanceId (get window "maintenanceId") :etag (:etag inventory)))
+        _ (when preflight? (alter-meta! trace dissoc ::approved ::submitted))
+        resp (json-request! opts "POST" (paths route) payload)
+        result (response-json resp)]
+    (if (and preflight? result)
+      (let [approved (and (true? (get result "valid")) (= [] (get result "issues"))
+                          (true? (get result "maintenanceActive"))
+                          (seq (get result "candidateVolumes"))
+                          (= (:etag inventory) (get result "etag"))
+                          (not (str/blank? (get result "planId"))))]
+        (when approved
+          (alter-meta! trace assoc ::approved {:spec spec :plan result :window window}))
+        (observation resp (assoc (dissoc result "planId") "ready" approved "readyForHotReload" approved)))
+      resp)))
+
+(defn- persisted-topology? [opts after peer]
+  ;; Never forward credentials to an endpoint learned from the response.
+  (let [target (if (true? (get peer "isLocal"))
+                 opts
+                 (let [host (get peer "endpoint")
+                       known (filter #(or (= host %) (= host (.getRawAuthority (URI/create %))))
+                                     (:pool-endpoints opts))]
+                   (when-not (= 1 (count known))
+                     (throw (ex-info "Cannot bind peer to a configured Jepsen node" {})))
+                   (-> opts (dissoc :admin-endpoint) (assoc :endpoint (first known)))))
+        live (if (true? (get peer "isLocal")) after (maintenance! target))
+        file (required-json (json-request! target "POST" (:pool-config-check paths) {:config {:source "FILE"}}))]
+    (and (= (get after "deploymentId") (get live "deploymentId"))
+         (= (get after "activeVolumes") (get live "activeVolumes") (get file "candidateVolumes"))
+         (true? (get file "valid")) (= [] (get file "issues")) (= [] (get file "changes")))))
+
+(defn- reload-evidence [opts before after]
+  (let [generation (get after "topologyGeneration")
+        previous (get before "topologyGeneration")
+        old (get before "activePoolCount")
+        size (get after "activePoolCount")
+        peers (mapv (fn [peer]
+                      (let [revision (parse-long (required-text peer "topologyGeneration"))]
+                        {"isLocal" (get peer "isLocal") "generation" revision
+                         "success" (and (true? (get peer "reachable")) (false? (get peer "maintenanceActive"))
+                                        (== revision generation))
+                         "configPersistedVerified" (persisted-topology? opts after peer)}))
+                    (get after "peers"))]
+    (when-not (and (false? (get after "active")) (false? (get after "configLocked"))
+                   (nil? (get after "pendingCommit"))
+                   (= (required-text before "deploymentId") (get after "deploymentId"))
+                   (number? (get before "processPid")) (seq peers)
+                   (every? #(true? (get % "configPersistedVerified")) peers)
+                   (= 1 (count (filter #(true? (get % "isLocal")) peers))))
+      (throw (ex-info "Pool reload not observed on the deployment" {})))
+    (assoc after "previousGeneration" previous "newGeneration" generation
+           "previousPoolCount" old "newPoolCount" size "reloaded" (> generation previous)
+           "transitionKind" (cond (< old size) "expand" (> old size) "decommission" :else "noop")
+           "zeroDowntime" (= (get before "processPid") (get after "processPid"))
+           "configPersistedVerified" (and (true? (get after "configFileExists"))
+                                          (every? #(true? (get % "configPersistedVerified")) peers))
+           "maintenanceExited" (false? (get after "active")) "aborted" false "peerResults" peers)))
+
+(defn- submit-reload! [opts trace spec]
+  (let [{:keys [plan window] approved-spec :spec} (::approved (meta trace))
+        previous (::submitted (meta trace))
+        before (if previous (maintenance! opts) (checked-window! opts trace))
+        volumes (get plan "candidateVolumes")]
+    (when-not (and plan (or (= spec approved-spec)
+                            (and previous spec (= volumes (str/split spec #"\s+"))))
+                   (or previous (= (get window "maintenanceId") (get before "maintenanceId"))))
+      (throw (ex-info "No approved plan for this configuration" {})))
+    (let [payload (or previous {:planId (required-text plan "planId") :etag (required-text plan "etag")
+                                :maintenanceId (required-text window "maintenanceId") :requestId (str (random-uuid))})
+          expected (str "operations/reload-pools-" (:requestId payload))
+          deadline (+ (System/nanoTime) 180000000000)]
+      (alter-meta! trace assoc ::submitted payload)
+      (loop [resp (json-request! opts "POST" (:pool-reload paths) payload)]
+        (let [doc (response-json resp)]
+          (cond
+            (nil? doc) resp
+            (not= expected (get doc "name")) (throw (ex-info "Wrong pool operation" {}))
+            (and (false? (get doc "done")) (< (System/nanoTime) deadline))
+            (do (Thread/sleep 500) (recur (json-request! opts "GET" (str "/rustfs/admin/v5/" expected) nil)))
+            (and (true? (get doc "done")) (not (contains? doc "error"))
+                 (= "SUCCEEDED" (get-in doc ["metadata" "state"]))
+                 (= "storage" (get-in doc ["response" "name"])))
+            (let [after (maintenance! opts)]
+              (when-not (and (= volumes (get after "activeVolumes"))
+                             (= (mapv #(get % "setCount") (get after "activePools")) (get-in doc ["response" "totalSets"]))
+                             (= (mapv #(get % "drivesPerSet") (get after "activePools")) (get-in doc ["response" "totalDrivesPerSet"])))
+                (throw (ex-info "Serving topology differs from the approved plan" {})))
+              (observation resp (reload-evidence opts before after)))
+            :else (throw (ex-info "Pool operation not confirmed" {:operation expected}))))))))
+
+(defn- abort-window! [opts trace]
+  (let [window (checked-window! opts trace)
+        resp (json-request! opts "POST" (:pool-maintenance-exit paths)
+                            {:maintenanceId (get window "maintenanceId") :etag (required-text window "etag")
+                             :requestId (str (random-uuid))})]
+    (if-let [receipt (response-json resp)]
+      (let [live (maintenance! opts)]
+        (when-not (and (false? (get receipt "active")) (false? (get live "active"))
+                       (= (get window "topologyGeneration") (get live "topologyGeneration"))
+                       (= (get window "activeVolumes") (get live "activeVolumes")))
+          (throw (ex-info "Abort did not preserve topology" {})))
+        (observation resp (assoc live "aborted" true "maintenanceExited" true)))
+      resp)))
+
+(defn reject-unplanned-reload!
+  "Confirm the server rejects an apply without an approved plan and leaves the window unchanged."
+  [opts trace]
+  (when (::approved (meta trace))
+    (throw (ex-info "Unexpectedly obtained approval for a negative case" {})))
+  (let [window (checked-window! opts trace)
+        resp (json-request! opts "POST" (:pool-reload paths)
+                            {:maintenanceId (get window "maintenanceId") :etag (:etag (pool-inventory! opts))
+                             :requestId (str (random-uuid))})
+        after (checked-window! opts trace)]
+    (when-not (and (= 400 (:status resp))
+                   (= "INVALID_REQUEST" (get-in (parse-json-body resp) ["error" "details" 0 "reason"]))
+                   (= (select-keys window ["topologyGeneration" "activeVolumes" "etag"])
+                      (select-keys after ["topologyGeneration" "activeVolumes" "etag"])))
+      (throw (ex-info "Unplanned reload did not fail safely" {:status (:status resp)})))
+    (assoc resp :unplanned-reload-rejected? true)))
+
+(defn pool-request!
+  "Keep the validated plan and its replay ID local to one expansion trace."
+  [opts trace route body]
+  (let [request (parse-json-body body)
+        spec (get request "volumesSpec")]
+    (if (configured-historical? opts)
+      (admin-request! (assoc opts :method (if body "POST" "GET") :path (historical-paths route)
+                             :body body :headers (if body {"content-type" "application/json"} {})))
+      (case route
+        :pool-maintenance-status (let [live (maintenance! opts)] (observation (:response (meta live)) live))
+        :pool-maintenance-enter (open-window! opts trace (get request "mode"))
+        (:pool-config-check :pool-preflight) (validate-pool-config! opts trace route spec)
+        :pool-maintenance-exit (if (false? (get request "apply"))
+                                 (abort-window! opts trace)
+                                 (submit-reload! opts trace spec))
+        :pool-reload (submit-reload! opts trace spec)))))
+
 
 (defn health-cluster!
   "Probe `/minio/health/cluster` (or `/minio/health/cluster/read` when `:read? true`)."
