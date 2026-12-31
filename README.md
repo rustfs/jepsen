@@ -28,7 +28,7 @@ Plus 7 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 - `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`--faults crash-all`). Two warmup objects must survive a confirmed kill and restart of all nodes, then be readable on every endpoint.
 - `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
 - `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
-- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
+- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal lock checks using the V5 `topLocks` view
 - `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
 - `hdd-slow-disk`: Single-drive HDD gray-failure (`--faults slow-disk`, require successful reads and writes inside a confirmed fault window and verification through every restored endpoint) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
 - [`unversioned-overwrite-recovery`](docs/overwrite-recovery.md) checks overwrite rollback, acknowledged writes, version tags and residue on every endpoint after restart. The four-node matrix includes process, partition and drive faults.
@@ -73,7 +73,7 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 - `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.
 - `drive-ro`: Read-only drive (`chmod 0555`) inducing quorum write-asymmetry while the drive still serves stale reads.
 - `slow-disk`: Degraded HDD gray-failure throttling on a single drive via Linux `cgroup v2 io.max` (`--slow-disk-mbps`, `--slow-disk-iops`) or drive-local direct-IO saturation fallback.
-- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + deep heal (`POST /rustfs/admin/v3/heal/{bucket}`).
+- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + a V5 deep heal job scoped to the bucket on the management listener.
 - `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
 - `clock`: Wall-clock skew bumps (enabled on independent Linux VMs / bare-metal nodes; omitted in shared-kernel Docker).
 - `clock-jump`: Large forward wall-clock jump (`--clock-jump-days`, default +45d, independent VMs only) targeting WORM COMPLIANCE retention and ILM expiration.
