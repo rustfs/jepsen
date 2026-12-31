@@ -580,6 +580,57 @@
         (finally (s3/close-client! conn))))
     (catch Exception e {:error (.getMessage e)})))
 
+(defn- repaired-payload? [conn bucket {:keys [key sha256]}]
+  (try
+    (boolean (and (seq sha256) (= sha256 (:sha256 (s3/get-object! conn bucket key)))))
+    (catch Exception e
+      (when (pos? (or (:status (s3/classify-exception e)) 0)) false))))
+
+(defn- same-set-rejoin! [test conn bucket]
+  (let [nodes (topo/site-a-nodes test)
+        peer (last nodes)
+        prefix (str "mrf/rejoin-" (random-uuid))
+        residue (mapv #(str prefix "/residue-" %) (range 16))
+        repair-keys (mapv #(str prefix "/repair-" %) (range 16))]
+    (when-not (and (= :4x4 (:topology test)) (= 4 (count nodes))
+                   (= 1 (db/active-pool-count test)) (re-matches #"[a-z0-9][a-z0-9.-]+" bucket))
+      (throw (ex-info "Same-set MRF requires a disposable single-pool 4x4 fixture" {})))
+    (doseq [k residue] (s3/put-object! conn bucket k "inline-residue"))
+    ;; Preserve one copy per host and move only freshly seeded fixture files.
+    (c/on-nodes test nodes
+                (fn [_ _]
+                  (c/su
+                   (c/exec :bash :-ec
+                           (str/join "; " (for [k residue d (range 1 5)
+                                               :let [path (str (topo/data-dir d) "/" bucket "/" k "/xl.meta")]]
+                                            (str "test -s " path
+                                                 (when (> d 1) (str "; mv " path " " path ".held-11068")))))))))
+    (let [started (promise)
+          stopped (atom false)
+          reader (node-client test (first nodes))
+          pressure (future
+                     (try
+                       (doseq [key (cycle residue) :while (not @stopped)]
+                         (try (s3/get-object! reader bucket key) (catch Exception _ nil))
+                         (deliver started true)
+                         (Thread/sleep 20))
+                       (finally (s3/close-client! reader))))]
+      (try
+        (when-not (deref started 15000 false)
+          (throw (ex-info "No residue reads before outage" {})))
+        (let [written (try
+                    (c/on-nodes test [peer] (fn [t n] (c/su (db/stop-node! t n))))
+                    (let [result (mapv (fn [k] {:key k :sha256 (:sha256 (s3/put-object! conn bucket k k))}) repair-keys)]
+                      (c/on-nodes test [peer]
+                                  (fn [_ _] (c/su (doseq [d (range 1 5) repair repair-keys]
+                                                    (c/exec :test :! :-e (str (topo/data-dir d) "/" bucket "/" repair "/xl.meta"))))))
+                      result)
+                    (finally
+                      (c/on-nodes test [peer] (fn [t n] (c/su (db/start-node! t n))))
+                      (db/wait-ready! test peer)))]
+          {:pressure pressure :stopped stopped :repairs written})
+        (catch Throwable e (reset! stopped true) (future-cancel pressure) (throw e))))))
+
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
   (open! [this test node]
@@ -643,6 +694,8 @@
 
               :scanner-mrf-discharge
               (do
+                (when (or (:mrf-same-set? test) (= "1" (System/getenv "JEPSEN_MRF_SAME_SET")))
+                  (swap! state assoc :same-set (same-set-rejoin! test c bucket)))
                 (try
                   (let [child-k "mrf/parent/valid-child-0"
                         child-res (s3/put-object! c bucket child-k "mrf-valid-child-payload")
@@ -1129,6 +1182,19 @@
                             (when (some? pending) (count-stranded-backups! test bucket)))
               stranded-ok? (when (number? bkp-count) (zero? bkp-count))
               valid-child (:valid-child @state)
+              {:keys [repairs pressure]} (:same-set @state)
+              recovered? (when (and (seq repairs) pressure (not (future-done? pressure)))
+                           (try
+                             (let [paths (for [d (range 1 5) repair repairs] (str (topo/data-dir d) "/" bucket "/" (:key repair) "/xl.meta"))
+                                   script (str "for p in " (str/join " " paths) "; do test -s $p || { echo missing; exit 0; }; done; echo ok")
+                                   results (c/on-nodes test (topo/site-a-nodes test)
+                                                       (fn [_ _] (c/su (c/exec :bash :-c script))))]
+                               (when (= 4 (count results))
+                                 (when (every? #{"ok" "missing"} (vals results))
+                                   (let [checks (mapv #(repaired-payload? conn bucket %) repairs)]
+                                     (cond (or (some #{"missing"} (vals results)) (some false? checks)) false
+                                           (every? true? checks) true)))))
+                             (catch Exception _ nil)))
               valid-child-ok? (when valid-child
                                 (try
                                   (= (:sha256 valid-child)
@@ -1139,6 +1205,7 @@
                                  :admin-unavailable? (not (:complete? coverage))
                                  :mrf-coverage coverage
                                  :observed doc}
+                          repairs (assoc :same-set-recovered? recovered?)
                           (some? bg-heal) (assoc :background-heal bg-heal)
                           (boolean? readable?) (assoc :checkpoint-readable? readable?)
                           (number? admission-failures) (assoc :durable-admission-failures admission-failures)
@@ -1547,7 +1614,10 @@
                          :last-usage-save-result (get freshness "last_usage_save_result")
                          :last-deferred-reason (get freshness "last_deferred_reason")})))))
 
-  (teardown! [_ _test])
+  (teardown! [_ _test]
+    (when-let [{:keys [pressure stopped]} (:same-set @state)]
+      (reset! stopped true)
+      (future-cancel pressure)))
   (close! [_ _test]
     (s3/close-client! conn)
     (admin/close-http-client! http)))
