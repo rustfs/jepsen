@@ -41,6 +41,7 @@
             [rustfs.jepsen.suspended-versioning :as suspended]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.replacement-timeout :as replacement-timeout]
+            [rustfs.jepsen.rpc-clock-recovery :as rpc-clock]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
 (defn- make-node-client
@@ -1016,6 +1017,7 @@
 (def explicitly-configured-workloads
   {:expired-retention-chaos rdm/expired-retention-chaos-workload
    :availability availability/workload
+   :rpc-clock-recovery rpc-clock/workload
    :ec1-small-put (partial fg/workload true)
    :concurrent-list-ready (partial fg/workload false)
    :expansion-gate expansion/workload
