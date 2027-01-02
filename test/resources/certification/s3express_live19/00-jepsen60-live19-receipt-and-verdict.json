@@ -1,0 +1,94 @@
+{
+  "round": "jepsen60-live19",
+  "jepsen_pr": "https://github.com/rustfs/jepsen/pull/60",
+  "jepsen_head_sha": "3f714e46480e958a12e75b2c6ae206491bd7873f",
+  "jepsen_uberjar_sha256": "0eaea59665e21374d75fa941ee790c18e1971524fcd80e9b1313c013e6d364cf",
+  "candidate_rustfs": {
+    "source_sha": "7dfc78df51c863b1b3b4d8d888f9ac0dd8119eac",
+    "binary_sha256": "24e28e02228f792c9b04fcd62484ad7d01cde6fef45dacc45b705f631476dd37"
+  },
+  "upgrade_baseline_rustfs": {
+    "source_sha": "f0fe38f61be55db47be6ce1cc42f1c76620a26e7",
+    "binary_sha256": "6130025d04d79bc59c5aba8a574c27fea4338b5a473ea8ab260722e57c55a248"
+  },
+  "topology": {
+    "storage_vms": 16,
+    "distinct_vm_boot_ids": 16,
+    "track_a_cluster": "n1..n12 (12 storage VMs x 4 data disks, multi-pool / 3-AZ)",
+    "track_b_cluster": "m1..m4 (4 storage VMs x 4 data disks, 340s real-time TTL & revocation)",
+    "boot_ids": {
+      "n1": "1d73b583-1019-4fbf-b9fe-e15fb4f4109f",
+      "n2": "671da2a1-a669-4632-b14b-32f23e13b922",
+      "n3": "f4083199-ea77-45cc-851d-4bd8384f91b9",
+      "n4": "7878bd43-f91f-4bad-bd30-46aad6e13ef7",
+      "n5": "8bb5f581-d663-45d9-a2cc-dad8e3ac01f1",
+      "n6": "55c799ad-4e9a-45fd-97ac-e746716afe30",
+      "n7": "c1eaf1f2-81e1-44ee-98bc-d697148b2829",
+      "n8": "bca94e31-6f3d-49ca-b1d7-5944dbceb5bd",
+      "n9": "e16683c1-050f-463d-9868-0aa64bbd8f33",
+      "n10": "a034b68c-942e-4b62-add9-37b81c37db96",
+      "n11": "15eec12e-6423-40e4-bdd6-bdbf6dfed19a",
+      "n12": "e9aa57f9-3ff7-49b0-877c-4b7bcf76a874",
+      "m1": "691fba57-15f6-4d8d-b590-95226880cad1",
+      "m2": "47ff9630-9589-4844-9727-0c95bda4828c",
+      "m3": "c3c23061-2121-441e-b8a7-e68cbcf30785",
+      "m4": "16404d3d-41fe-49c6-9f6b-59b05b38da27"
+    }
+  },
+  "teardown_audit": {
+    "deleted_instances": 17,
+    "post_destroy_clean": true
+  },
+  "verdict": {
+    "schema_version": 1,
+    "gate_id": "gate_3_jepsen",
+    "producer": "rustfs-jepsen",
+    "status": "PASS",
+    "generated_at_utc": "2027-01-02T18:17:36.114462056Z",
+    "candidate": {
+      "version": "1.2.0-rc.1",
+      "source_sha": "7dfc78df51c863b1b3b4d8d888f9ac0dd8119eac",
+      "package_sha256": "24e28e02228f792c9b04fcd62484ad7d01cde6fef45dacc45b705f631476dd37"
+    },
+    "summary": {
+      "total_checks": 6,
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "metrics": {
+      "workloads_executed": [
+        "express-append",
+        "express-mixed",
+        "express-rename",
+        "express-rolling",
+        "express-session-expiry",
+        "express-zone"
+      ],
+      "knossos_valid": true,
+      "elle_valid": true,
+      "independent_vm_clock_faults": true
+    },
+    "failures": [],
+    "evidence_refs": [
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-append/2027-01-03T02:09:56.65798534+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-append/2027-01-03T02:09:56.65798534+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-append/2027-01-03T02:09:56.65798534+08:00/history.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-mixed/2027-01-03T02:13:04.405679655+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-mixed/2027-01-03T02:13:04.405679655+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-mixed/2027-01-03T02:13:04.405679655+08:00/history.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rename/2027-01-03T02:11:33.062164967+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rename/2027-01-03T02:11:33.062164967+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rename/2027-01-03T02:11:33.062164967+08:00/history.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rolling/2027-01-03T02:14:40.089860197+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rolling/2027-01-03T02:14:40.089860197+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-rolling/2027-01-03T02:14:40.089860197+08:00/history.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-session-expiry/2027-01-03T02:03:47.477764281+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-session-expiry/2027-01-03T02:03:47.477764281+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-session-expiry/2027-01-03T02:03:47.477764281+08:00/history.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-zone/2027-01-03T02:03:47.415940165+08:00/results.edn",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-zone/2027-01-03T02:03:47.415940165+08:00/timeline.html",
+      "/opt/jepsen/evidence/runs/rustfs-4x4-express-zone/2027-01-03T02:03:47.415940165+08:00/history.edn"
+    ]
+  }
+}

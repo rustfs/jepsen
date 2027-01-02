@@ -2,7 +2,10 @@
   "Comprehensive unit tests, live HTTP wire-protocol tests, and positive +
   negative counterexample proofs for the S3 Express client (`s3-express`) and
   all 6 mandatory S3 Express Jepsen workloads & checkers (`JEP-01..JEP-06`)."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
@@ -586,9 +589,14 @@
         (is (>= (:post-revocation-stale-rejections res) 1))
         (is (>= (:post-ttl-stale-rejections res) 1))
         (is (>= (:auto-refresh-renewals res) 2))
-        ;; Negative controls: missing expected nodes, missing restoration boundary, missing node, or duplicate node -> :unknown
+        ;; Negative controls: missing expected nodes, missing restoration boundary, missing positive :restored? boolean, missing node, or duplicate node -> :unknown
         (is (= :unknown (:valid? (checker/check chk {} hist {}))))
         (is (= :unknown (:valid? (checker/check chk opts (vec (remove #(= :restore-policy (:f %)) hist)) {}))))
+        (let [missing-bool-hist (mapv #(if (and (= :restore-policy (:f %)) (= :ok (:type %)))
+                                         (update % :value dissoc :restored?)
+                                         %)
+                                      hist)]
+          (is (= :unknown (:valid? (checker/check chk opts missing-bool-hist {})))))
         (is (= :unknown (:valid? (checker/check chk opts (vec (remove #(and (= :refresh-op (:f %)) (= 4 (:process %))) hist)) {}))))
         (let [dup-node-hist (mapv #(if (and (= :refresh-op (:f %)) (= 4 (:process %)) (= :ok (:type %)))
                                      (assoc-in % [:value :node] "n1")
@@ -763,11 +771,11 @@
                    {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0] :cluster-phase :mixed}}
                    {:process 1 :type :invoke :f :gp-cas-read :value {:key "jep05-gp-cas-0"}}
                    {:process 1 :type :ok :f :gp-cas-read :value {:key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0" :node "n1" :cluster-phase :mixed}}
-                   ;; Explicit pre-activation directory contract check refused on disposable old-binary node
+                   ;; Explicit pre-activation baseline capability refusal on old-binary node
                    {:process 1 :type :invoke :f :pre-activation-dir-probe}
-                   {:process 1 :type :fail :f :pre-activation-dir-probe :status 403 :code "AccessDenied"
+                   {:process 1 :type :fail :f :pre-activation-dir-probe :status 501 :code "NotImplemented"
                     :value {:node "n1" :target-binary-sha256 old-sha :cluster-phase :mixed
-                            :accepted? false :refused-http? true :status 403 :code "AccessDenied"}}
+                            :accepted? false :refused-http? true :status 501 :code "NotImplemented"}}
                    ;; Pre-activation real two-binary rollback succeeds cleanly and restores all nodes to candidate
                    {:process 2 :type :invoke :f :pre-activation-rollback}
                    {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n2" :two-binary? true :rolled-back? true :restored-new? true
@@ -805,16 +813,74 @@
         (is (true? (:mixed-interval-witnessed? res)))
         (is (= 1 (:mixed-gp-commits res)))
         (is (= 1 (:mixed-gp-reads res)))
-        (is (= 1 (:pre-activation-dir-refusals res)))
+        (is (= 1 (:baseline-capability-refusals res)))
         (doseq [f [:rolling-final-node-check :rolling-final-gp-read :rolling-final-dir-read]]
           (is (not= true (:valid? (check (remove #(and (= f (:f %)) (= 6 (:process %))) hist))))))
         ;; Missing mixed-version interval, mixed GP read, pre-activation dir probe, rollback, activation, or downgrade -> inconclusive (:unknown)
         (doseq [f [:enter-mixed-version :gp-cas-read :pre-activation-dir-probe :pre-activation-rollback :activate-express-capability :post-activation-downgrade]]
           (is (= :unknown (:valid? (check (remove #(= f (:f %)) hist)))) (str "missing " f)))
+        ;; Unobserved GP read (:found? false) after a commit fails closed (lost write); before any commit (no observed read) or generic 400/403/404 failure or candidate-node probe -> inconclusive (:unknown)
+        (let [after-commit-not-found (map #(if (and (= :gp-cas-read (:f %)) (not= :invoke (:type %)))
+                                             (assoc % :value {:key "jep05-gp-cas-0" :found? false :node "n1" :cluster-phase :mixed})
+                                             %)
+                                          hist)
+              pre-commit-only-not-found
+              (mk-history
+               [{:process 2 :type :invoke :f :enter-mixed-version}
+                {:process 2 :type :ok :f :enter-mixed-version
+                 :value {:node "n1" :old-node "n1" :two-binary? true :mixed-active? true
+                         :old-binary-sha256 old-sha :candidate-sha256 candidate
+                         :node-binaries {"n1" old-sha "n2" candidate}}}
+                {:process 1 :type :invoke :f :gp-cas-read :value {:key "jep05-gp-cas-0"}}
+                {:process 1 :type :ok :f :gp-cas-read :value {:key "jep05-gp-cas-0" :found? false :node "n1" :cluster-phase :mixed}}
+                {:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0] :cluster-phase :mixed}}
+                {:process 1 :type :invoke :f :pre-activation-dir-probe}
+                {:process 1 :type :fail :f :pre-activation-dir-probe :status 501 :code "NotImplemented"
+                 :value {:node "n1" :target-binary-sha256 old-sha :cluster-phase :mixed
+                         :accepted? false :refused-http? true :status 501 :code "NotImplemented"}}
+                {:process 2 :type :invoke :f :pre-activation-rollback}
+                {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n2" :two-binary? true :rolled-back? true :restored-new? true
+                  :old-binary-sha256 old-sha :new-binary-sha256 candidate :gp-intact? true}}
+                {:process 2 :type :invoke :f :activate-express-capability}
+                {:process 2 :type :ok :f :activate-express-capability :value {:verified-nodes ["n1" "n2"] :all-nodes-upgraded? true :activated? true :directory-read-v1 true :directory-write-v1 true}}
+                {:process 3 :type :invoke :f :dir-write :value {:key "jep05-dir-0" :chunk-id 1 :write-offset-bytes 0}}
+                {:process 3 :type :ok :f :dir-write :value {:key "jep05-dir-0" :seq 1 :chunk-id 1 :write-offset-bytes 0 :payload-len dl1 :sha256 (s3/sha256-hex df1) :cluster-phase :activated}}
+                {:process 4 :type :invoke :f :post-activation-downgrade}
+                {:process 4 :type :fail :f :post-activation-downgrade :code "DowngradeRefusedOnStartup" :value {:node "n2" :two-binary? true :downgrade-refused? true :old-node-accepted? false
+                  :refusal-stage :incompatible-checkpoint :swap-stage :readiness :restored-new? true
+                  :old-binary-sha256 old-sha :new-binary-sha256 candidate}}
+                {:process 5 :type :invoke :f :rolling-final-node-check}
+                {:process 5 :type :ok :f :rolling-final-node-check :value {:node "n1" :binary-sha256 candidate :directory-read-v1 true :directory-write-v1 true}}
+                {:process 6 :type :invoke :f :rolling-final-node-check}
+                {:process 6 :type :ok :f :rolling-final-node-check :value {:node "n2" :binary-sha256 candidate :directory-read-v1 true :directory-write-v1 true}}
+                {:process 5 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                {:process 5 :type :ok :f :rolling-final-gp-read :value {:node "n1" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0" :etag "gp-e0"}}
+                {:process 6 :type :invoke :f :rolling-final-gp-read :value {:key "jep05-gp-cas-0"}}
+                {:process 6 :type :ok :f :rolling-final-gp-read :value {:node "n2" :key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0" :etag "gp-e0"}}
+                {:process 5 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                {:process 5 :type :ok :f :rolling-final-dir-read :value {:node "n1" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}
+                {:process 6 :type :invoke :f :rolling-final-dir-read :value {:key "jep05-dir-0"}}
+                {:process 6 :type :ok :f :rolling-final-dir-read :value {:node "n2" :key "jep05-dir-0" :found? true :length dl1 :chunks (:chunks dp1) :chunk-ids [1] :sha256 (s3/sha256-hex df1) :raw-etag "\"de1\""}}])]
+          (is (false? (:valid? (check after-commit-not-found))))
+          (is (= :unknown (:valid? (check pre-commit-only-not-found)))))
+        (doseq [[f top-change val-change]
+                [[:pre-activation-dir-probe {:status 403 :code "AccessDenied"} {:status 403 :code "AccessDenied"}]
+                 [:pre-activation-dir-probe {:status 404 :code "NoSuchBucket"} {:status 404 :code "NoSuchBucket"}]
+                 [:pre-activation-dir-probe {:status 400 :code "InvalidRequest"} {:status 400 :code "InvalidRequest"}]
+                 [:pre-activation-dir-probe {} {:node "n2"}]]]
+          (let [mutant (map #(if (and (= f (:f %)) (not= :invoke (:type %)))
+                               (-> %
+                                   (merge top-change)
+                                   (update :value merge val-change))
+                               %)
+                            hist)]
+            (is (= :unknown (:valid? (check mutant))) (str "inconclusive mutant " f " " val-change))))
         (doseq [[f change] [[:enter-mixed-version {:node-binaries {"n1" candidate "n2" candidate}}]
                             [:enter-mixed-version {:node-binaries {"n1" old-sha}}]
                             [:pre-activation-dir-probe {:target-binary-sha256 candidate}]
                             [:pre-activation-dir-probe {:refused-http? false}]
+                            [:pre-activation-dir-probe {:directory-write-v1 true}]
                             [:rolling-final-node-check {:binary-sha256 nil}]
                             [:rolling-final-node-check {:binary-sha256 old-sha}]
                             [:rolling-final-node-check {:node "n1"}]
@@ -1715,3 +1781,86 @@
                   (is (true? (get-in dg [:value :old-node-accepted?])))))
               (finally
                 (client/close! cl base-test)))))))))
+
+;; ===========================================================================
+;; 11. Independent CI Replay of Checked-In 17-VM Raw Live Histories (JEP-01..06)
+;; ===========================================================================
+
+(deftest s3express-live19-raw-histories-checker-replay-test
+  (let [base-dir (io/file "test/resources/certification/s3express_live19")
+        receipt-file (io/file base-dir "00-jepsen60-live19-receipt-and-verdict.json")
+        _ (is (.isFile receipt-file) "Expected checked-in 17-VM live certification receipt JSON")
+        receipt (json/read-str (slurp receipt-file) :key-fn keyword)
+        candidate-sha (get-in receipt [:candidate_rustfs :binary_sha256])
+        baseline-sha (get-in receipt [:upgrade_baseline_rustfs :binary_sha256])
+        boot-ids (get-in receipt [:topology :boot_ids])
+        read-history (fn [fname]
+                       (let [f (io/file base-dir fname)]
+                         (is (.isFile f) (str "Missing raw history file " fname))
+                         (h/history (edn/read-string (str "[" (slurp f) "\n]")))))
+        read-results (fn [fname]
+                       (let [f (io/file base-dir fname)]
+                         (is (.isFile f) (str "Missing checker results file " fname))
+                         (edn/read-string {:default tagged-literal} (slurp f))))
+        cases [{:id "JEP-01"
+                :history "JEP-01-express-append-history.edn"
+                :results "JEP-01-express-append-results.edn"
+                :workload :express-append
+                :opts {:nodes ["n1" "n2" "n3" "n4"] :candidate-sha256 candidate-sha}}
+               {:id "JEP-02"
+                :history "JEP-02-express-rename-history.edn"
+                :results "JEP-02-express-rename-results.edn"
+                :workload :express-rename
+                :opts {:nodes ["n5" "n6" "n7" "n8"] :candidate-sha256 candidate-sha}}
+               {:id "JEP-03"
+                :history "JEP-03-express-session-expiry-history.edn"
+                :results "JEP-03-express-session-expiry-results.edn"
+                :workload :express-session-expiry
+                :opts {:nodes ["m1" "m2" "m3" "m4"]
+                       :express-min-renewals 2
+                       :candidate-sha256 candidate-sha}}
+               {:id "JEP-04"
+                :history "JEP-04-express-zone-history.edn"
+                :results "JEP-04-express-zone-results.edn"
+                :workload :express-zone
+                :opts {:nodes ["n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8" "n9" "n10" "n11" "n12"]
+                       :pools 3
+                       :candidate-sha256 candidate-sha}}
+               {:id "JEP-05"
+                :history "JEP-05-express-rolling-history.edn"
+                :results "JEP-05-express-rolling-results.edn"
+                :workload :express-rolling
+                :opts {:nodes ["n1" "n2" "n3" "n4"]
+                       :candidate-sha256 candidate-sha
+                       :upgrade-from-binary "/opt/jepsen/rustfs-old"}}
+               {:id "JEP-06"
+                :history "JEP-06-express-mixed-history.edn"
+                :results "JEP-06-express-mixed-results.edn"
+                :workload :express-mixed
+                :opts {:nodes ["n9" "n10" "n11" "n12"]
+                       :knossos-time-limit-ms 90000
+                       :candidate-sha256 candidate-sha}}]]
+    (is (= "PASS" (get-in receipt [:verdict :status])))
+    (is (= 16 (count boot-ids)))
+    (is (= 16 (count (set (vals boot-ids)))))
+    (is (= "24e28e02228f792c9b04fcd62484ad7d01cde6fef45dacc45b705f631476dd37" candidate-sha))
+    (is (= "6130025d04d79bc59c5aba8a574c27fea4338b5a473ea8ab260722e57c55a248" baseline-sha))
+    (doseq [{:keys [id history results workload opts]} cases]
+      (testing (str "Replaying strengthened checker and operation-stats-checker on raw 17-VM history " id)
+        (let [hist (read-history history)
+              recorded (read-results results)
+              w ((get exw/express-workloads workload) opts)
+              w-res (checker/check (:checker w) opts hist {})
+              s-res (checker/check (rcheck/operation-stats-checker) opts hist {})]
+          (is (true? (:valid? recorded)) (str id " recorded results.edn not valid"))
+          (is (true? (:valid? w-res)) (str id " replayed workload checker failed: " (pr-str w-res)))
+          (is (empty? (:errors w-res)) (str id " replayed workload checker errors: " (pr-str (:errors w-res))))
+          (is (true? (:valid? s-res)) (str id " replayed stats checker failed: " (pr-str s-res)))
+          (when (= "JEP-03" id)
+            (is (= ["m1" "m2" "m3" "m4"] (:recovery-nodes w-res)))
+            (is (= 1 (:restorations-confirmed w-res))))
+          (when (= "JEP-05" id)
+            (is (true? (:mixed-interval-witnessed? w-res)))
+            (is (pos? (:mixed-gp-commits w-res)))
+            (is (pos? (:mixed-gp-reads w-res)))
+            (is (= 1 (:baseline-capability-refusals w-res)))))))))

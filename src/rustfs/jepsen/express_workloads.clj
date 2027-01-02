@@ -1911,10 +1911,11 @@
 
              ;; 8. Restoration boundary & exact configured-node recovery availability —
              ;;    FAIL CLOSED if restoration or ANY recovery probe fails/is indeterminate,
-             ;;    and return :unknown (inconclusive) if expected nodes, restoration boundary,
+             ;;    require explicit positive `:restored? true` confirmation, and return :unknown
+             ;;    (inconclusive) if expected nodes, positive restoration confirmation,
              ;;    or 1-to-1 per-node recovery coverage is missing or duplicated!
              ok-restores (filterv #(and (= :ok (:type %))
-                                        (not= false (get-in % [:value :restored?])))
+                                        (true? (get-in % [:value :restored?])))
                                   restores)
              bad-restores (filterv #(or (not= :ok (:type %))
                                         (false? (get-in % [:value :restored?])))
@@ -3585,17 +3586,36 @@
                    (<= mixed-start-idx (:start op))
                    (<= (:complete-idx op) mixed-end-idx)))
             mixed-gp-commits (filterv in-mixed-window? ok-gp-commits)
-            mixed-gp-reads (filterv #(and (= :ok (:type %)) (in-mixed-window? %)) non-final-gp-reads)
-            mixed-dir-refusals
+            mixed-gp-reads (filterv (fn [op]
+                                      (let [v (:value op)]
+                                        (and (= :ok (:type op))
+                                             (in-mixed-window? op)
+                                             (true? (:found? v))
+                                             (number? (:seq v))
+                                             (string? (:sha256 v))
+                                             (not (str/blank? (:sha256 v))))))
+                                    non-final-gp-reads)
+            ;; Scoped strictly to pre-activation baseline capability refusal on the old-binary node
+            ;; (since the directory bucket does not exist yet prior to capability activation; this
+            ;; witnesses baseline Express capability refusal rather than a candidate-node mutation fence).
+            explicit-pre-activation-refusal?
+            (fn [v op]
+              (let [st (or (:status v) (:status op))
+                    cd (or (:code v) (:code op))]
+                (and (or (= 501 (when (number? st) (long st)))
+                         (contains? #{"NotImplemented" "ExpressCapabilityNotActivated" "Unsupported"} cd))
+                     (not (true? (:directory-write-v1 v))))))
+            baseline-capability-refusals
             (filterv (fn [op]
                        (let [v (:value op)
-                             st (:status v)]
+                             nd (:node v)]
                          (and (in-mixed-window? op)
                               (= :fail (:type op))
                               (true? (:refused-http? v))
                               (false? (:accepted? v))
-                              (number? st) (>= (long st) 400) (not= 500 (long st))
-                              (nodes (:node v))
+                              (explicit-pre-activation-refusal? v op)
+                              (contains? nodes nd)
+                              (= old-sha (get nb nd))
                               (= old-sha (:target-binary-sha256 v)))))
                      pre-dir-probes)
             has-coverage? (and (>= (count nodes) 2) pinned?
@@ -3603,7 +3623,7 @@
                                mixed-interval-valid?
                                (seq mixed-gp-commits)
                                (seq mixed-gp-reads)
-                               (seq mixed-dir-refusals)
+                               (seq baseline-capability-refusals)
                                (every? true? ((juxt :activated? :all-nodes-upgraded?
                                                     :directory-read-v1 :directory-write-v1) activation))
                                (= nodes (set (:verified-nodes activation)))
@@ -3633,7 +3653,7 @@
          :mixed-node-binaries (when (map? nb) nb)
          :mixed-gp-commits (count mixed-gp-commits)
          :mixed-gp-reads (count mixed-gp-reads)
-         :pre-activation-dir-refusals (count mixed-dir-refusals)
+         :baseline-capability-refusals (count baseline-capability-refusals)
          :ok-gp-commits (count ok-gp-commits)
          :ok-dir-writes (count ok-dir-writes)
          :downgrade-probes (count downgrades)
@@ -3645,9 +3665,10 @@
 (defn express-rolling-workload
   "JEP-05 (`:express-rolling`): rolling upgrade mixing general-purpose CAS and
   offset-fenced directory bucket writes, witnessed pre-activation mixed-version
-  interval (per-node binary digests, live GP CAS traffic, and pre-activation
-  directory contract refusal), real `rnem/swap-node-binary!` rollback &
-  post-activation downgrade refusal, and honest single-request post-recovery reads."
+  interval (per-node binary digests, live GP CAS commits & observed reads, and
+  baseline Express capability refusal probe), real `rnem/swap-node-binary!`
+  rollback & post-activation downgrade refusal, and honest single-request
+  post-recovery reads."
   [opts]
   (let [zone-id (express-zone-id opts)
         gp-bucket (str (:bucket opts "jepsen") "-gp")

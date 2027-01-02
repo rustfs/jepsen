@@ -1,0 +1,139 @@
+{:perf {:latency-graph {:valid? true},
+        :rate-graph {:valid? true},
+        :valid? true},
+ :stats {:valid? true,
+         :count 495,
+         :ok-count 154,
+         :fail-count 254,
+         :info-count 87,
+         :by-f {:mixed-append {:valid? true,
+                               :count 155,
+                               :ok-count 30,
+                               :fail-count 90,
+                               :info-count 35},
+                :mixed-cond-delete {:valid? true,
+                                    :count 86,
+                                    :ok-count 14,
+                                    :fail-count 56,
+                                    :info-count 16},
+                :mixed-create {:valid? true,
+                               :count 74,
+                               :ok-count 26,
+                               :fail-count 27,
+                               :info-count 21},
+                :mixed-final-read {:valid? true,
+                                   :count 8,
+                                   :ok-count 8,
+                                   :fail-count 0,
+                                   :info-count 0},
+                :mixed-read {:valid? true,
+                             :count 78,
+                             :ok-count 53,
+                             :fail-count 25,
+                             :info-count 0},
+                :mixed-rename {:valid? true,
+                               :count 94,
+                               :ok-count 23,
+                               :fail-count 56,
+                               :info-count 15}}},
+ :exceptions {:valid? true},
+ :nemesis-exceptions {:valid? true, :error-count 0, :errors []},
+ :timeline {:valid? true},
+ :workload {:valid? true,
+            :ok-creates 26,
+            :ok-reads 61,
+            :ok-final-reads 8,
+            :linearizable {:valid? true,
+                           :model #rustfs.jepsen.express_workloads.ExpressMixedModel{:keys {"jep06-k2" {:object-id "oid-71",
+                                                                                                        :chunk-seqs [0],
+                                                                                                        :length 52,
+                                                                                                        :raw-etag nil,
+                                                                                                        :last-modified nil},
+                                                                                            "jep06-k1" {:object-id "oid-216",
+                                                                                                        :chunk-seqs [0],
+                                                                                                        :length 53,
+                                                                                                        :raw-etag nil,
+                                                                                                        :last-modified nil}},
+                                                                                     :deleted-oids #{"oid-152"
+                                                                                                     "oid-40"
+                                                                                                     "oid-128"
+                                                                                                     "oid-114"
+                                                                                                     "oid-132"
+                                                                                                     "oid-182"
+                                                                                                     "oid-66"
+                                                                                                     "oid-187"
+                                                                                                     "oid-33"
+                                                                                                     "oid-197"
+                                                                                                     "oid-20"
+                                                                                                     "oid-29"
+                                                                                                     "oid-117"
+                                                                                                     "oid-89"
+                                                                                                     "oid-5"
+                                                                                                     "oid-143"
+                                                                                                     "oid-96"
+                                                                                                     "oid-200"
+                                                                                                     "oid-99"
+                                                                                                     "oid-48"
+                                                                                                     "oid-43"
+                                                                                                     "oid-103"
+                                                                                                     "oid-164"
+                                                                                                     "oid-3"
+                                                                                                     "oid-79"
+                                                                                                     "oid-185"
+                                                                                                     "oid-161"
+                                                                                                     "oid-107"
+                                                                                                     "oid-172"
+                                                                                                     "oid-170"
+                                                                                                     "oid-26"
+                                                                                                     "oid-213"
+                                                                                                     "oid-37"
+                                                                                                     "oid-0"
+                                                                                                     "oid-11"
+                                                                                                     "oid-50"
+                                                                                                     "oid-82"
+                                                                                                     "oid-135"},
+                                                                                     :created-oids #{"oid-152"
+                                                                                                     "oid-40"
+                                                                                                     "oid-128"
+                                                                                                     "oid-114"
+                                                                                                     "oid-132"
+                                                                                                     "oid-182"
+                                                                                                     "oid-66"
+                                                                                                     "oid-187"
+                                                                                                     "oid-33"
+                                                                                                     "oid-197"
+                                                                                                     "oid-20"
+                                                                                                     "oid-29"
+                                                                                                     "oid-117"
+                                                                                                     "oid-89"
+                                                                                                     "oid-5"
+                                                                                                     "oid-143"
+                                                                                                     "oid-96"
+                                                                                                     "oid-200"
+                                                                                                     "oid-99"
+                                                                                                     "oid-48"
+                                                                                                     "oid-43"
+                                                                                                     "oid-103"
+                                                                                                     "oid-164"
+                                                                                                     "oid-3"
+                                                                                                     "oid-79"
+                                                                                                     "oid-216"
+                                                                                                     "oid-185"
+                                                                                                     "oid-161"
+                                                                                                     "oid-107"
+                                                                                                     "oid-172"
+                                                                                                     "oid-170"
+                                                                                                     "oid-26"
+                                                                                                     "oid-213"
+                                                                                                     "oid-37"
+                                                                                                     "oid-0"
+                                                                                                     "oid-11"
+                                                                                                     "oid-50"
+                                                                                                     "oid-82"
+                                                                                                     "oid-71"
+                                                                                                     "oid-135"}},
+                           :analyzer :wgl,
+                           :final-paths [],
+                           :configs []},
+            :errors []},
+ :valid? true}
