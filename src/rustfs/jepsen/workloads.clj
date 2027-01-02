@@ -26,6 +26,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
+            [rustfs.jepsen.express-workloads :as exwork]
             [rustfs.jepsen.mixed-replication :as mixed-repl]
             [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
@@ -1009,39 +1010,42 @@
 
 (def ephyra-workloads ephyra-work/ephyra-workloads)
 
+(def express-workloads exwork/express-workloads)
+
 (def workloads
   (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
-         identity-and-encryption-workloads ephyra-workloads))
+         identity-and-encryption-workloads ephyra-workloads express-workloads))
 
 (def explicitly-configured-workloads
-  {:expired-retention-chaos rdm/expired-retention-chaos-workload
-   :availability availability/workload
-   :ec1-small-put (partial fg/workload true)
-   :concurrent-list-ready (partial fg/workload false)
-   :expansion-gate expansion/workload
-   :list-pressure lp/workload
-   :s3-tables-merge ino/workload
-   :scanner-hot-observation hot/workload
-   :sse-s3-without-kms-default (partial enc/workload false)
-   :mixed-version-replication mixed-repl/workload
-   :ec0-fail-closed (partial shard/workload 0)
-   :ec1-heal (partial shard/workload 1)
-   :degraded-put-register degraded-put-register-workload
-   :delete-marker-recovery delete-markers/workload
-   :multipart-memory-bound (partial health/workload true)
-   :idle-drive-health (partial health/workload false)
-   :unmounted-drive-restart unmounted-drive/workload
-   :bucket-resync-scan-failure bucket-resync-scan-failure/workload
-   :replacement-heal-delete awork/replacement-heal-delete-workload
-   :suspended-versioning suspended/workload
-   :replacement-timeout replacement-timeout/workload
-   :replacement-delete-remnant replacement-timeout/workload
-   :interrupted-first-format bootstrap/workload
-   :blank-member-rebuild bootstrap/workload
-   :partition-delete-storm expansion/partition-delete-storm-workload
-   :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
-   :http1-expect-continue expansion/http1-expect-continue-workload
-   :scanner-hdd-convergence swork/scanner-hdd-convergence-workload
-   :conditional-get (partial api/workload :conditional-get)
-   :copy-object (partial api/workload :copy-object)
-   :create-bucket-compat (partial api/workload :create-bucket-compat)})
+  (merge express-workloads
+         {:expired-retention-chaos rdm/expired-retention-chaos-workload
+          :availability availability/workload
+          :ec1-small-put (partial fg/workload true)
+          :concurrent-list-ready (partial fg/workload false)
+          :expansion-gate expansion/workload
+          :list-pressure lp/workload
+          :s3-tables-merge ino/workload
+          :scanner-hot-observation hot/workload
+          :sse-s3-without-kms-default (partial enc/workload false)
+          :mixed-version-replication mixed-repl/workload
+          :ec0-fail-closed (partial shard/workload 0)
+          :ec1-heal (partial shard/workload 1)
+          :degraded-put-register degraded-put-register-workload
+          :delete-marker-recovery delete-markers/workload
+          :multipart-memory-bound (partial health/workload true)
+          :idle-drive-health (partial health/workload false)
+          :unmounted-drive-restart unmounted-drive/workload
+          :bucket-resync-scan-failure bucket-resync-scan-failure/workload
+          :replacement-heal-delete awork/replacement-heal-delete-workload
+          :suspended-versioning suspended/workload
+          :replacement-timeout replacement-timeout/workload
+          :replacement-delete-remnant replacement-timeout/workload
+          :interrupted-first-format bootstrap/workload
+          :blank-member-rebuild bootstrap/workload
+          :partition-delete-storm expansion/partition-delete-storm-workload
+          :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
+          :http1-expect-continue expansion/http1-expect-continue-workload
+          :scanner-hdd-convergence swork/scanner-hdd-convergence-workload
+          :conditional-get (partial api/workload :conditional-get)
+          :copy-object (partial api/workload :copy-object)
+          :create-bucket-compat (partial api/workload :create-bucket-compat)}))

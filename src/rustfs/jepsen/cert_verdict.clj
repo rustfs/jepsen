@@ -199,7 +199,7 @@
                          ;; Run directories are usually <store>/rustfs-<topo>-<workload>/<timestamp|latest>/results.edn
                          candidate (if (and parent-name
                                             (or (= "latest" parent-name)
-                                                (re-matches #"\d{8}T\d{6}\.\d{3}[+-]\d{4}|\d{8}T\d{6}.*" parent-name)))
+                                                (re-matches #"(?:\d{8}T\d{6}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}).*" parent-name)))
                                      (or gp-name parent-name)
                                      parent-name)]
                      candidate))
@@ -226,7 +226,7 @@
   [^File d]
   (and (.isDirectory d)
        (not= "latest" (.getName d))
-       (boolean (re-matches #"\d{8}T\d{6}.*" (.getName d)))))
+       (boolean (re-matches #"(?:\d{8}T\d{6}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}).*" (.getName d)))))
 
 (defn- resolve-workload-dir
   "Given a directory representing a single workload (e.g. `store/rustfs-4x4-register`),
@@ -393,7 +393,7 @@
                 (:linearizable results))
         has-linear-analyzer? (and (map? lin)
                                   (map? (:keys lin))
-                                  (some #(= :linear (:analyzer %)) (vals (:keys lin))))
+                                  (some #(#{:linear :wgl} (:analyzer %)) (vals (:keys lin))))
         knossos-workload? (or (some? lin)
                               has-linear-analyzer?
                               (= "register" workload-name)

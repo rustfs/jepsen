@@ -205,15 +205,60 @@
         (str rpc-secret "-" (name site)))
       rpc-secret)))
 
+(def ^:private express-workload-keys
+  #{:express-append :express-rename :express-session-expiry
+    :express-zone :express-rolling :express-mixed})
+
+(defn clamp-zones-to-active-pools
+  "Filter explicit `zone=p0,p1;...` pool bindings in `zones-spec` to pool
+  indices `< active-pools` so pre-expansion nodes never boot with pool indices
+  outside the current `RUSTFS_VOLUMES` topology (`RUSTFS_ZONES refers to a
+  pool outside the current topology`). Leaves bare zone names untouched."
+  [zones-spec active-pools]
+  (if (or (str/blank? zones-spec)
+          (not (str/includes? zones-spec "="))
+          (nil? active-pools)
+          (<= (long active-pools) 0))
+    zones-spec
+    (let [limit (long active-pools)
+          kept (keep (fn [clause]
+                       (let [trimmed (str/trim clause)]
+                         (when-not (str/blank? trimmed)
+                           (if-let [[_ zid pools-str] (re-matches #"([^=]+)=(.+)" trimmed)]
+                             (let [ps (keep (fn [tok]
+                                              (let [t (str/trim tok)]
+                                                (when (re-matches #"\d+" t)
+                                                  (let [idx (Long/parseLong t)]
+                                                    (when (< idx limit) t)))))
+                                            (str/split pools-str #","))]
+                               (when (seq ps)
+                                 (str (str/trim zid) "=" (str/join "," ps))))
+                             trimmed))))
+                     (str/split zones-spec #";"))]
+      (if (seq kept)
+        (str/join ";" kept)
+        (str/trim (first (str/split (first (str/split zones-spec #";")) #"=")))))))
+
 (defn build-node-env
   "Construct the complete environment map for `rustfs server` on `node`,
   layering in ascending precedence:
-    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
-    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
+    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, region,
+       plus S3 Express zone/domain/account env when configured for Express runs)
+    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`,
+       `RUSTFS_ILM_*`, `RUSTFS_ZONE_ID`, `RUSTFS_ZONES`, `RUSTFS_SERVER_DOMAINS`)
     3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
     4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
   [test node volumes bypass?]
   (let [rpc-secret (node-rpc-secret test node)
+        region (or (not-empty (:express-region test)) "us-east-1")
+        export-express? (or (contains? express-workload-keys (:workload test))
+                            (nil? (:workload test))
+                            (some? (:express-zones test))
+                            (some? (:express-server-domains test)))
+        express-domains (or (not-empty (:express-server-domains test))
+                            (when export-express? (not-empty (:express-domain test))))
+        express-zones (or (not-empty (:express-zones test))
+                          (when export-express? (not-empty (:express-zone-id test))))
         base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
                           :RUSTFS_SECRET_KEY_FILE secret-key-file
                           :RUSTFS_RPC_SECRET rpc-secret
@@ -222,17 +267,29 @@
                           :RUSTFS_CONSOLE_ENABLE "false"
                           ;; Keep legacy cases available during the migration.
                           :RUSTFS_ADMIN_LEGACY_ON_S3 "true"
-                          :RUSTFS_REGION "us-east-1"
+                          :RUSTFS_REGION region
                           :RUST_LOG (:rust-log test "info")}
                    bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true")
                    (and (= "https" (topo/normalize-scheme test))
                         (string? (:tls-path test))
                         (not (str/blank? (:tls-path test))))
-                   (assoc :RUSTFS_TLS_PATH (:tls-path test)))
-        env (-> base-env
-                (apply-env-layer (:workload-db-env test))
-                (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
-                (apply-env-layer (:rustfs-env test)))]
+                   (assoc :RUSTFS_TLS_PATH (:tls-path test))
+                   (and export-express? (not-empty (:express-zone-id test)))
+                   (assoc :RUSTFS_ZONE_ID (:express-zone-id test))
+                   express-zones
+                   (assoc :RUSTFS_ZONES express-zones)
+                   (and export-express? (not-empty (:express-account-id test)))
+                   (assoc :RUSTFS_ACCOUNT_ID (:express-account-id test))
+                   express-domains
+                   (assoc :RUSTFS_SERVER_DOMAINS express-domains))
+        pre-cli-env (-> base-env
+                        (apply-env-layer (:workload-db-env test))
+                        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a)))
+        clamped-env (if-let [z (:RUSTFS_ZONES pre-cli-env)]
+                      (assoc pre-cli-env :RUSTFS_ZONES
+                             (clamp-zones-to-active-pools z (active-pool-count test)))
+                      pre-cli-env)
+        env (apply-env-layer clamped-env (:rustfs-env test))]
     (cond-> env
       (not (:RUSTFS_CONSOLE_ADDRESS env))
       (assoc :RUSTFS_CONSOLE_ADDRESS (str "0.0.0.0:" (admin/management-port (:s3-port test 9000)))))))
@@ -480,16 +537,23 @@
 
 (defn expand-cluster-pools!
   "Cold-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
-  (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, restarting Pool 0
-  nodes alongside newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and
-  waiting for S3 readiness across every node."
+  (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, healing any active
+  nemesis iptables drops on `target-nodes`, restarting Pool 0 nodes alongside
+  newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and waiting for S3
+  readiness across every node."
   [test target-pools]
   (when-let [a (:active-pools-atom test)]
     (reset! a (long target-pools)))
   (let [target-nodes (active-cluster-nodes test)]
     (info "Expanding RustFS cluster to" target-pools "pools across nodes" target-nodes)
     (c/on-nodes test target-nodes
-                (fn [t n] (c/su (stop-node! t n))))
+                (fn [t n]
+                  (c/su
+                   (try
+                     (c/exec :bash :-c
+                             "iptables -D INPUT -j JEPSEN_ASYM 2>/dev/null || true; iptables -F JEPSEN_ASYM 2>/dev/null || true; iptables -X JEPSEN_ASYM 2>/dev/null || true; iptables -F 2>/dev/null || true")
+                     (catch Throwable _))
+                   (stop-node! t n))))
     (c/on-nodes test target-nodes
                 (fn [t n] (c/su (start-node! t n))))
     (c/on-nodes test target-nodes
