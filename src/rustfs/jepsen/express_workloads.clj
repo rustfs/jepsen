@@ -1215,8 +1215,15 @@
         list-gen (fn [_ _] {:type :invoke :f :rename-list-page :value {:prefix "jep02-ren-"}})]
     {:client (ExpressRenameClient. nil bucket zone-id nil state rename-key-a rename-key-b)
      :db-env (express-db-env opts)
-     :warmup-generator (gen/once {:type :invoke :f :rename-seed
-                                  :value {:key rename-key-a :id "ren-obj-1" :if-none-match "*"}})
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :rename-seed
+                                   :value {:key rename-key-a :id "ren-obj-1" :if-none-match "*"}})
+                        (gen/once {:type :invoke :f :rename-ab
+                                   :value {:src rename-key-a :dst rename-key-b
+                                           :client-token "tok-warmup-ab" :if-none-match "*"}})
+                        (gen/once {:type :invoke :f :rename-ba
+                                   :value {:src rename-key-b :dst rename-key-a
+                                           :client-token "tok-warmup-ba" :if-none-match "*"}}))
      :generator (gen/mix [ab-gen ba-gen replay-gen mismatch-gen read-gen list-gen])
      :final-generator (gen/phases
                        (gen/each-node (gen/once {:type :invoke :f :rename-final-list :value {:prefix "jep02-ren-"}}))
