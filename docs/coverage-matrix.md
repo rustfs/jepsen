@@ -2,6 +2,13 @@
 
 The suite registers 59 workloads across core (5), storage (7), enterprise (19), scanner (9), composite (2), advanced/upgrade (14), and identity/encryption (3) checks (plus `--suite cert` for Gate 3 certification). The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
+## S3 Tables and S3 Vectors (opt-in)
+
+| Workload | Required observations |
+|---|---|
+| [`s3-tables-append`](iceberg-noop.md#competing-appends) | Overlapping Iceberg commits from one base during a peer outage produce one winner and one conflict. The retry preserves both appends and every peer returns the same snapshot chain and file hashes after restart. |
+| [`s3-vectors`](s3-vectors.md) | An interrupted scan retains its old snapshot across peers. Fresh reads reflect both concurrent mutations and the filtered query returns only the updated row during the outage and after restart. |
+
 ## Identity and encryption histories (`--suite identity-encryption`)
 
 | Workload | Required observations |
