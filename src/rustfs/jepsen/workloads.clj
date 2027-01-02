@@ -27,6 +27,7 @@
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.ephyra-workloads :as ephyra-work]
             [rustfs.jepsen.express-workloads :as exwork]
+            [rustfs.jepsen.mixed-replication :as mixed-repl]
             [rustfs.jepsen.foreground :as fg]
             [rustfs.jepsen.missing-shard :as shard]
             [rustfs.jepsen.iceberg-noop :as ino]
@@ -614,7 +615,8 @@
       (let [response (admin/admin-request!
                       {:http http :endpoint (topo/endpoint-url peer (:s3-port test))
                        :access-key (:access-key test) :secret-key (:secret-key test)
-                       :path "/rustfs/admin/v3/realtime?n=1&types=512" :timeout-ms timeout-ms})
+                       :observation-route (admin/observation-route test)
+                       :path (:multipart-realtime admin/paths) :timeout-ms timeout-ms})
             doc (admin/response-json response)
             rows (get-in doc ["aggregated" "http" "requests"])]
         (when-not (and (= [] (get doc "errors")) (vector? rows))
@@ -1014,6 +1016,7 @@
           :s3-tables-merge ino/workload
           :scanner-hot-observation hot/workload
           :sse-s3-without-kms-default (partial enc/workload false)
+          :mixed-version-replication mixed-repl/workload
           :ec0-fail-closed (partial shard/workload 0)
           :ec1-heal (partial shard/workload 1)
           :degraded-put-register degraded-put-register-workload
@@ -1031,6 +1034,7 @@
           :partition-delete-storm expansion/partition-delete-storm-workload
           :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
           :http1-expect-continue expansion/http1-expect-continue-workload
+          :scanner-hdd-convergence swork/scanner-hdd-convergence-workload
           :conditional-get (partial api/workload :conditional-get)
           :copy-object (partial api/workload :copy-object)
           :create-bucket-compat (partial api/workload :create-bucket-compat)}))

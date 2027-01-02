@@ -1031,7 +1031,7 @@
     6. Degraded WORM batch deletes preserve `:code \"AccessDenied\"` (NEVER
        `ServiceUnavailable`, `ErasureWriteQuorum`, or accidental deletion).
     7. Post-restart `ListObjectVersions` inventories match across all nodes and
-       `/rustfs/admin/v3/top/locks` reports 0 leaked locks."
+       `/rustfs/admin/v5/topLocks` reports 0 leaked locks."
   []
   (reify checker/Checker
     (check [_ _test history _opts]

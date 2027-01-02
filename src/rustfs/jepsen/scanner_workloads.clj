@@ -9,11 +9,13 @@
             [jepsen.control :as c]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.db :as db]
             [rustfs.jepsen.metrics :as metrics]
             [rustfs.jepsen.mrf-observation :as mrf]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-checkers :as scheck]
+            [rustfs.jepsen.scanner-hdd-debt :as hdd-debt]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- node-client
@@ -44,13 +46,14 @@
               lk)))))
 
 (defn- probe-admin
-  "Issue a SigV4-authenticated GET to a RustFS Admin v3/v4 endpoint."
+  "Issue a SigV4-authenticated GET to a RustFS Admin endpoint."
   [http test endpoint path]
   (try
     (admin/admin-request! {:http http
                            :endpoint endpoint
                            :method "GET"
                            :path path
+                           :observation-route (admin/observation-route test)
                            :access-key (:access-key test)
                            :secret-key (:secret-key test)
                            :timeout-ms (:request-timeout-ms test 5000)})
@@ -216,7 +219,7 @@
 
 (defn- fetch-quiet-triad-surfaces
   "After a certified `datausageinfo` snapshot arrives in the quiet verify phase,
-  fetch `accountinfo?view=snapshot` and `/info` with bounded retries so transient
+  fetch `account/usage?view=DETAIL` and `cluster?view=DETAIL` with bounded retries so transient
   publication skew settles before checking three-surface numeric equality.
   Re-polls `datausageinfo` on retry when `live?` so a newer quiet cycle aligns
   `:certified-at-ms`, incarnation, and cluster totals across all three surfaces."
@@ -235,9 +238,9 @@
                                  (get cur-doc "objects_total_size"))
             cur-certified-at-ms (timestamp->ms (:certified-at cur-measured))
             cur-bucket-inc (non-blank-str (:bucket-incarnation cur-measured))
-            acct-resp (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+            acct-resp (probe-admin http test endpoint (:account-info admin/paths))
             acct-doc (admin/response-json acct-resp)
-            info-resp (probe-admin http test endpoint (:info admin/paths))
+            info-resp (probe-admin http test endpoint (:cluster admin/paths))
             info-doc (admin/response-json info-resp)
             acct-ok? (and (http-2xx? (:status acct-resp)) (valid-account-info-doc? acct-doc))
             acct-bucket (when acct-ok?
@@ -346,9 +349,11 @@
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (usage-wait-sec test) 0))))]
     (loop []
-      (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
+      (let [path (:data-usage admin/paths)
+            resp (probe-admin http test endpoint path)
             doc (admin/response-json resp)
-            measured (verified-bucket-usage doc bucket fence)]
+            measured (when (or (not (:snapshot-view? test)) (true? (get doc "snapshot_view")))
+                       (verified-bucket-usage doc bucket fence))]
         (if (or measured (nil? fence) (not live?) (>= (System/currentTimeMillis) deadline))
           {:resp resp :doc doc :measured measured}
           (do
@@ -458,6 +463,7 @@
       (let [resp (admin/set-remote-replication-target!
                   {:http h
                    :endpoint endpoint
+                   :observation-route (admin/observation-route test)
                    :source-bucket bucket
                    :target-bucket target-bkt
                    :target-endpoint target-ep
@@ -465,12 +471,7 @@
                    :target-secret-key (:secret-key test)
                    :access-key (:access-key test)
                    :secret-key (:secret-key test)})
-            raw-arn (when (and (number? (:status resp)) (<= 200 (:status resp) 299))
-                      (let [parsed (admin/response-json resp)]
-                        (cond
-                          (string? parsed) parsed
-                          (string? (get parsed "arn")) (get parsed "arn")
-                          :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+            raw-arn (admin/replication-target-arn resp)]
         (when (seq raw-arn)
           (s3/put-bucket-replication! c bucket raw-arn
                                       :rule-id "s6-repl-backfill"
@@ -485,6 +486,146 @@
       (catch Throwable _)
       (finally
         (s3/close-client! tc)))))
+
+(defn- hdd-position [metrics]
+  ;; current_cycle resets to zero between scans and can be ahead of the
+  ;; durable publication while a walk is active. Never mix the two clocks.
+  (let [pub (get metrics "usage_publication")
+        epoch (safe-num (get pub "scanner_epoch"))
+        cycle (safe-num (get pub "cycle"))]
+    (when (and (nat-int? epoch) (nat-int? cycle))
+      {:epoch epoch :cycle cycle})))
+
+(defn- hdd-leader [http test]
+  (let [candidates (keep (fn [node]
+                           (let [ep (topo/endpoint-url node (:s3-port test))
+                                 doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))
+                                 m (get doc "metrics")
+                                 point (hdd-position m)]
+                             (when (and point (true? (get doc "enabled"))
+                                        (true? (get m "leader_lock_held_by_this_process")))
+                               (assoc point :node node :freshness (get m "usage_freshness")))))
+                         (topo/site-a-nodes test))]
+    (when (= 1 (count candidates)) (first candidates))))
+
+(defn- hdd-backup-timeouts [test node]
+  ;; prepare-drives! clears the per-run server log. A missing/unreadable log
+  ;; must never look like zero timeouts, even if the API omits this counter.
+  (let [script (str "test -s " db/log-file " || exit 2; "
+                    "grep -icE 'scanner cache backup save timed out|usage-cache[.]bin[.]bkp.*(timeout|timed out)' "
+                    db/log-file " || test $? -eq 1")
+        result (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))]
+    (parse-long (str/trim (str (get result node))))))
+
+(defn- hdd-members [http test]
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ n]
+      (let [ep (topo/endpoint-url n (:s3-port test))
+            doc (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))]
+        {:enabled? (get doc "enabled")
+         :process (c/su (db/node-process!))}))))
+
+(defn- hdd-start-scanner! [http test]
+  (let [before (hdd-members http test)
+        _ (db/reconfigure-and-restart-cluster! test {:RUSTFS_SCANNER_ENABLED "true"})
+        after (hdd-members http test)]
+    {:before before :after after
+     :leader (wait-for-usage-leader http test)}))
+
+(defn- hdd-orphan-observations [test bucket]
+  ;; Look for the actual scanner decision, not just the injected file.
+  (c/on-nodes test (topo/site-a-nodes test)
+    (fn [_ _]
+      (let [output (c/su (c/exec :bash :-c
+                                  (str "test -s " db/log-file " || exit 2; "
+                                       "grep -F orphan_erasure_data_unhealable " db/log-file
+                                       " || test $? -eq 1")))]
+        (count (filter #(and (str/includes? % bucket)
+                             (str/includes? % "orphan-residue/unhealable-0"))
+                       (str/split-lines output)))))))
+
+(defn- hdd-replica [http test bucket written fence node]
+  (try
+    (let [ep (topo/endpoint-url node (:s3-port test))
+          {:keys [doc measured resp]}
+          (wait-for-certified-usage http (assoc test :snapshot-view? true
+                                                :usage-wait-sec (:usage-wait-sec test (:time-limit test 30)))
+                                    ep bucket fence)
+          cert (get-in doc ["buckets_usage" bucket "usage_certification"])
+          timeouts (hdd-backup-timeouts test node)
+          conn (node-client test node)]
+      (try
+        (let [listed (mapv :key (s3/list-objects! conn bucket))
+              mismatch (some (fn [[k {:keys [sha256]}]]
+                               (when-not (and (seq sha256)
+                                              (= sha256 (:sha256 (s3/get-object! conn bucket k))))
+                                 k))
+                             written)]
+          (merge (update measured :observed-objects safe-num)
+                 {:certificate (mapv #(safe-num (get cert %)) ["epoch" "cycle"])
+                  :status (:status resp)
+                  :snapshot (select-keys doc ["snapshot_view" "usage_snapshot_complete"
+                                              "usage_snapshot_converged" "usage_snapshot_partial"])
+                  :bucket (select-keys (get-in doc ["buckets_usage" bucket])
+                                       ["usage_value_state" "objects_count"])
+                  :bkp-timeouts timeouts
+                  :list-matches? (and (= (count written) (count listed))
+                                      (= (set (keys written)) (set listed)))
+                  :payloads-match? (nil? mismatch)
+                  :mismatch mismatch}))
+        (finally (s3/close-client! conn))))
+    (catch Exception e {:error (.getMessage e)})))
+
+(defn- repaired-payload? [conn bucket {:keys [key sha256]}]
+  (try
+    (boolean (and (seq sha256) (= sha256 (:sha256 (s3/get-object! conn bucket key)))))
+    (catch Exception e
+      (when (pos? (or (:status (s3/classify-exception e)) 0)) false))))
+
+(defn- same-set-rejoin! [test conn bucket]
+  (let [nodes (topo/site-a-nodes test)
+        peer (last nodes)
+        prefix (str "mrf/rejoin-" (random-uuid))
+        residue (mapv #(str prefix "/residue-" %) (range 16))
+        repair-keys (mapv #(str prefix "/repair-" %) (range 16))]
+    (when-not (and (= :4x4 (:topology test)) (= 4 (count nodes))
+                   (= 1 (db/active-pool-count test)) (re-matches #"[a-z0-9][a-z0-9.-]+" bucket))
+      (throw (ex-info "Same-set MRF requires a disposable single-pool 4x4 fixture" {})))
+    (doseq [k residue] (s3/put-object! conn bucket k "inline-residue"))
+    ;; Preserve one copy per host and move only freshly seeded fixture files.
+    (c/on-nodes test nodes
+                (fn [_ _]
+                  (c/su
+                   (c/exec :bash :-ec
+                           (str/join "; " (for [k residue d (range 1 5)
+                                               :let [path (str (topo/data-dir d) "/" bucket "/" k "/xl.meta")]]
+                                            (str "test -s " path
+                                                 (when (> d 1) (str "; mv " path " " path ".held-11068")))))))))
+    (let [started (promise)
+          stopped (atom false)
+          reader (node-client test (first nodes))
+          pressure (future
+                     (try
+                       (doseq [key (cycle residue) :while (not @stopped)]
+                         (try (s3/get-object! reader bucket key) (catch Exception _ nil))
+                         (deliver started true)
+                         (Thread/sleep 20))
+                       (finally (s3/close-client! reader))))]
+      (try
+        (when-not (deref started 15000 false)
+          (throw (ex-info "No residue reads before outage" {})))
+        (let [written (try
+                    (c/on-nodes test [peer] (fn [t n] (c/su (db/stop-node! t n))))
+                    (let [result (mapv (fn [k] {:key k :sha256 (:sha256 (s3/put-object! conn bucket k k))}) repair-keys)]
+                      (c/on-nodes test [peer]
+                                  (fn [_ _] (c/su (doseq [d (range 1 5) repair repair-keys]
+                                                    (c/exec :test :! :-e (str (topo/data-dir d) "/" bucket "/" repair "/xl.meta"))))))
+                      result)
+                    (finally
+                      (c/on-nodes test [peer] (fn [t n] (c/su (db/start-node! t n))))
+                      (db/wait-ready! test peer)))]
+          {:pressure pressure :stopped stopped :repairs written})
+        (catch Throwable e (reset! stopped true) (future-cancel pressure) (throw e))))))
 
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
@@ -508,6 +649,18 @@
                                                        :scanner-deep-bitrot}
                                                      domain))
             (case domain
+              :scanner-hdd-convergence
+              (do
+                (dotimes [i (max 4 (:key-count test 4))]
+                  (let [k (str "hdd/healthy-" i)
+                        res (s3/put-object! c bucket k (str "hdd-healthy-payload-" i))]
+                    (swap! state assoc-in [:written k] {:key k :sha256 (:sha256 res)
+                                                        :version-id (:version-id res)
+                                                        :size (count (str "hdd-healthy-payload-" i))})))
+                (when-not (:scanner-hdd-control? test)
+                  (swap! state assoc :orphan-residue
+                         (rnem/inject-orphan-erasure-payload-on-node! test first-node 1 bucket))))
+
               :scanner-usage-convergence
               (when-not (:scanner-append-only? test)
                 (try
@@ -537,6 +690,8 @@
 
               :scanner-mrf-discharge
               (do
+                (when (or (:mrf-same-set? test) (= "1" (System/getenv "JEPSEN_MRF_SAME_SET")))
+                  (swap! state assoc :same-set (same-set-rejoin! test c bucket)))
                 (try
                   (let [child-k "mrf/parent/valid-child-0"
                         child-res (s3/put-object! c bucket child-k "mrf-valid-child-payload")
@@ -714,21 +869,21 @@
                                          (not (str/blank? (str (get-in b ["usage" "error"] ""))))))))
               {:keys [resp document acct-resp acct-doc info-resp info-doc]}
               (if legacy-mode?
-                (let [r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))]
+                (let [r (probe-admin http test endpoint (:data-usage admin/paths))]
                   {:resp r :document (admin/response-json r)})
                 (loop [attempt 0
-                       r (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                       r (probe-admin http test endpoint (:data-usage admin/paths))
                        d (admin/response-json r)]
-                  (let [ar (probe-admin http test endpoint (str (:account-info admin/paths) "?view=snapshot"))
+                  (let [ar (probe-admin http test endpoint (:account-info admin/paths))
                         ad (admin/response-json ar)
-                        ir (probe-admin http test endpoint (:info admin/paths))
+                        ir (probe-admin http test endpoint (:cluster admin/paths))
                         id (admin/response-json ir)]
                     (if (and (< attempt 2)
                              (http-2xx? (:status r))
                              (http-2xx? (:status ir))
                              (true? (get d "usage_snapshot_converged"))
                              (info-unavail? id))
-                      (let [nr (probe-admin http test endpoint (str (:data-usage admin/paths) "?view=snapshot"))
+                      (let [nr (probe-admin http test endpoint (:data-usage admin/paths))
                             nd (admin/response-json nr)]
                         (if (and (http-2xx? (:status nr))
                                  (not= (pub-key d) (pub-key nd)))
@@ -904,6 +1059,7 @@
                         (admin/response-json (probe-admin http test endpoint (:ilm-expiry-status admin/paths))))
               freshness (get-in scan-doc ["metrics" "usage_freshness"])
               dirty (get freshness "dirty_pending_buckets")
+              debt (get freshness "bucket_failure_debt")
               save-res (get freshness "last_usage_save_result")
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
@@ -953,7 +1109,7 @@
                                       (true? (get doc "usage_snapshot_converged"))
                                       (not (str/includes? (str/lower-case pub-reason) "floor_load_failed"))))
               ilm-decrement-ok? (when (and measured (some? visible)
-                                           (or ilm-seeded-key (seq deleted) (map? (get ilm-doc "lifecycle_expiry"))))
+                                           (or ilm-seeded-key (seq deleted) (map? (admin/expiry-counters ilm-doc))))
                                   (== (:observed-objects measured) (count visible)))
               ;; Also run a post-certification quota probe when measured is certified so quota-503-count is always populated
               post-q-resp (when (and measured (not (:scanner-append-only? test)))
@@ -969,7 +1125,8 @@
                                  :incarnation-fence-mode fence-mode}
                                 (dissoc measured :certified-at)
                                 quiet-triad)
-                   (number? dirty) (assoc :bucket-failure-debt dirty)
+                   (some? dirty) (assoc :dirty-pending-buckets dirty)
+                   (some? debt) (assoc :bucket-failure-debt debt)
                    (and (:scanner-append-only? test) (some? visible))
                    (assoc :listed-keys (mapv :key listed))
                    (number? expected-live) (assoc :expected-objects expected-live)
@@ -991,6 +1148,7 @@
               (mrf/await-discharge test #(probe-admin http test endpoint %))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
@@ -1021,6 +1179,19 @@
                             (when (some? pending) (count-stranded-backups! test bucket)))
               stranded-ok? (when (number? bkp-count) (zero? bkp-count))
               valid-child (:valid-child @state)
+              {:keys [repairs pressure]} (:same-set @state)
+              recovered? (when (and (seq repairs) pressure (not (future-done? pressure)))
+                           (try
+                             (let [paths (for [d (range 1 5) repair repairs] (str (topo/data-dir d) "/" bucket "/" (:key repair) "/xl.meta"))
+                                   script (str "for p in " (str/join " " paths) "; do test -s $p || { echo missing; exit 0; }; done; echo ok")
+                                   results (c/on-nodes test (topo/site-a-nodes test)
+                                                       (fn [_ _] (c/su (c/exec :bash :-c script))))]
+                               (when (= 4 (count results))
+                                 (when (every? #{"ok" "missing"} (vals results))
+                                   (let [checks (mapv #(repaired-payload? conn bucket %) repairs)]
+                                     (cond (or (some #{"missing"} (vals results)) (some false? checks)) false
+                                           (every? true? checks) true)))))
+                             (catch Exception _ nil)))
               valid-child-ok? (when valid-child
                                 (try
                                   (= (:sha256 valid-child)
@@ -1031,6 +1202,7 @@
                                  :admin-unavailable? (not (:complete? coverage))
                                  :mrf-coverage coverage
                                  :observed doc}
+                          repairs (assoc :same-set-recovered? recovered?)
                           (some? bg-heal) (assoc :background-heal bg-heal)
                           (boolean? readable?) (assoc :checkpoint-readable? readable?)
                           (number? admission-failures) (assoc :durable-admission-failures admission-failures)
@@ -1069,6 +1241,7 @@
               scan-snap (:scan-snap wait-res)
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
+                                                             :observation-route (admin/observation-route test)
                                                              :endpoint endpoint
                                                              :access-key (:access-key test)
                                                              :secret-key (:secret-key test)
@@ -1173,6 +1346,7 @@
               (loop []
                 (let [mrf-resp (try
                                  (admin/replication-mrf! {:http http
+                                                          :observation-route (admin/observation-route test)
                                                           :endpoint endpoint
                                                           :bucket bucket
                                                           :aggregate? true
@@ -1189,6 +1363,7 @@
                     (do (Thread/sleep 500) (recur)))))
               tier-stats-resp (try
                                 (admin/tier-stats! {:http http
+                                                    :observation-route (admin/observation-route test)
                                                     :endpoint endpoint
                                                     :access-key (:access-key test)
                                                     :secret-key (:secret-key test)
@@ -1205,8 +1380,8 @@
                                  (when (every? some? statuses)
                                    (every? #{:visible} statuses))))
               already-del-storm (cond
-                                  (number? (get-in ilm-doc ["lifecycle_expiry" "delete_failed"]))
-                                  (long (get-in ilm-doc ["lifecycle_expiry" "delete_failed"]))
+                                  (number? (get (admin/expiry-counters ilm-doc) "delete_failed"))
+                                  (long (get (admin/expiry-counters ilm-doc) "delete_failed"))
                                   (number? (get-in scan-doc ["metrics" "lifecycle_expiry" "delete_failed"]))
                                   (long (get-in scan-doc ["metrics" "lifecycle_expiry" "delete_failed"]))
                                   :else nil)
@@ -1270,6 +1445,8 @@
                                               (long (get ilm-map "delete_restored_version" 0))))))
               configured-tiers (when (map? tier-stats-doc)
                                  (cond
+                                   (= "tierStats" (get tier-stats-doc "name"))
+                                   (when (vector? (get tier-stats-doc "entries")) (get tier-stats-doc "entries"))
                                    (map? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (sequential? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
                                    (map? (get tier-stats-doc "TierStats")) (get tier-stats-doc "TierStats")
@@ -1295,7 +1472,7 @@
                  :value (cond-> {:admin-status (:status resp)
                                  :ilm-expiry-status (:status ilm-resp)
                                  :lifetime-ilm (get-in scan-doc ["metrics" "life_time_ilm"])
-                                 :lifecycle-expiry (get ilm-doc "lifecycle_expiry")
+                                 :lifecycle-expiry (admin/expiry-counters ilm-doc)
                                  :repl-config-reloads (long (or repl-config-reloads 0))}
                           (boolean? still-present?) (assoc :deleted-rule-still-expiring? (not still-present?))
                           (number? already-del-storm) (assoc :already-deleted-error-storm already-del-storm)
@@ -1314,7 +1491,7 @@
               scan-doc (admin/response-json resp)
               snapshot (scanner-snapshot scan-doc)
               storage-doc (admin/response-json (probe-admin http test endpoint (:storage-info admin/paths)))
-              cache-doc (admin/response-json (probe-admin http test endpoint (:object-data-cache-stats admin/paths)))
+              cache-doc (admin/cache-counts (admin/response-json (probe-admin http test endpoint (:object-data-cache-stats admin/paths))))
               rebal-doc (admin/response-json (probe-admin http test endpoint (:rebalance-status admin/paths)))
               offline-disks (get-in storage-doc ["backend" "offlineDisks"])
               list-result (try (s3/list-objects! conn bucket) :ok
@@ -1355,9 +1532,94 @@
                    (number? source-orphans) (assoc :source-orphans-after-cleanup source-orphans)
                    (= "FileCorrupt" list-result) (assoc :list-file-corrupt-errors 1)
                    (= :ok list-result) (assoc :list-file-corrupt-errors 0)
-                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected)))))))
+                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected))))
 
-  (teardown! [_ _test])
+        :put
+        (let [{:keys [key body seed size]} (:value op)
+              payload (cond
+                        (some? body) body
+                        (and seed size) (s3/deterministic-payload-bytes seed size)
+                        :else (str "hdd-fg-" key))
+              t0 (System/nanoTime)]
+          (try
+            (let [res (s3/put-object! conn bucket key payload)
+                  dt (- (System/nanoTime) t0)]
+              (swap! state assoc-in [:written key] {:key key :sha256 (:sha256 res)
+                                                    :version-id (:version-id res)})
+              (assoc op :type :ok :latency-ns dt :value {:key key :sha256 (:sha256 res)}))
+            (catch Throwable e
+              (assoc (write-err op e) :latency-ns (- (System/nanoTime) t0)))))
+
+        :get
+        (let [k (get-in op [:value :key])
+              expected (get-in @state [:written k :sha256])
+              t0 (System/nanoTime)]
+          (try
+            (let [actual (:sha256 (s3/get-object! conn bucket k))]
+              (assoc op :type (if (and (seq expected) (= expected actual)) :ok :fail)
+                     :latency-ns (- (System/nanoTime) t0)
+                     :value {:key k :found? true :sha256 actual :expected-sha256 expected}))
+            (catch Exception e
+              (assoc (read-err op e) :latency-ns (- (System/nanoTime) t0)
+                     :value {:key k :found? false :expected-sha256 expected}))))
+
+        :scanner-hdd-start
+        (assoc op :type :ok :value (hdd-start-scanner! http test))
+
+        :scanner-hdd-sample
+        (if-let [leader (hdd-leader http test)]
+          (do (swap! state assoc :hdd-fence (dissoc leader :freshness))
+              (assoc op :type :ok :value (dissoc leader :freshness)))
+          (assoc op :type :fail :error :no-unique-scanner-leader))
+
+        :scanner-hdd-verify
+        (let [{:keys [written orphan-residue hdd-fence]} @state
+              ;; Captured after foreground quiescence, before recovery.
+              fence hdd-fence
+              replicas (when fence
+                         ;; Give each node the same post-restore deadline.
+                         (let [jobs (mapv (fn [n]
+                                            (future [n (hdd-replica http test bucket written fence n)]))
+                                          (topo/site-a-nodes test))]
+                           (into {} (map deref jobs))))
+              before (hdd-leader http test)
+              point (when (and before (= (set (:nodes test)) (set (keys replicas)))
+                               (every? #(= :certified (:usage-state %)) (vals replicas)))
+                      (hdd-debt/read-sample! test fence before))
+              leader (if point (hdd-leader http test) before)
+              sample (when (= (select-keys before [:node :epoch]) (select-keys leader [:node :epoch]))
+                       point)
+              freshness (:freshness leader)
+              debt (if (:scanner-hdd-debt-log test)
+                     (:value sample)
+                     (get freshness "bucket_failure_debt"))
+              timeouts (map :bkp-timeouts (vals replicas))
+              row (get replicas (:node leader))]
+          (assoc op :type :ok
+                 :value {:fence (dissoc fence :freshness)
+                         :replicas replicas
+                         :orphan-observations (hdd-orphan-observations test bucket)
+                         :control? (boolean (:scanner-hdd-control? test))
+                         :orphan-residue-injected? (and (true? (:injected? orphan-residue))
+                                                       (boolean (seq (:part-path orphan-residue))))
+                         :final-cycle (:cycle leader)
+                         :final-epoch (:epoch leader)
+                         :final-leader (:node leader)
+                         :debt-sample sample
+                         :usage-state (:usage-state row)
+                         :expected-objects (count written)
+                         :observed-objects (:observed-objects row)
+                         :bucket-failure-debt (safe-num debt)
+                         :dirty-pending-buckets (safe-num (get freshness "dirty_pending_buckets"))
+                         :bkp-timeout-loops (when (and (seq timeouts) (every? nat-int? timeouts))
+                                              (reduce + timeouts))
+                         :last-usage-save-result (get freshness "last_usage_save_result")
+                         :last-deferred-reason (get freshness "last_deferred_reason")})))))
+
+  (teardown! [_ _test]
+    (when-let [{:keys [pressure stopped]} (:same-set @state)]
+      (reset! stopped true)
+      (future-cancel pressure)))
   (close! [_ _test]
     (s3/close-client! conn)
     (admin/close-http-client! http)))
@@ -1491,6 +1753,53 @@
         poll (fn [_ _] {:type :invoke :f :scanner-status-poll})]
     (mk-scanner-workload :scanner-pool-fence opts (gen/mix [put get-op poll])
                          :scanner-pool-fence-verify (scheck/scanner-pool-fence-checker))))
+
+(defn scanner-hdd-convergence-workload
+  "Verify Scanner cycle certification, zero stuck `bucket_failure_debt`, absence
+  of `.usage-cache.bin.bkp` timeout loops, and foreground S3 `put`/`get` SLA
+  compliance under HDD `:slow-disk` and orphan erasure payload residue
+  (rustfs/rustfs#10746)."
+  [opts]
+  (when-not (and (= #{:slow-disk} (:faults opts))
+                 (>= (count (:nodes opts)) 3) (not (topo/dual-site? (:topology opts))))
+    (throw (ex-info "Requires one site, >=3 nodes and --faults slow-disk" {})))
+  (when (and (:scanner-hdd-debt-log opts) (not (hdd-debt/supported? opts)))
+    (throw (ex-info "--scanner-hdd-debt-log requires one 4x1 pool" {})))
+  (let [n (atom 0)
+        seed-count (max 4 (:key-count opts 4))
+        stream (fn [phase seconds]
+                 (gen/clients
+                  (gen/time-limit seconds
+                    (gen/stagger (/ 1.0 (:rate opts))
+                      (fn [_ _]
+                        (let [i (swap! n inc)]
+                          ;; Unique keys avoid ambiguous last-writer order.
+                          (if (odd? i)
+                            {:f :put :phase phase :value {:key (str "hdd/fg-" i)}}
+                            {:f :get :phase phase
+                             :value {:key (str "hdd/healthy-" (rand-int seed-count))}})))))))
+        sample (gen/clients (gen/once {:f :scanner-hdd-sample}))]
+    {:client (ScannerJepsenClient. nil nil nil (:bucket opts "jepsen") :scanner-hdd-convergence
+                                   (atom {:written {} :deleted #{} :key-locks {}}))
+     :db-env {:RUSTFS_SCANNER_ENABLED "false" :RUSTFS_SCANNER_START_DELAY_SECS "1"
+              :RUSTFS_SCANNER_CYCLE "2" :RUSTFS_SCANNER_SPEED "fastest"
+              :RUSTFS_HEAL_ENABLED "true" :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"}
+     :phased-generator-fn
+     (fn [{:keys [time-limit]} _ recovery]
+       (gen/phases
+        (stream :baseline (/ time-limit 3.0))
+        ;; Exceed the 30s in-flight rename grace without altering mtimes.
+        (gen/sleep 31)
+        (gen/clients (gen/once {:f :scanner-hdd-start}))
+        (gen/nemesis (gen/once {:type :info :f :slow-disk}))
+        sample
+        (stream :scanner-fault (* 2/3 time-limit))
+        sample
+        recovery
+        (gen/clients (gen/once {:f :scanner-hdd-verify}))))
+     :checker (scheck/scanner-hdd-convergence-checker
+               (select-keys opts [:sla-put-p99-ms :sla-get-p99-ms :sla-p99-ratio
+                                  :max-fg-error-rate :max-bkp-timeouts]))}))
 
 (def scanner-workloads
   {:scanner-checkpoint-failover scanner-checkpoint-failover-workload

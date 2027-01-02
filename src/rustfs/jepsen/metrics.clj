@@ -3,13 +3,13 @@
   telemetry collector.
 
   Scrapes per-node:
-    1. `/rustfs/admin/v3/scanner/status` (all 6 `ScannerWorkSource` counters,
+    1. `/rustfs/admin/v5/scanner?view=DETAIL` (all 6 `ScannerWorkSource` counters,
        `pacing_pressure`, `disk_io_budget`, `bitrot_status`, `lifecycle_expiry`,
        `lifecycle_transition`, `usage_freshness`)
-    2. `/rustfs/admin/v3/datausageinfo`
-    3. `/rustfs/admin/v4/heal/mrf/cluster`
-    4. `/rustfs/admin/v3/replicationmetrics` & `/rustfs/admin/v3/replication/mrf`
-    5. `/rustfs/admin/v3/site-replication/status`
+    2. `/rustfs/admin/v5/dataUsage?view=DETAIL`
+    3. `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
+    4. `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL` & `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
+    5. `/rustfs/admin/v5/siteReplication/status`
     6. Prometheus exposition endpoint (configurable `--metrics-path`, default `/metrics`)
 
   Persists time-series snapshots to `telemetry.jsonl` and computes per-phase
@@ -334,7 +334,7 @@
           entries)))
 
 (defn extract-scanner-status
-  "Normalize a decoded `/rustfs/admin/v3/scanner/status` JSON document into
+  "Normalize a decoded `/rustfs/admin/v5/scanner?view=DETAIL` JSON document into
   canonical Clojure telemetry covering all 6 `ScannerWorkSource`s, pacing
   pressure, per-disk I/O budgets, bitrot status, lifecycle expiry/transition
   queues, and usage freshness."
@@ -503,16 +503,17 @@
 
 (defn collect-node-telemetry
   "Collect a structured telemetry snapshot from one RustFS `node`, scraping:
-    - `/rustfs/admin/v3/scanner/status`
-    - `/rustfs/admin/v3/datausageinfo`
-    - `/rustfs/admin/v4/heal/mrf/cluster`
-    - `/rustfs/admin/v3/replicationmetrics`
-    - `/rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=true`
-    - `/rustfs/admin/v3/site-replication/status`
+    - `/rustfs/admin/v5/scanner?view=DETAIL`
+    - `/rustfs/admin/v5/dataUsage?view=DETAIL`
+    - `/rustfs/admin/v5/healResponsibilities?view=SUMMARY`
+    - `/rustfs/admin/v5/replicationMetrics?bucket=<bucket>&view=DETAIL`
+    - `/rustfs/admin/v5/replicationFailures?bucket=<bucket>&view=DETAIL`
+    - `/rustfs/admin/v5/siteReplication/status`
     - Prometheus metrics endpoint (`(:metrics-path test \"/metrics\")`)."
   [http test node]
   (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
         common {:http http
+                :observation-route (admin/observation-route test)
                 :endpoint endpoint
                 :access-key (:access-key test)
                 :secret-key (:secret-key test)

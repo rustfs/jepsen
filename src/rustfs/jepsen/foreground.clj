@@ -41,6 +41,7 @@
 
 (defn- geometry! [http endpoint test]
   (let [resp (admin/get-storage-info! (assoc (select-keys test [:access-key :secret-key])
+                                             :observation-route (admin/observation-route test)
                                              :http http :endpoint endpoint))
         backend (get (admin/response-json resp) "backend")]
     (into {} (for [k ["standardSCParity" "onlineDisks" "offlineDisks" "unknownDisks"]

@@ -1,5 +1,7 @@
 # RustFS Jepsen — Distributed Consistency & Fault-Tolerance Suite
 
+For rustfs/rustfs#11068, pass `--mrf-same-set` when running `scanner-mrf-discharge` on a disposable single-pool 4x4 cluster with MRF and the scanner enabled. This fault fixture moves three of four inline metadata files per node for each of 16 fresh keys, stops one peer for 16 additional PUTs, and restarts it in a finally block. A dedicated reader continuously probes residue during the outage, rejoin and final drain. Verification requires cluster discharge, all 16 repaired metadata files, and unchanged payloads. Only use this option on a throwaway test cluster.
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **RustFS Jepsen** is the official [Jepsen](https://jepsen.io/) distributed verification suite for [RustFS](https://github.com/rustfs/rustfs). It deploys real multi-node RustFS erasure-coded clusters over SSH, drives concurrent S3 client traffic via the official AWS SDK v2, injects adversarial network, process, packet, drive, and clock faults, and verifies histories with **Knossos** and **Elle**.
@@ -26,7 +28,7 @@ Plus 7 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 - `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`--faults crash-all`). Two warmup objects must survive a confirmed kill and restart of all nodes, then be readable on every endpoint.
 - `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
 - `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
-- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
+- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal lock checks using the V5 `topLocks` view
 - `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
 - `hdd-slow-disk`: Single-drive HDD gray-failure (`--faults slow-disk`, require successful reads and writes inside a confirmed fault window and verification through every restored endpoint) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
 - [`unversioned-overwrite-recovery`](docs/overwrite-recovery.md) checks overwrite rollback, acknowledged writes, version tags and residue on every endpoint after restart. The four-node matrix includes process, partition and drive faults.
@@ -71,7 +73,7 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 - `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.
 - `drive-ro`: Read-only drive (`chmod 0555`) inducing quorum write-asymmetry while the drive still serves stale reads.
 - `slow-disk`: Degraded HDD gray-failure throttling on a single drive via Linux `cgroup v2 io.max` (`--slow-disk-mbps`, `--slow-disk-iops`) or drive-local direct-IO saturation fallback.
-- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + deep heal (`POST /rustfs/admin/v3/heal/{bucket}`).
+- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + a V5 deep heal job scoped to the bucket on the management listener.
 - `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
 - `clock`: Wall-clock skew bumps (enabled on independent Linux VMs / bare-metal nodes; omitted in shared-kernel Docker).
 - `clock-jump`: Large forward wall-clock jump (`--clock-jump-days`, default +45d, independent VMs only) targeting WORM COMPLIANCE retention and ILM expiration.

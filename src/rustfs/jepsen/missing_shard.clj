@@ -159,7 +159,8 @@
                       :endpoint (topo/endpoint-url n (:s3-port test 9000))
                       :timeout-ms (:request-timeout-ms test 5000))]
       (assoc this :node n :conn (s3/make-client opts)
-             :opts (assoc opts :http (admin/make-http-client (:timeout-ms opts))))))
+             :opts (assoc opts :http (admin/make-http-client (:timeout-ms opts))
+                          :observation-route (admin/observation-route test)))))
   (setup! [_ _])
   (invoke! [this test op]
     (let [{:keys [bucket key]} plan

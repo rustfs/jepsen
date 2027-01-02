@@ -1285,8 +1285,8 @@
       (fn [exchange {:keys [method path query headers]} _]
         (let [host (str (get headers "host"))]
           (cond
-            (= "/rustfs/admin/v3/pools/list" path)
-            (send-xml! exchange 200 "[{\"id\":0},{\"id\":1}]" {"Content-Type" "application/json"})
+            (= "/rustfs/admin/v5/pools" path)
+            (send-xml! exchange 200 "{\"pools\":[{\"id\":0},{\"id\":1}]}" {"Content-Type" "application/json"})
 
             (= "/rustfs/admin/v4/runtime/capabilities" path)
             (send-xml! exchange 200 caps-json {"Content-Type" "application/json"})
@@ -1309,7 +1309,7 @@
       (fn [endpoint requests]
         (let [port (.getPort (java.net.URI/create endpoint))
               active-atom (atom 1)
-              test-map {:nodes ["127.0.0.1"] :s3-port port :pools 2
+              test-map {:nodes ["127.0.0.1"] :s3-port port :admin-endpoint endpoint :pools 2
                         :active-pools-atom active-atom
                         :access-key "rustfsadmin" :secret-key "rustfsadmin"
                         :express-zone-id "use1-az4" :express-foreign-zone-id "use1-az5"
@@ -1568,3 +1568,36 @@
         (is (false? (:valid? res-dead)))
         (is (some #(= :post-recovery-probe-failed (:type %)) (:errors res-dead)))
         (is (= :unknown (:valid? res-missing)))))))
+
+(deftest express-admin-management-routing-test
+  (let [calls (atom [])
+        s3 "http://127.0.0.1:19000"
+        mgmt "http://127.0.0.1:19001"
+        base {:http nil :endpoint s3 :access-key "ak" :secret-key "sk"}]
+    (with-redefs [admin/admin-request! (fn [req]
+                                         (swap! calls conj [(:endpoint req) (:method req) (:path req)])
+                                         {:status 200 :body "{}"})]
+      (testing "observation-route {:historical? false :port 19001} routes capabilities and IAM v3 calls to port 19001"
+        (let [opts (assoc base :observation-route {:historical? false :port 19001})]
+          (admin/runtime-capabilities! opts)
+          (admin/add-user! (assoc opts :user-access-key "u1" :user-secret-key "s1"))
+          (admin/set-user-status! (assoc opts :user-access-key "u1" :status "disabled"))
+          (admin/add-canned-policy! (assoc opts :policy-name "p1" :policy-json "{}"))
+          (admin/set-user-policy! (assoc opts :policy-name "p1" :user-access-key "u1"))
+          (is (= [[mgmt "GET" "/rustfs/admin/v4/runtime/capabilities"]
+                  [mgmt "PUT" "/rustfs/admin/v3/add-user?accessKey=u1"]
+                  [mgmt "PUT" "/rustfs/admin/v3/set-user-status?accessKey=u1&status=disabled"]
+                  [mgmt "PUT" "/rustfs/admin/v3/add-canned-policy?name=p1"]
+                  [mgmt "PUT" "/rustfs/admin/v3/set-user-or-group-policy?policyName=p1&userOrGroup=u1&isGroup=false"]]
+                 @calls))))
+      (testing "explicit :admin-endpoint overrides S3 endpoint while historical and unrouted calls fall back to S3"
+        (reset! calls [])
+        (admin/runtime-capabilities! (assoc base :admin-endpoint mgmt))
+        (admin/add-user! (assoc base :admin-endpoint mgmt :user-access-key "u1" :user-secret-key "s1"))
+        (admin/runtime-capabilities! (assoc base :observation-route {:historical? true :port 19001}))
+        (admin/add-user! (assoc base :user-access-key "u1" :user-secret-key "s1"))
+        (is (= [[mgmt "GET" "/rustfs/admin/v4/runtime/capabilities"]
+                [mgmt "PUT" "/rustfs/admin/v3/add-user?accessKey=u1"]
+                [s3 "GET" "/rustfs/admin/v4/runtime/capabilities"]
+                [s3 "PUT" "/rustfs/admin/v3/add-user?accessKey=u1"]]
+               @calls))))))

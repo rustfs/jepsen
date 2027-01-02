@@ -116,6 +116,7 @@
   ([http test endpoint bucket-prefixes {:keys [max-attempts poll-ms]
                                         :or {max-attempts 5 poll-ms 500}}]
    (admin/poll-leaked-locks! {:http http
+                              :observation-route (admin/observation-route test)
                               :endpoint endpoint
                               :access-key (:access-key test)
                               :secret-key (:secret-key test)
@@ -379,9 +380,8 @@
   [request buckets sleep!]
   (let [snapshot (fn []
                    (let [doc (admin/response-json (request))
-                         rows (if (map? doc) (get doc "locks") doc)]
-                     (when (and (vector? rows)
-                                (every? #(string? (or (get % "resource") (get % "path"))) rows))
+                         rows (admin/lock-entries doc)]
+                     (when rows
                        (filterv (fn [r]
                                   (let [resource (or (get r "resource") (get r "path"))]
                                     (some #(or (= % (get r "bucket")) (= % resource)
@@ -433,14 +433,14 @@
                      :worm-bucket worm-bkt
                      :worm {"xpool-worm-0" {:version-id (:version-id w-res) :sha256 (:sha256 w-res)}}
                      :last-etag (:etag seed-res)))
-            (let [p-resp (try (admin/admin-request! {:http h :endpoint ep :path (:pools-list admin/paths)
+            (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http h :endpoint ep :path (:pools-list admin/paths)
                                                      :access-key (:access-key test) :secret-key (:secret-key test)})
                               (catch Throwable _ nil))
                   pool-cnt (count (or (admin/pool-entries (when p-resp (admin/response-json p-resp))) []))]
               (swap! state assoc :pool-count pool-cnt)
               (when (>= pool-cnt 2)
                 (try
-                  (admin/start-pool-rebalance! {:http h :endpoint ep
+                  (admin/start-pool-rebalance! {:observation-route (admin/observation-route test) :http h :endpoint ep
                                                 :access-key (:access-key test) :secret-key (:secret-key test)
                                                 :budget-ms 15000})
                   (swap! state assoc :rebalance-started? true)
@@ -509,6 +509,7 @@
         :xpool-lock-verify
         (try
           (let [request #(admin/get-top-locks! {:http http :endpoint endpoint
+                                                 :observation-route (admin/observation-route test)
                                                  :access-key (:access-key test) :secret-key (:secret-key test)
                                                  :timeout-ms (:request-timeout-ms test 5000)})
                 result (verify-cross-pool-locks! request #{ver-bkt worm-bkt} #(Thread/sleep %))]
@@ -517,7 +518,7 @@
 
         :xpool-final-verify
         (try
-          (let [p-resp (try (admin/admin-request! {:http http :endpoint endpoint :path (:pools-list admin/paths)
+          (let [p-resp (try (admin/admin-request! {:observation-route (admin/observation-route test) :http http :endpoint endpoint :path (:pools-list admin/paths)
                                                    :access-key (:access-key test) :secret-key (:secret-key test)})
                             (catch Throwable _ nil))
                 pools (admin/pool-entries (admin/response-json p-resp))
@@ -1201,7 +1202,7 @@
                     (and (topo/dual-site? (:topology test)) (seq site-b-ep))
                     (try
                       (let [r (admin/site-replication-add!
-                               {:http h :endpoint site-a-ep
+                               {:observation-route (admin/observation-route test) :http h :endpoint site-a-ep
                                 :sites [{:name "site-a" :endpoints site-a-ep
                                          :access-key (:access-key test) :secret-key (:secret-key test)}
                                         {:name "site-b" :endpoints site-b-ep
@@ -1542,7 +1543,7 @@
         {:injected? false :node node :error (.getMessage e)}))))
 
 (defn- extract-scanner-cycle
-  "Extract the highest observed scanner cycle counter from `/rustfs/admin/v3/scanner/status`
+  "Extract the highest observed scanner cycle counter from `/rustfs/admin/v5/scanner?view=DETAIL`
   across both `metrics.current_cycle` and `metrics.usage_publication.cycle`."
   [scan-doc]
   (when (map? scan-doc)
@@ -1672,6 +1673,7 @@
           (try
             (s3/ensure-bucket! c bucket :versioned? false)
             (let [s-doc (admin/response-json (admin/scanner-status! {:http h :endpoint ep
+                                                                     :observation-route (admin/observation-route test)
                                                                      :access-key (:access-key test)
                                                                      :secret-key (:secret-key test)}))
                   base-cycle (long (or (extract-scanner-cycle s-doc) 0))]
@@ -1693,7 +1695,7 @@
       :fresh-mrf-delete
       (if-let [keys (not-empty (:keys @state))]
         (try
-          (let [opts {:http http :endpoint endpoint :access-key (:access-key test)
+          (let [opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                       :secret-key (:secret-key test)}
                 candidate (if (get-in op [:value :held-only?])
                             (wait-for-held-delete-candidate opts bucket keys)
@@ -1716,7 +1718,7 @@
 
       :fresh-mrf-verify
       (try
-        (let [mrf-opts {:http http :endpoint endpoint :access-key (:access-key test)
+        (let [mrf-opts {:observation-route (admin/observation-route test) :http http :endpoint endpoint :access-key (:access-key test)
                         :secret-key (:secret-key test)}
               witnesses (:mrf-witnesses @state)
               topology (:topology (first witnesses))
@@ -1737,10 +1739,10 @@
                                    {:mrf-observation-complete? complete? :retained-witnesses retained}
                                    (do (Thread/sleep 1000) (recur))))))
               key-evidence (when (seq witnesses) (observe-deleted-mrf-keys test bucket witnesses))
-              resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
+              resp-r (admin/mrf-responsibilities! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)})
-              resp-c (admin/mrf-status! {:http http :endpoint endpoint
+              resp-c (admin/mrf-status! {:observation-route (admin/observation-route test) :http http :endpoint endpoint
                                          :access-key (:access-key test)
                                          :secret-key (:secret-key test)})
               held (or (admin/extract-held-unverified-legacy-count resp-r)
@@ -1755,6 +1757,7 @@
                                                         (try
                                                           (admin/response-json
                                                            (admin/scanner-status! {:http http :endpoint ep
+                                                                                   :observation-route (admin/observation-route test)
                                                                                    :access-key (:access-key test)
                                                                                    :secret-key (:secret-key test)}))
                                                           (catch Throwable _ nil)))
@@ -2483,6 +2486,7 @@
     (try
       (let [info (admin/get-storage-info!
                   (assoc (select-keys test [:access-key :secret-key])
+                         :observation-route (admin/observation-route test)
                          :http http :endpoint (topo/endpoint-url node (:s3-port test))))
             storage (acheck/analyze-storage-info-healing (admin/response-json info))
             survivors (into {} (for [k (remove removed (keys hashes))]

@@ -590,8 +590,10 @@
 (defn get-object!
   "Read object at `bucket`/`key` (optionally specific `version-id`, `:range`, `:if-match`, `:if-none-match`,
   or SSE-C `:ssec-key`). Returns payload bytes, SHA-256, ETag, version ID,
-  content-range, SSE-C headers, and storage class."
-  [^S3Client client bucket key & {:keys [version-id range if-match if-none-match ssec-key ssec-algorithm ssec-key-md5 checksum-mode]}]
+  content-range, SSE-C headers, and storage class. Set :replication-local?
+  only to observe the local site without RustFS proxying a miss to a peer."
+  [^S3Client client bucket key & {:keys [version-id range if-match if-none-match ssec-key ssec-algorithm
+                                       ssec-key-md5 checksum-mode replication-local?]}]
   (let [^GetObjectRequest$Builder b (-> (GetObjectRequest/builder)
                                         (.bucket ^String bucket)
                                         (.key ^String key))
@@ -608,6 +610,14 @@
         _ (when checksum-mode (.checksumMode b ^String checksum-mode))
         _ (when if-match (.ifMatch b ^String if-match))
         _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
+        ;; RustFS checks header presence, including the "false" sent by
+        ;; replication workers for local convergence observations.
+        _ (when replication-local?
+            (.overrideConfiguration b
+                                    ^AwsRequestOverrideConfiguration
+                                    (-> (AwsRequestOverrideConfiguration/builder)
+                                        (.putHeader "x-minio-source-proxy-request" "false")
+                                        (.build))))
         ^GetObjectRequest req (.build b)
         ^ResponseBytes resp-bytes (.getObjectAsBytes client req)
         ^bytes raw (.asByteArray resp-bytes)

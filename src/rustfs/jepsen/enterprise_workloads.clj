@@ -11,7 +11,8 @@
   (:import [java.time Instant]
            [java.time.format DateTimeFormatter]
            [java.time.temporal ChronoUnit]
-           [java.util.concurrent ConcurrentHashMap]))
+           [java.util.concurrent ConcurrentHashMap]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defn- key-lock
   "Return a per-key stripe lock so operations on distinct keys run concurrently
@@ -50,6 +51,7 @@
 (defn- signed-admin-get
   [http test endpoint path]
   (admin/admin-request! {:http http
+                         :observation-route (admin/observation-route test)
                          :endpoint endpoint
                          :method "GET"
                          :path path
@@ -80,15 +82,10 @@
   (let [path (admin/migration-status-path bucket)
         documents (mapv #(admin/response-json
                           (signed-admin-get http test (topo/endpoint-url % (:s3-port test)) path))
-                        (:nodes test))]
-    (when (and (seq documents)
-               (every? (fn [doc] (every? #(true? (get doc %)) ["configured" "enabled" "module_enabled"]))
-                       documents))
-      (zipmap (:nodes test)
-              (map (fn [document]
-                     (let [counts (get-in document ["counters" "pulled_objects_total"])]
-                       (reduce + (filter number? (map #(get counts %) ["inline" "background"])))))
-                   documents)))))
+                        (:nodes test))
+        counts (mapv #(admin/migration-pull-count % bucket) documents)]
+    (when (and (seq counts) (every? some? counts))
+      (zipmap (:nodes test) counts))))
 
 (defn- movement-snapshot [http test endpoint mode identity]
   (let [path (get admin/paths (if (= mode :decommission) :pool-decommission :rebalance-status))
@@ -123,13 +120,24 @@
       (case domain
         :quota
         (let [limit-bytes (long (:quota-limit-bytes test 4096))]
+          ;; The churn ledger can be wedged after a delete (#9425). Test
+          ;; concurrent admissions (#9690) on its own, initially empty ledger.
+          (doseq [[target field] [[bucket :quota-limit-bytes]
+                                  [(echeck/quota-burst-bucket bucket) :burst-limit-bytes]]]
+            (try
+              (when (not= target bucket)
+                (s3/ensure-bucket! c target :versioned? false))
+              (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket target
+                                                   :quota-bytes limit-bytes :quota-type "hard"
+                                                   :reservation-protocol 1
+                                                   :access-key (:access-key test) :secret-key (:secret-key test)})]
+                (when (<= 200 (:status resp) 299)
+                  (swap! state assoc field limit-bytes)))
+              (catch Exception _)))
+          ;; Keep the control bucket quota-free throughout, including setup.
           (try
-            (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
-                                                 :quota-bytes limit-bytes :quota-type "hard"
-                                                 :access-key (:access-key test) :secret-key (:secret-key test)})]
-              (when (<= 200 (:status resp) 299)
-                (swap! state assoc :quota-limit-bytes limit-bytes)))
-            (catch Throwable _))
+            (s3/ensure-bucket! c (echeck/quota-control-bucket bucket) :versioned? false)
+            (catch Exception _))
           ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) with
           ;; retries so CopyObject operations are never starved by startup jitter
           ;; or 404s.
@@ -188,11 +196,12 @@
           (try
             (s3/ensure-bucket! c cold-bkt :versioned? false)
             (let [tresp (admin/add-s3-tier! {:http h :endpoint ep :tier-name tier-name
+                                             :observation-route (admin/observation-route test)
                                              :target-endpoint ep :target-bucket cold-bkt
                                              :prefix "cold/" :target-access-key (:access-key test)
                                              :target-secret-key (:secret-key test)
                                              :access-key (:access-key test) :secret-key (:secret-key test)})]
-              (when (or (<= 200 (:status tresp) 299) (= 409 (:status tresp)))
+              (when (admin/tier-registered? tresp)
                 (s3/put-bucket-lifecycle-rules!
                  c bucket
                  [{:id "jepsen-cold-transition"
@@ -212,16 +221,12 @@
           (try
             (s3/ensure-bucket! tc target-bkt :versioned? true)
             (let [resp (admin/set-remote-replication-target!
-                        {:http h :endpoint ep :source-bucket bucket :target-bucket target-bkt
+                        {:http h :endpoint ep :observation-route (admin/observation-route test)
+                         :source-bucket bucket :target-bucket target-bkt
                          :target-endpoint target-ep :target-access-key (:access-key test)
                          :target-secret-key (:secret-key test)
                          :access-key (:access-key test) :secret-key (:secret-key test)})
-                  raw-arn (when (<= 200 (:status resp) 299)
-                            (let [parsed (admin/response-json resp)]
-                              (cond
-                                (string? parsed) parsed
-                                (string? (get parsed "arn")) (get parsed "arn")
-                                :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+                  raw-arn (admin/replication-target-arn resp)]
               (when (seq raw-arn)
                 (s3/put-bucket-replication! c bucket raw-arn :prefix "prod/")
                 (swap! state assoc :replication-configured? true
@@ -239,26 +244,179 @@
           (when ws
             (swap! state assoc :webhook-sink ws)
             (try
-              (let [tresp (admin/set-webhook-notification-target!
-                           {:http h :endpoint ep :target-name "jepsen"
-                            :webhook-url (:url ws)
-                            :access-key (:access-key test) :secret-key (:secret-key test)})
-                    arns-resp (when (<= 200 (:status tresp) 299)
-                                (admin/list-notification-arns!
-                                 {:http h :endpoint ep
-                                  :access-key (:access-key test) :secret-key (:secret-key test)}))
-                    arns (admin/response-json arns-resp)
-                    arn (or (first (filter #(and (string? %) (str/includes? % "jepsen")) (when (sequential? arns) arns)))
-                            (when (<= 200 (:status tresp) 299) "arn:rustfs:sqs::jepsen:webhook"))]
-                (when (seq arn)
-                  (s3/put-bucket-notification-webhook! c bucket arn :prefix "uploads/" :suffix ".json")
-                  (swap! state assoc :notification-configured? true :notification-arn arn)))
+              (let [opts {:http h :endpoint ep :target-name "jepsen"
+                          :observation-route (admin/observation-route test)
+                          :access-key (:access-key test) :secret-key (:secret-key test)}
+                    target (admin/set-webhook-notification-target! (assoc opts :webhook-url (:url ws)))]
+                (when (<= 200 (:status target) 299)
+                  (swap! state assoc :webhook-registration target)
+                  (when-let [arn (admin/webhook-arn opts target)]
+                    (s3/put-bucket-notification-webhook! c bucket arn :prefix "uploads/" :suffix ".json")
+                    (let [revision (when-not (:historical? target)
+                                     (admin/webhook-rule-revision (assoc opts :bucket bucket) arn))]
+                      (swap! state assoc :notification-configured? true :notification-arn arn
+                             :notification-rule-revision revision)))))
               (catch Throwable _))))
 
         nil)
       (finally
         (s3/close-client! c)
         (admin/close-http-client! h)))))
+
+(defn- quota-put [conn bucket key size]
+  (let [payload (byte-array size)
+        start (System/nanoTime)
+        result (try
+                 (s3/put-object! conn bucket key payload)
+                 {:outcome :ok}
+                 (catch Exception e
+                   (let [{:keys [status code message]} (s3/classify-exception e)
+                         response (when (instance? S3Exception e)
+                                    (some-> ^S3Exception e .awsErrorDetails .sdkHttpResponse))
+                         cause (when response
+                                 (or (.orElse (.firstMatchingHeader response "x-rustfs-error-cause") nil)
+                                     (.orElse (.firstMatchingHeader response "x-rustfs-503-subcause") nil)))
+                         reason (str code " " message)]
+                     {:status status :code code :message message :error-cause cause
+                      :request-id (when (instance? S3Exception e) (.requestId ^S3Exception e))
+                      :outcome (cond
+                                 (and (= 503 status) (= "namespace_lock_timeout" cause))
+                                 :lock-timeout
+                                 (and (#{400 403 413} status) (re-find #"(?i)quota.*exceed" reason))
+                                 :quota-exceeded
+                                 :else :unavailable)})))]
+    (assoc result :key key :size size :start start :end (System/nanoTime))))
+
+(defn- quota-inventory [conn bucket]
+  (let [rows (s3/list-objects! conn bucket)
+        objects (into {} (map (juxt :key :size)) rows)]
+    (when (and (sequential? rows) (= (count rows) (count objects))
+               (every? string? (keys objects))
+               (every? #(and (integer? %) (not (neg? %))) (vals objects)))
+      objects)))
+
+(defn- quota-refill! [conn test endpoint bucket key size]
+  ;; A denial can trigger a recount. Never replay an ambiguous PUT or
+  ;; overwrite an object. An in-flight call may finish past the deadline.
+  (let [window-ns (* 1000000 (:quota-reclaim-wait-ms test 40000))
+        interval-ms (:quota-retry-interval-ms test 1000)]
+    (loop [attempts [] deadline nil]
+      (let [expired? #(and deadline (>= (System/nanoTime) deadline))]
+        (cond
+          (expired?) {:attempts attempts :deadline-at (System/nanoTime)}
+          (not= {} (try (quota-inventory conn bucket) (catch Exception _ nil)))
+          {:attempts attempts :unconfirmed-list? true}
+          (expired?) {:attempts attempts :deadline-at (System/nanoTime)}
+          :else
+          (let [put (assoc (quota-put conn bucket key size) :endpoint endpoint :empty-before? true)
+                attempts (conj attempts put)
+                deadline (or deadline (+ (:start put) window-ns))]
+            (if (= :quota-exceeded (:outcome put))
+              (do
+                (Thread/sleep (max 0 (min interval-ms (quot (- deadline (System/nanoTime)) 1000000))))
+                (recur attempts deadline))
+              {:attempts attempts})))))))
+
+(defn- post-delete-lists [test bucket]
+  (->> (:nodes test)
+       (mapv (fn [node]
+               (future
+                 (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
+                       start (System/nanoTime)
+                       objects (try
+                                 (let [client (node-client test node)]
+                                   (try (quota-inventory client bucket)
+                                        (finally (s3/close-client! client))))
+                                 (catch Exception _ nil))]
+                   {:node node :endpoint endpoint :bucket bucket :objects objects
+                    :start start :end (System/nanoTime)}))))
+       (mapv deref)))
+
+(defn- release-quota! [conn test endpoint bucket limit]
+  ;; Each PUT fits individually. The pair cannot fit without a delete credit.
+  (let [before (quota-inventory conn bucket)]
+    (when (and (number? limit) (pos? limit) (seq before)
+               (every? #(re-matches #"q-(?:seed|[0-9]+|copy-[0-9]+)" %) (keys before)))
+      (doseq [key (keys before)] (s3/delete-object! conn bucket key))
+      (let [size (quot (* 3 limit) 4)
+            initial (quota-refill! conn test endpoint bucket "q-release" size)
+            first-attempts (:attempts initial)
+            first-put (peek first-attempts)
+            delete (when (and (= :ok (:outcome first-put))
+                              (= {"q-release" size} (quota-inventory conn bucket)))
+                     (let [start (System/nanoTime)]
+                       (s3/delete-object! conn bucket "q-release")
+                       {:key "q-release" :size size :endpoint endpoint
+                        :start start :end (System/nanoTime) :outcome :ok}))
+            lists (when delete (post-delete-lists test bucket))
+            empty? (and (seq lists) (every? #(= {} (:objects %)) lists))
+            refill (when empty? (quota-refill! conn test endpoint bucket "q-refill" size))
+            second-attempts (:attempts refill)]
+        {:bucket bucket :endpoint endpoint :limit-bytes limit :deleted-bytes (reduce + (vals before))
+         :empty-after-cleanup? (boolean (seq first-attempts))
+         :first-put (first first-attempts) :first-put-retries (vec (rest first-attempts))
+         :cleanup-deadline-at (:deadline-at initial)
+         :delete delete :post-delete-lists lists :empty-after-delete? (when delete (boolean empty?))
+         :second-put (first second-attempts) :second-put-retries (vec (rest second-attempts))
+         :refill-deadline-at (:deadline-at refill)}))))
+
+(defn- quota-burst! [test bucket]
+  ;; Prepare clients before the rendezvous. Both buckets receive identical
+  ;; distinct keys, sizes and round-robin coordinators. No measured PUT retries.
+  (let [plan (echeck/quota-burst-plan test)
+        clients (atom {})
+        ready (java.util.concurrent.CountDownLatch. (count plan))
+        start (promise)]
+    (try
+      (doseq [node (:nodes test)]
+        (swap! clients assoc (topo/endpoint-url node (:s3-port test 9000)) (node-client test node)))
+      (let [workers (mapv (fn [{:keys [endpoint key size]}]
+                            (future
+                              (.countDown ready)
+                              (when @start
+                                (assoc (quota-put (get @clients endpoint) bucket key size)
+                                       :endpoint endpoint))))
+                          plan)]
+        (deliver start (.await ready 10 java.util.concurrent.TimeUnit/SECONDS))
+        (vec (keep deref workers)))
+      (finally
+        (deliver start false)
+        (doseq [c (vals @clients)] (s3/close-client! c))))))
+
+(defn- warm-quota-ledger! [conn bucket]
+  ;; A cold v1 ledger schedules a recount on its first admission and can
+  ;; return SlowDown even with a measured empty snapshot. Retain the seed
+  ;; so the concurrent test never depends on the delete-credit path.
+  (loop [attempts []]
+    (let [put (quota-put conn bucket "q-ready" 64)
+          attempts (conj attempts put)]
+      (if (and (< (count attempts) 10) (= 503 (:status put))
+               (= "SlowDown" (:code put)) (= "storage_slowdown" (:error-cause put)))
+        (do (Thread/sleep 500) (recur attempts))
+        attempts))))
+
+(defn- quota-control-final [conn http test endpoint bucket]
+  (let [resp (signed-admin-get http test endpoint (admin/quota-bucket-path bucket))
+        doc (admin/response-json resp)
+        objects (quota-inventory conn bucket)]
+    ;; Only an explicit UNLIMITED mode proves the control has no quota.
+    (cond-> {:endpoint endpoint :config-status (:status resp) :bucket (admin/quota-bucket doc)
+             :protocol (get doc "reservationProtocol") :objects objects
+             :actual-live-bytes (when objects (reduce + 0 (vals objects)))}
+      (= "UNLIMITED" (get doc "mode")) (assoc :config-limit-bytes nil))))
+
+(defn- quota-final [conn http test endpoint bucket]
+  (let [objects (quota-inventory conn bucket)
+        live (when objects (reduce + 0 (vals objects)))
+        evidence (admin/await-quota-evidence!
+                  {:http http :endpoint endpoint :bucket bucket :protocol 1
+                   :access-key (:access-key test) :secret-key (:secret-key test)
+                   :quota-wait-ms (:quota-wait-ms test) :limit-bytes (:quota-limit-bytes test 4096)
+                   :live-bytes live})
+        usage (:reported-used-bytes evidence)]
+    (cond-> (assoc evidence :objects objects :actual-live-bytes live)
+      (and (some? live) (some? usage) (= bucket (:stats-bucket evidence)))
+      (assoc :used-bytes (max usage live)))))
 
 (defrecord EnterpriseS3Client [conn http node bucket domain state lock-map]
   client/Client
@@ -349,6 +507,7 @@
               (let [resp (admin/trigger-ilm-transition-run!
                           {:http http :endpoint endpoint :bucket bucket
                            :prefix "cold-" :tier tier :async? false
+                           :observation-route (admin/observation-route test)
                            :access-key (:access-key test) :secret-key (:secret-key test)})]
                 (if (<= 200 (:status resp) 299)
                   (assoc op :type :ok :value {:tier tier :status (:status resp)})
@@ -469,35 +628,40 @@
             (catch Throwable e
               (write-err op e))))
 
-        :quota-check
+        :quota-release
         (try
-          (let [stats-resp (admin/get-bucket-quota-stats! {:http http
-                                                           :endpoint endpoint
-                                                           :bucket bucket
-                                                           :access-key (:access-key test)
-                                                           :secret-key (:secret-key test)})
-                doc (admin/response-json stats-resp)
-                limit-bytes (or (get doc "quota_limit") (:quota-limit-bytes @state))
-                used-bytes (get doc "current_usage")]
-            (if (and (<= 200 (:status stats-resp) 299)
-                     (number? limit-bytes) (pos? limit-bytes)
-                     (number? used-bytes))
-              (let [live-objects (s3/list-objects! conn bucket)
-                    actual-live-bytes (reduce + 0 (map #(long (or (:size %) 0)) live-objects))]
-                (assoc op :type :ok
-                       :value {:bucket bucket
-                               :mode :hard
-                               :used-bytes (long (max (long used-bytes) actual-live-bytes))
-                               :reported-used-bytes (long used-bytes)
-                               :limit-bytes (long limit-bytes)
-                               :actual-live-bytes actual-live-bytes
-                               :leaked-bytes 0
-                               :worm-evicted? false}))
-              (assoc op :type :ok :value {:unconfigured? true
-                                          :admin-status (:status stats-resp)
-                                          :reason :quota-stats-unavailable})))
-          (catch Throwable e
-            (read-err op e)))
+          (if-let [proof (release-quota! conn test endpoint bucket (:quota-limit-bytes @state))]
+            (assoc op :type :ok :value proof)
+            (assoc op :type :fail :error :quota-fixture-not-ready))
+          (catch Throwable e (read-err op e)))
+
+        (:quota-concurrency :quota-control)
+        (try
+          (let [control? (= :quota-control (:f op))
+                target ((if control? echeck/quota-control-bucket echeck/quota-burst-bucket) bucket)
+                limit (:burst-limit-bytes @state)
+                baseline (cond
+                           control? (quota-control-final conn http test endpoint target)
+                           (and (number? limit) (< (* 9 64) limit)) (quota-final conn http test endpoint target))
+                attempts (when (echeck/quota-burst-ready? test target baseline control?)
+                           (warm-quota-ledger! conn target))
+                seeded (when (= :ok (:outcome (peek attempts))) (quota-inventory conn target))]
+            (assoc op :type :ok
+                   :value {:bucket target :limit-bytes (when-not control? limit) :baseline baseline
+                           :initially-empty? (= {} (:objects baseline))
+                           :warmup-attempts attempts :seeded-objects seeded
+                           :outcomes (when (= {"q-ready" 64} seeded) (quota-burst! test target))}))
+          (catch Throwable e (read-err op e)))
+
+        (:quota-check :quota-burst-check :quota-control-check)
+        (try
+          (let [target (case (:f op)
+                         :quota-burst-check (echeck/quota-burst-bucket bucket)
+                         :quota-control-check (echeck/quota-control-bucket bucket)
+                         bucket)
+                verify (if (= :quota-control-check (:f op)) quota-control-final quota-final)]
+            (assoc op :type :ok :value (verify conn http test endpoint target)))
+          (catch Throwable e (read-err op e)))
 
         :oidc-auth
         ;; Actively test fail-closed rejection of forged (alg=none) and expired JWTs
@@ -547,6 +711,7 @@
           (try
             (let [resp (admin/admin-request! {:http http
                                               :endpoint endpoint
+                                              :observation-route (admin/observation-route test)
                                               :method (or method "GET")
                                               :path path
                                               :body (or body "")
@@ -809,9 +974,12 @@
           (let [h (admin/make-http-client 5000)
                 ep (topo/endpoint-url (first (:nodes test)) (:s3-port test 9000))]
             (try
-              (admin/remove-webhook-notification-target!
-               {:http h :endpoint ep :target-name "jepsen"
-                :access-key (:access-key test) :secret-key (:secret-key test)})
+              (when-let [target (:webhook-registration @state)]
+                (admin/remove-webhook-notification-target!
+                 {:http h :endpoint ep :target-name "jepsen" :registration target
+                  :bucket bucket :rule-revision (:notification-rule-revision @state)
+                  :observation-route (admin/observation-route test)
+                  :access-key (:access-key test) :secret-key (:secret-key test)}))
               (catch Throwable _)
               (finally (admin/close-http-client! h))))))))
 
@@ -826,6 +994,7 @@
     (cond-> {:client (EnterpriseS3Client. nil nil nil (:bucket opts) domain state lock-map)
              :generator gen-fn
              :checker checker-inst}
+      (= domain :notification) (assoc :db-env {:RUSTFS_NOTIFY_ENABLE "true"})
       final-op (assoc :final-generator (gen/once {:type :invoke :f final-op})))))
 
 ;; ---------------------------------------------------------------------------
@@ -1098,6 +1267,15 @@
                         {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
             (echeck/quota-checker)
             :final-op :quota-check)
+           :db-env {:RUSTFS_SCANNER_ENABLED "true" :RUSTFS_SCANNER_CYCLE "3"
+                    :RUSTFS_SCANNER_START_DELAY_SECS "1"}
+           :final-generator (gen/phases
+                             (gen/once {:type :invoke :f :quota-release})
+                             (gen/once {:type :invoke :f :quota-control})
+                             (gen/once {:type :invoke :f :quota-concurrency})
+                             (gen/each-node (gen/once {:type :invoke :f :quota-check}))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-burst-check}))
+                             (gen/each-node (gen/once {:type :invoke :f :quota-control-check})))
            :warmup-generator (gen/phases
                               (gen/once {:type :invoke :f :put
                                          :value {:key "q-seed" :body (apply str (repeat 64 "S"))}})

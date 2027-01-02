@@ -1,7 +1,7 @@
 (ns rustfs.jepsen.usage-recovery-test
   "Run the real scanner client and both Jepsen checkers with controlled S3 and Admin responses."
   (:require [clojure.test :refer [deftest is]]
-         [clojure.string :as str] [jepsen.history :as h]
+         [jepsen.history :as h]
          [jepsen.checker :as chk] [jepsen.client :as cli]
          [rustfs.jepsen.core :as core] [rustfs.jepsen.s3 :as s3]
          [rustfs.jepsen.admin :as admin])
@@ -27,16 +27,16 @@
         certified {"objects_count" n "size" bytes "usage_value_state" "certified"
                    "bucket_incarnation" "inc-1"
                    "usage_certification" {"epoch" 2 "cycle" (if (= :stale stage) 1 2) "certified_at" instant}}]
-    {"datausageinfo" {"buckets_usage" (if cert? {bucket certified} {})
+    {(:data-usage admin/paths) {"buckets_usage" (if cert? {bucket certified} {})
                       "observed_buckets" (if cert? {} {bucket obs})
                       "usage_snapshot_converged" (boolean cert?) "usage_snapshot_complete" (boolean cert?)
                       "snapshot_view" true "buckets_count" 1 "scanner_epoch" (if cert? 2 1)
                       "scanner_cycle" cycle "objects_total_count" n "objects_total_size" bytes}
-     "accountinfo" {"buckets" [ac] "usage_snapshot_converged" (boolean cert?)}
-     "info" (if cert? {"objects" {"count" n} "usage" {"size" bytes}}
+     (:account-info admin/paths) {"buckets" [ac] "usage_snapshot_converged" (boolean cert?)}
+     (:cluster admin/paths) {"info" (if cert? {"objects" {"count" n} "usage" {"size" bytes}}
                 {"objects" {"error" "data usage snapshot unavailable"}
-                 "usage" {"error" "data usage snapshot unavailable"}})
-     "scanner/status" {"metrics" {"usage_publication" {"scanner_epoch" 2} "current_cycle" 1
+                 "usage" {"error" "data usage snapshot unavailable"}})}
+     (:scanner-status admin/paths) {"metrics" {"usage_publication" {"scanner_epoch" 2} "current_cycle" 1
                                    "leader_lock_held_by_this_process" true
                                    "usage_freshness" {"dirty_pending_buckets" 0 "last_usage_save_result" "saved"}}}}))
 (defn build [scenario]
@@ -53,9 +53,8 @@
                (doseq [val [x y]] (swap! events conj {:type :info :process :nemesis :f f :value val})))]
     (with-redefs [admin/admin-request!
                   (fn [{:keys [path]}]
-                    (let [route (-> path (str/replace "/rustfs/admin/v3/" "") (str/replace "?view=snapshot" ""))]
-                      (assert (get @resp route) path)
-                      {:status 200 :body (.writeValueAsString json (get @resp route))}))
+                    (assert (get @resp path) path)
+                    {:status 200 :body (.writeValueAsString json (get @resp path))})
                   s3/list-objects! (fn [_ _] @inventory)
                   s3/put-object! (fn [_ _ k body] (swap! inventory conj {:key k :size (count body)}) {})]
       (doseq [i [1 2]]
@@ -76,12 +75,26 @@
         (invoke! "n1" :scanner-usage-poll nil))
       (doseq [node nodes :when (not (and (= node "n4") (#{:missing-final :missing-node} scenario)))]
         (select! (if (and (= :stale-cert scenario) (= node "n4")) :stale :certified) 3)
+        (when (= node "n4")
+          (let [path [(:scanner-status admin/paths) "metrics" "usage_freshness"]]
+            (case scenario
+              :pending (swap! resp assoc-in (conj path "dirty_pending_buckets") 1)
+              :no-counter (swap! resp update-in path dissoc "dirty_pending_buckets")
+              :bad-counter (swap! resp assoc-in (conj path "dirty_pending_buckets") -1)
+              :bad-debt (swap! resp assoc-in (conj path "bucket_failure_debt") -1)
+              :real-debt (swap! resp assoc-in (conj path "bucket_failure_debt") 1)
+              nil)))
         (invoke! node :scanner-usage-verify {:node node})))
     (mapv (fn [i op] (assoc op :index i :time (* i 1000000000))) (range) @events)))
 
 (deftest append-only-recovery-requires-both-checkers
   (doseq [[scenario expected]
           [[:complete [true true]]
+           [:pending [:unknown true]]
+           [:bad-counter [:unknown true]]
+           [:no-counter [:unknown true]]
+           [:bad-debt [:unknown true]]
+           [:real-debt [false true]]
            [:missing-node [:unknown :unknown]]
            [:missing-final [:unknown true]]
            [:missing-live [true :unknown]]

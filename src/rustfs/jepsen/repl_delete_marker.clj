@@ -165,6 +165,7 @@
             (let [resp (admin/set-remote-replication-target!
                         {:http h
                          :endpoint source-endpoint
+                         :observation-route (admin/observation-route test)
                          :source-bucket bucket
                          :target-bucket target-bucket
                          :target-endpoint target-endpoint
@@ -173,12 +174,7 @@
                          :access-key (:access-key test)
                          :secret-key (:secret-key test)})
                   status (:status resp)
-                  raw-arn (when (and (number? status) (<= 200 status 299))
-                            (let [parsed (admin/response-json resp)]
-                              (cond
-                                (string? parsed) parsed
-                                (string? (get parsed "arn")) (get parsed "arn")
-                                :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+                  raw-arn (admin/replication-target-arn resp)]
               (when-not (and (number? status) (<= 200 status 299) (not (str/blank? raw-arn)))
                 (throw (ex-info "Failed to configure remote replication target for repl-delete-marker-chaos"
                                 {:source-endpoint source-endpoint
@@ -330,6 +326,7 @@
                     read-in-flight (fn []
                                      (try
                                        (let [r (admin/replication-mrf! {:http http
+                                                                        :observation-route (admin/observation-route test)
                                                                         :endpoint endpoint
                                                                         :bucket bucket
                                                                         :aggregate? true
@@ -354,6 +351,7 @@
                                           [k {:found? false :delete-marker? true}]
                                           [k (assoc (observe-current tc target-bucket k) :delete-marker? false)])))
                     locks-res (admin/poll-leaked-locks! {:http http
+                                                         :observation-route (admin/observation-route test)
                                                          :endpoint endpoint
                                                          :access-key (:access-key test)
                                                          :secret-key (:secret-key test)
@@ -419,7 +417,7 @@
        to serve a stale version from the replication target (`#3478`).
     2. Replication status write-back MUST NOT cause sustained HTTP 503 read lock
        wedges (`max-consecutive-read-503`, default 3; `max-read-503-ratio`,
-       default 0.15) or orphan locks in `/rustfs/admin/v3/top/locks` (`#3485`).
+       default 0.15) or orphan locks in `/rustfs/admin/v5/topLocks` (`#3485`).
     3. Final post-heal verification must agree across endpoints with intact
        SHA-256 on live keys and DeleteMarker convergence on deleted keys.
     4. Anti-vacuous guard returns `:unknown` if puts, delete-markers, post-DM

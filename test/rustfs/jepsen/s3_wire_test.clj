@@ -153,12 +153,12 @@
   (testing "admin-request! attaches deterministic AWS4-HMAC-SHA256 Authorization, x-amz-date, and content hash"
     (let [fixed-instant (Instant/parse "2026-11-28T04:00:00Z")
           sig1 (admin/sign-sigv4-headers {:method "GET"
-                                          :uri "http://127.0.0.1:9000/rustfs/admin/v3/scanner/status?bucket=test"
+                                          :uri "http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL"
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"
                                           :instant fixed-instant})
           sig2 (admin/sign-sigv4-headers {:method "GET"
-                                          :uri "http://127.0.0.1:9000/rustfs/admin/v3/scanner/status?bucket=test"
+                                          :uri "http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL"
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"
                                           :instant fixed-instant})]
@@ -177,8 +177,9 @@
       (try
         (let [http (admin/make-http-client 2000)
               resp (admin/admin-request! {:http http
-                                          :endpoint (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
-                                          :path "/rustfs/admin/v3/scanner/status"
+                                          :endpoint "http://127.0.0.1:1"
+                                          :admin-endpoint (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+                                          :path (:scanner-status admin/paths)
                                           :access-key "rustfsadmin"
                                           :secret-key "rustfsadmin"})]
           (is (= 200 (:status resp)))
@@ -214,11 +215,13 @@
         (let [http (admin/make-http-client 2000)
               ep (str "http://127.0.0.1:" (.getPort (.getAddress srv)))]
           (try
-            (let [resp (admin/trigger-bucket-heal! {:http http :endpoint ep :bucket "jepsen"
+            (let [resp (admin/trigger-bucket-heal! {:http http :endpoint "http://127.0.0.1:9000" :admin-endpoint ep :bucket "jepsen" :prefix "nested/a b"
                                                     :access-key "ak" :secret-key "sk"})]
               (is (= 200 (:status resp)))
               (is (= "POST" (:method @captured)))
-              (is (= "/rustfs/admin/v3/heal/jepsen" (:path @captured)))
+              (is (= "/rustfs/admin/v5/healJobs" (:path @captured)))
+              (is (= "jepsen" (get (admin/parse-json-body @captured) "bucket")))
+              (is (= "nested/a b" (get (admin/parse-json-body @captured) "prefix")))
               (is (str/includes? (:body @captured) "\"scanMode\":2"))
               (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date")))
             ;; Also verify byte[] body does not throw ClassCastException
@@ -230,39 +233,45 @@
               (is (= "{\"quota\":4096}" (:body @captured))))
             ;; Verify webhook, replication target, tier, and ILM transition Admin v3 wire calls
             (admin/set-webhook-notification-target!
-             {:http http :endpoint ep :target-name "jepsen" :webhook-url "http://control:9999/webhook"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :target-name "jepsen" :webhook-url "http://control:9999/webhook"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/target/notify_webhook/jepsen" (:path @captured)))
             (is (str/includes? (:body @captured) "http://control:9999/webhook"))
             (admin/set-remote-replication-target!
-             {:http http :endpoint ep :source-bucket "src" :target-bucket "dst"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :source-bucket "src" :target-bucket "dst"
               :target-endpoint "http://n1:9000" :target-access-key "ak" :target-secret-key "sk"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/set-remote-target" (:path @captured)))
             (is (str/includes? (:body @captured) "\"targetbucket\":\"dst\""))
             (admin/add-s3-tier!
-             {:http http :endpoint ep :tier-name "JEPSEN-COLD" :target-endpoint "http://n1:9000"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :tier-name "JEPSEN-COLD" :target-endpoint "http://n1:9000"
               :target-bucket "cold-bkt" :target-access-key "ak" :target-secret-key "sk"
               :access-key "ak" :secret-key "sk"})
             (is (= "PUT" (:method @captured)))
             (is (= "/rustfs/admin/v3/tier" (:path @captured)))
             (is (str/includes? (:body @captured) "\"name\":\"JEPSEN-COLD\""))
             (admin/trigger-ilm-transition-run!
-             {:http http :endpoint ep :bucket "jepsen" :prefix "cold-" :tier "JEPSEN-COLD"
+             {:http http :endpoint ep :observation-route {:historical? true}
+              :bucket "jepsen" :prefix "cold-" :tier "JEPSEN-COLD"
               :access-key "ak" :secret-key "sk"})
             (is (= "POST" (:method @captured)))
             (is (= "/rustfs/admin/v3/ilm/transition/run" (:path @captured)))
-            ;; Verify Admin v4 Console Bucket Settings batch permission query (#10673)
-            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]]
+            ;; Verify current and historical Console bucket permission checks (#10673).
+            (doseq [cors-action ["s3:PutBucketCORS" "s3:PutBucketCors"]
+                    [route expected] [[{} "/rustfs/admin/v5/account:checkPermissions"]
+                                      [{:historical? true} "/rustfs/admin/v4/account/permissions"]]]
               (let [checks (admin/bucket-settings-permission-checks "jepsen" cors-action)
                     resp (admin/query-account-permissions!
-                          {:http http :endpoint ep :checks checks
+                          {:http http :endpoint ep :admin-endpoint ep :checks checks :observation-route route
                            :access-key "ak" :secret-key "sk"})]
                 (is (= 200 (:status resp)))
                 (is (= "POST" (:method @captured)))
-                (is (= "/rustfs/admin/v4/account/permissions" (:path @captured)))
+                (is (= expected (:path @captured)))
                 (is (str/includes? (:body @captured) (str "\"id\":\"3\",\"action\":\"" cors-action "\"")))
                 (is (str/includes? (:body @captured) "\"id\":\"6\",\"action\":\"admin:SetBucketQuota\""))
                 (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"))))
@@ -621,7 +630,8 @@
       (let [http (admin/make-http-client 2000)
             endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))]
         (try
-          (let [resp1 (admin/scanner-status! {:http http :endpoint endpoint
+          (let [resp1 (admin/scanner-status! {:http http :endpoint "http://127.0.0.1:1"
+                                              :admin-endpoint endpoint
                                               :access-key "test-access-key"
                                               :secret-key "test-secret-key"
                                               :timeout-ms 2000})
@@ -632,7 +642,8 @@
             (is (= 2 (:dropped-bucket-not-found parsed1))))
           (reset! payload-atom
                   "{\"enabled\":true,\"delete_recovery_status\":{\"pending_keys\":[\"bug22-bkt/bug22-k-0\"],\"failed\":4}}")
-          (let [resp2 (admin/scanner-status! {:http http :endpoint endpoint
+          (let [resp2 (admin/scanner-status! {:http http :endpoint "http://127.0.0.1:1"
+                                              :admin-endpoint endpoint
                                               :access-key "test-access-key"
                                               :secret-key "test-secret-key"
                                               :timeout-ms 2000})
@@ -857,3 +868,60 @@
       (fn [client _]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unexpected bucket"
                               (s3/list-parts! client "bkt" "mp" "uid")))))))
+
+(deftest local-replication-reads-are-per-request
+  (with-s3-server
+    (fn [exchange _ _] (xml-response! exchange 200 "payload"))
+    (fn [client requests]
+      (doseq [local? [true false]]
+        (is (= "payload" (:body (s3/get-object! client "bucket" "key"
+                                                :replication-local? local? :version-id "v1")))))
+      (is (= [["false"] nil]
+             (mapv #(get-in % [:headers "x-minio-source-proxy-request"]) @requests)))
+      (is (every? #(str/includes? (:query %) "versionId=v1") @requests)))))
+
+(deftest dedicated-management-origin-test
+  (let [s3 "http://n1:9000"
+        current {:local-binary "candidate" :version "1.0.7"}
+        nodes (atom #{"n1"})
+        mixed (assoc current :historical-admin-nodes nodes)
+        target (fn [test path]
+                 (#'admin/request-target s3 nil path (admin/observation-route test)))
+        scanner (:scanner-status admin/paths)]
+    (doseq [k [:scanner-status :account-info :data-usage :storage-info :cluster :delete-recovery
+               :top-locks :audit-targets :multipart-realtime :background-heal-status
+               :replacement-recovery :mrf-status :mrf-responsibilities :health-info]]
+      (let [path (k admin/paths)]
+        (is (= ["http://n1:9001" path] (target current path)))))
+    (doseq [path ["/" "/iceberg/v1/config" "/rustfs/admin/v3/info"]]
+      (is (= [s3 path] (target current path)))
+      (is (= [s3 path] (#'admin/request-target s3 "http://n1:19001" path nil))))
+    (is (= [s3 "/rustfs/admin/v3/scanner/status"] (target {:version "1.0.7"} scanner)))
+    (is (= [s3 "/rustfs/admin/v3/info"] (target mixed (:cluster admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/top/locks"] (target mixed (:top-locks admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/audit/target/list"] (target mixed (:audit-targets admin/paths))))
+    (is (= [s3 "/rustfs/admin/v3/realtime?n=1&types=512"] (target mixed (:multipart-realtime admin/paths))))
+    (is (= ["http://n1:9001" "/rustfs/admin/media/v5/realtime?n=1&types=512"]
+           (target current (:multipart-realtime admin/paths))))
+    (reset! nodes #{})
+    (is (= ["http://n1:9001" scanner] (target mixed scanner)))
+    (is (= ["http://n1:19001" scanner]
+           (target (assoc current :rustfs-env {:RUSTFS_CONSOLE_ADDRESS "0.0.0.0:19001"}) scanner)))
+    (is (= ["https://[::1]:19001" scanner]
+           (#'admin/request-target "https://[::1]:19000/" nil scanner nil)))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (target (assoc current :rustfs-env {:RUSTFS_CONSOLE_ADDRESS ":9000"}) scanner)))
+    (is (thrown? clojure.lang.ExceptionInfo (admin/management-port 65535)))
+    (is (thrown? clojure.lang.ExceptionInfo (#'admin/request-target "http://n1" nil scanner nil)))))
+
+(deftest wait-for-v5-traversal
+  (let [reply (fn [job state]
+                {:status 200 :body (format "{\"name\":\"healJobs/%s\",\"progress\":{\"state\":\"%s\"}}" job state)})]
+    (doseq [[job state] [["other" "SUCCEEDED"] ["one" "FAILED"] ["one" "PARTIAL"] ["one" "CANCELLED"] ["one" "SUCCEEDED"]]]
+      (let [poll (atom nil)]
+        (with-redefs [admin/trigger-bucket-heal! (constantly (reply "one" "RUNNING"))
+                      admin/admin-request! (fn [request] (reset! poll request) (reply job state))]
+          (if (and (= "one" job) (= "SUCCEEDED" state))
+            (is (:heal-complete? (admin/wait-bucket-heal! {})))
+            (is (thrown? clojure.lang.ExceptionInfo (admin/wait-bucket-heal! {}))))
+          (is (= ["GET" "/rustfs/admin/v5/healJobs/one"] ((juxt :method :path) @poll))))))))

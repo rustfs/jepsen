@@ -1281,6 +1281,8 @@
         secrets [stale-sk refresh-sk readonly-sk]
         base {:http http
               :endpoint endpoint
+              :admin-endpoint (:admin-endpoint test)
+              :observation-route (admin/observation-route test)
               :access-key (:access-key test)
               :secret-key (:secret-key test)
               :timeout-ms (:request-timeout-ms test 10000)}]
@@ -1518,6 +1520,8 @@
           (try
             (let [disable-resp (admin/set-user-status! {:http http
                                                         :endpoint endpoint
+                                                        :admin-endpoint (:admin-endpoint test)
+                                                        :observation-route (admin/observation-route test)
                                                         :user-access-key stale-ak
                                                         :status "disabled"
                                                         :access-key (:access-key test)
@@ -1525,6 +1529,8 @@
                                                         :timeout-ms (:request-timeout-ms test 10000)})
                   deny-resp (admin/set-user-policy! {:http http
                                                      :endpoint endpoint
+                                                     :admin-endpoint (:admin-endpoint test)
+                                                     :observation-route (admin/observation-route test)
                                                      :policy-name stale-deny-pol
                                                      :user-access-key stale-ak
                                                      :access-key (:access-key test)
@@ -1556,6 +1562,8 @@
         (try
           (let [enable-resp (admin/set-user-status! {:http http
                                                      :endpoint endpoint
+                                                     :admin-endpoint (:admin-endpoint test)
+                                                     :observation-route (admin/observation-route test)
                                                      :user-access-key stale-ak
                                                      :status "enabled"
                                                      :access-key (:access-key test)
@@ -1563,6 +1571,8 @@
                                                      :timeout-ms (:request-timeout-ms test 10000)})
                 allow-resp (admin/set-user-policy! {:http http
                                                     :endpoint endpoint
+                                                    :admin-endpoint (:admin-endpoint test)
+                                                    :observation-route (admin/observation-route test)
                                                     :policy-name stale-allow-pol
                                                     :user-access-key stale-ak
                                                     :access-key (:access-key test)
@@ -2011,10 +2021,14 @@
             (try
               (let [exp-res (rdb/expand-cluster-pools! test target-pools)
                     pools-resp (admin/list-pools! {:http http :endpoint endpoint
+                                                   :admin-endpoint (:admin-endpoint test)
+                                                   :observation-route (admin/observation-route test)
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)
                                                    :timeout-ms (:request-timeout-ms test 10000)})
                     caps-resp (admin/runtime-capabilities! {:http http :endpoint endpoint
+                                                            :admin-endpoint (:admin-endpoint test)
+                                                            :observation-route (admin/observation-route test)
                                                             :access-key (:access-key test)
                                                             :secret-key (:secret-key test)
                                                             :timeout-ms (:request-timeout-ms test 10000)})
@@ -2663,6 +2677,8 @@
   [http endpoint test]
   (let [resp (admin/runtime-capabilities! {:http http
                                            :endpoint endpoint
+                                           :admin-endpoint (:admin-endpoint test)
+                                           :observation-route (admin/observation-route test)
                                            :access-key (:access-key test)
                                            :secret-key (:secret-key test)
                                            :timeout-ms (:request-timeout-ms test 5000)})
@@ -2694,7 +2710,10 @@
         :record-node-versions
         (try
           (let [cap-res (query-node-capabilities! http endpoint test)
-                info-resp (try (admin/admin-request! {:http http :endpoint endpoint :method "GET"
+                info-resp (try (admin/admin-request! {:http http :endpoint endpoint
+                                                      :admin-endpoint (:admin-endpoint test)
+                                                      :observation-route (admin/observation-route test)
+                                                      :method "GET"
                                                       :path (:info admin/paths)
                                                       :access-key (:access-key test)
                                                       :secret-key (:secret-key test)

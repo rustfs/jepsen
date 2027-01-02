@@ -77,7 +77,7 @@
                          :endpoint (topo/endpoint-url n (:s3-port test 9000))
                          :timeout-ms (:request-timeout-ms test 5000))
           http (when-not body (admin/make-http-client (:timeout-ms options)))]
-      (assoc this :node n :conn (s3/make-client options) :http http :opts (assoc options :http http))))
+      (assoc this :node n :conn (s3/make-client options) :http http :opts (assoc options :http http :observation-route (admin/observation-route test)))))
   (setup! [_ _])
   (invoke! [this test op]
     (let [op (assoc op :node node :fixture key)]

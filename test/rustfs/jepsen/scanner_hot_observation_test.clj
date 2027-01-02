@@ -115,9 +115,9 @@
                                    (swap! paths conj path)
                                    {:status 200 :body (first (first (swap-vals! bodies rest)))})]
                      (let [result (#'hot/sample! {} "hot")]
-                       (is (= ["/rustfs/admin/v3/datausageinfo?view=snapshot"
-                               "/rustfs/admin/v3/accountinfo?view=snapshot"
-                               "/rustfs/admin/v3/datausageinfo?view=snapshot"] @paths))
+                       (is (= ["/rustfs/admin/v5/dataUsage?view=DETAIL"
+                               "/rustfs/admin/v5/account/usage?view=DETAIL"
+                               "/rustfs/admin/v5/dataUsage?view=DETAIL"] @paths))
                        result))))]
     (is (= [1023 10124] (get-in (sample old usage) [:account :progress])))
     (is (= :account-mismatch (#'hot/sample-error (sample old usage) nil 2116)))

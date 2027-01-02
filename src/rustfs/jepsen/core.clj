@@ -221,6 +221,17 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--mrf-same-set" "Inject #11068 residue during scanner-mrf-discharge on disposable single-pool 4x4 clusters."
+    :id :mrf-same-set?
+    :default false]
+
+   [nil "--scanner-hdd-control" "Run the #10746 slow disk control without introducing an orphan shard."
+    :id :scanner-hdd-control?
+    :default false]
+
+   [nil "--scanner-hdd-debt-log PATH" "Read live #10746 OTLP gauge samples from scripts/scanner-hdd-debt.py JSONL on the Jepsen controller (single-pool 4x1)."
+    :validate [(complement str/blank?) "Provide the local receiver log path."]]
+
    [nil "--scanner-account-progress-only" "RustFS 1.1.0 AccountInfo has scan_progress only. Missing observed_usage is inconclusive."
     :id :scanner-account-progress-only?
     :default false]
@@ -257,8 +268,11 @@
    [nil "--expansion-smoke" "Permit directory-only drives and label the expansion evidence smoke."
     :default false]
 
-   [nil "--upgrade-from-binary PATH" "Optional second Linux rustfs binary path for :rolling-upgrade / rollback nemesis cycles."
+   [nil "--upgrade-from-binary PATH" "Second Linux binary for rolling upgrades or rollback, or 1.0.3 source for mixed-version replication."
     :default nil]
+
+   [nil "--replication-same-binary" "Control for mixed-version replication. Run the pinned candidate at both sites."
+    :default false]
 
    [nil "--slow-lock-delay-ms MS" "Target latency in milliseconds for :slow-lock-peer selective S3/RPC netem delay."
     :default 3500
@@ -397,7 +411,13 @@
   constructor exactly once)."
   [opts]
   (let [expansion? (= :expansion-gate (:workload opts))
-        opts (if expansion? (expansion-options opts) opts)
+        opts (cond
+               expansion? (expansion-options opts)
+               (and (= :mixed-version-replication (:workload opts)) (:replication-same-binary opts))
+               (assoc opts :source-sha256 (:candidate-sha256 opts))
+               (and (= :mixed-version-replication (:workload opts)) (:upgrade-from-binary opts))
+               (assoc opts :source-sha256 (file-sha256 (:upgrade-from-binary opts)))
+               :else opts)
         expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
         pools (if expand-single?
                 (max 2 (long (:pools opts 2)))
@@ -417,6 +437,7 @@
                              :pools pools
                              :active-pools-atom active-pools-atom
                              :dynamic-env-atom dynamic-env-atom
+                             :historical-admin-nodes (atom #{})
                              :nodes nodes
                              :db db-impl
                              :test-start-time (or (:test-start-time opts) (Instant/now))
