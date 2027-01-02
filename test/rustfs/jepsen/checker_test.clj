@@ -437,6 +437,33 @@
       (is (false? (:valid? (checker/check chk nil unsupported {}))))
       (is (true? (:valid? (checker/check chk nil conflict {})))))))
 
+(deftest versioned-final-list-allows-indeterminate-hard-deletes
+  (let [key "versioned-key"
+        version {:key key :version-id "v1" :sha256 "payload"}
+        marker {:key key :version-id "m1" :delete-marker? true}
+        acknowledged [{:process 0 :type :ok :f :put-version :value version}
+                      {:process 0 :type :ok :f :delete-marker :value marker}]
+        attempts [{:process 1 :type :invoke :f :delete-version :value version}
+                  {:process 1 :type :info :f :delete-version}
+                  {:process 2 :type :invoke :f :delete-version :value marker}
+                  {:process 2 :type :info :f :delete-version}]
+        listing {:process 3 :type :ok :f :final-list-versions
+                 :value {:versions [] :delete-markers []}}
+        check #(checker/check (rcheck/versioned-checker) nil (mk-history %) {})
+        missing-types #{:version-missing-from-final-listing :delete-marker-missing-from-final-listing}]
+    (testing "A timed-out delete can have committed, including for a delete marker"
+      (is (true? (:valid? (check (concat acknowledged attempts [listing])))))
+      (is (true? (:valid? (check (concat acknowledged attempts
+                                        [(assoc listing :value {:versions [version] :delete-markers [marker]})]))))))
+    (testing "A definite failure or a later invocation does not excuse missing entries"
+      (let [failed (map #(if (= :info (:type %)) (assoc % :type :fail) %) attempts)]
+        (is (= missing-types (set (map :type (:errors (check (concat acknowledged failed [listing]))))))))
+      (is (= missing-types (set (map :type (:errors (check (concat acknowledged [listing] attempts))))))))
+    (testing "A timed-out delete of another version does not excuse missing entries"
+      (let [different (assoc-in attempts [0 :value :version-id] "other-version")]
+        (is (= #{:version-missing-from-final-listing}
+               (set (map :type (:errors (check (concat acknowledged different [listing])))))))))))
+
 (deftest versioned-checker-orders-hard-deletes-against-version-reads
   (let [chk (rcheck/versioned-checker)
         version {:key "ver-0" :version-id "v1"}

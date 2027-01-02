@@ -78,3 +78,23 @@
                       (map #(assoc-in % [:value :version-id] "other") uncertain)]]
         (is (= :lost-acknowledged-version
                (get-in (check (concat before absent retry-delete)) [:errors 0 :type])))))))
+
+(deftest timed-out-delete-has-one-outcome-across-four-readers
+  (let [remaining (rest versions)
+        found (pair 2 :get-version nil :ok (assoc (first versions) :found? true))
+        check #(check-deletes (concat uncertain %1) %2 %3)]
+    (testing "both commit and non-commit are possible before observing the outcome"
+      (is (true? (:valid? (check [] remaining false))))
+      (is (true? (:valid? (check found versions true))))
+      (is (true? (:valid? (check absent remaining false)))))
+    (testing "an omitted version cannot come back as the current version"
+      (is (= :resurrected-deleted-version
+             (get-in (check [] remaining true) [:errors 0 :type]))))
+    (testing "a 404 excludes later GET and LIST results for the exact same version"
+      (is (= :resurrected-deleted-version
+             (get-in (check (concat absent found) remaining false) [:errors 0 :type])))
+      (is (some #(= :deleted-version-in-final-listing (:type %))
+                (:errors (check absent versions true)))))
+    (testing "a GET already in progress when absence is observed may still return bytes"
+      (is (true? (:valid? (check [(first found) (first absent) (second absent) (second found)]
+                                 remaining false)))))))

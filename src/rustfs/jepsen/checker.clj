@@ -378,14 +378,38 @@
      :must-exist? (boolean (seq prior-acked))
      :unknown-write? unknown-write?}))
 
+(defn- version-absence-bounds
+  "A hard delete of a specific version is irreversible. A timeout leaves its
+  outcome open until a 404 or an omission in a completed listing witnesses
+  absence. A read concurrent with that observation can still see the version."
+  [deletes version-reads listings]
+  (let [absences (concat
+                  (for [[id attempts] deletes, attempt attempts
+                        :when (= :ok (:type attempt))]
+                    [id (:end attempt)])
+                  (for [{:keys [index value]} version-reads
+                        :when (false? (:found? value))]
+                    [[(:key value) (:version-id value)] index])
+                  (for [{:keys [index value]} listings
+                        :let [present (into #{} (map (juxt :key :version-id))
+                                            (concat (:versions value) (:delete-markers value)))]
+                        [id attempts] deletes
+                        :when (and (not (contains? present id))
+                                   (some #(< (:start %) index) attempts))]
+                    [id index]))]
+    (reduce (fn [bounds [id end]]
+              (update bounds id (fnil min Long/MAX_VALUE) end))
+            {} absences)))
+
 (defn versioned-checker
   "Verifies S3 versioning guarantees across a Jepsen history:
     1. Every acknowledged PUT or delete marker has a unique, non-empty VersionId.
     2. A hard delete may explain a missing version only after it starts.
        A confirmed deletion rules out resurrection in later reads.
     3. Reading by VersionId always matches the exact SHA-256 recorded on PUT.
-    4. Final ListObjectVersions includes every live acknowledged version and
-       delete marker, excludes explicitly deleted versions, has zero duplicates,
+    4. Final ListObjectVersions includes every acknowledged version and delete
+       marker unless it could have been hard deleted, excludes acknowledged hard
+       deletes, has zero duplicates,
        enforces a single `isLatest=true` per key when present, and agrees across nodes.
     5. Final GetObject (no VersionId) agrees with the terminal real-time state
        including SHA-256 computed for `:info` puts, and agrees across nodes.
@@ -446,12 +470,16 @@
                {:type :delete-did-not-create-marker
                 :key key :version-id version-id :delete-marker? delete-marker?}))
 
+            version-reads (paired-ok-ops history #{:get-version})
+            final-lists (paired-ok-ops history #{:final-list-versions})
+            absent-by (version-absence-bounds deletes-by-version version-reads final-lists)
+            absent-before? (fn [id op] (< (get absent-by id Long/MAX_VALUE) (:start op)))
             get-version-errors
-            (for [op (paired-ok-ops history #{:get-version})
+            (for [op version-reads
                   :let [{:keys [key version-id sha256 found?]} (:value op)
                         expected-sha (get known-versions [key version-id])
                         deletes (get deletes-by-version [key version-id])
-                        deleted-before-read? (some #(< (:end %) (:start op)) deletes)
+                        deleted-before-read? (absent-before? [key version-id] op)
                         delete-could-affect-read? (some #(< (:start %) (:index op)) deletes)]
                   :when expected-sha
                   :let [err (cond
@@ -475,10 +503,10 @@
                     {}
                     known-versions)
 
-            final-gets (filter #(= :final-get-current (:f %)) ok-ops)
+            final-gets (paired-ok-ops history #{:final-get-current})
             current-errors
             (for [op final-gets
-                  :let [{:keys [key found? sha256]} (:value op)
+                  :let [{:keys [key version-id found? sha256]} (:value op)
                         key-intervals (get by-key-intervals key)
                         has-del-ver? (some #(= :delete-version (:f %)) key-intervals)
                         {:keys [acked candidates]} (terminal-candidates key-intervals)
@@ -494,6 +522,14 @@
                                             (and has-del-ver? (seq (get all-known-shas-by-key key))))
                         err (if found?
                               (cond
+                                (absent-before? [key version-id] op)
+                                {:type :resurrected-deleted-version :key key :version-id version-id}
+
+                                (and (contains? known-versions [key version-id])
+                                     (not= sha256 (get known-versions [key version-id])))
+                                {:type :current-payload-corruption :key key :version-id version-id
+                                 :expected (get known-versions [key version-id]) :actual sha256}
+
                                 (not can-be-present?)
                                 (if (seq acked)
                                   {:type :visible-after-delete-marker :key key :sha256 sha256}
@@ -516,10 +552,11 @@
                   :when (> (count obs) 1)]
               {:type :cross-node-current-version-divergence :key k :observations (vec obs)})
 
-            final-lists (filter #(= :final-list-versions (:f %)) ok-ops)
             final-list-errors
             (for [op final-lists
-                  :let [raw-versions (or (get-in op [:value :versions]) [])
+                  :let [allowed-absent? (fn [id]
+                                          (some #(< (:start %) (:index op)) (get deletes-by-version id)))
+                        raw-versions (or (get-in op [:value :versions]) [])
                         raw-markers (or (get-in op [:value :delete-markers]) [])
                         ver-counts (frequencies (map (juxt :key :version-id) raw-versions))
                         marker-counts (frequencies (map (juxt :key :version-id) raw-markers))
@@ -537,22 +574,21 @@
                                               :let [latest-n (count (filter :latest? entries))]
                                               :when (not= 1 latest-n)]
                                           {:type :invalid-is-latest-count :key k :latest-count latest-n}))
-                        resurrected-in-list (for [[k vid] del-versions
-                                                  :when (or (contains? listed-versions [k vid])
-                                                            (contains? listed-markers [k vid]))]
+                        resurrected-in-list (for [[k vid :as id] (set/union listed-versions listed-markers)
+                                                  :when (absent-before? id op)]
                                               {:type :deleted-version-in-final-listing :key k :version-id vid})]
                   err (concat
                        dup-entries
                        latest-errors
                        resurrected-in-list
                        (for [[[k vid] _] known-versions
-                             :when (and (not (contains? del-versions [k vid]))
+                             :when (and (not (allowed-absent? [k vid]))
                                         (not (contains? listed-versions [k vid])))]
                          {:type :version-missing-from-final-listing
                           :key k :version-id vid})
                        (for [[k vid] known-markers
                              :when (and (not (blank-version-id? vid))
-                                        (not (contains? del-versions [k vid]))
+                                        (not (allowed-absent? [k vid]))
                                         (not (contains? listed-markers [k vid])))]
                          {:type :delete-marker-missing-from-final-listing
                           :key k :version-id vid}))]
