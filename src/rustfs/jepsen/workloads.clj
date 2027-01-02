@@ -33,6 +33,7 @@
             [rustfs.jepsen.list-pressure :as lp]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.s3-vectors :as vectors]
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-hot-observation :as hot]
             [rustfs.jepsen.scanner-workloads :as swork]
@@ -1010,6 +1011,8 @@
    :expansion-gate expansion/workload
    :list-pressure lp/workload
    :s3-tables-merge ino/workload
+   :s3-tables-append ino/append-workload
+   :s3-vectors vectors/workload
    :scanner-hot-observation hot/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :mixed-version-replication mixed-repl/workload

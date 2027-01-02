@@ -8,6 +8,8 @@ For rustfs/rustfs#11068, pass `--mrf-same-set` when running `scanner-mrf-dischar
 
 ## Workloads & Verified Properties
 
+For catalog and index recovery, run [`s3-tables-append`](docs/iceberg-noop.md#competing-appends) or [`s3-vectors`](docs/s3-vectors.md) explicitly on a disposable single-site cluster. Both stop one peer, run concurrent mutations and verify every endpoint after restart.
+
 | Workload | Consistency Engine | Operations | Verified Properties |
 |---|---|---|---|
 | `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, conditional writes/conflicts, and cold-key reads during load and after recovery |
