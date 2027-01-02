@@ -1073,15 +1073,28 @@
           (throw e))))))
 
 (defn ensure-directory-bucket!
-  "Idempotently ensure directory bucket exists."
+  "Idempotently ensure directory bucket exists, retrying transient HTTP 503
+  startup convergence responses while multi-node directory-writer proofs warm."
   [client bucket & {:keys [zone-id]}]
-  (or (head-bucket! client bucket :zone-id zone-id)
-      (try
-        (create-directory-bucket! client bucket :zone-id zone-id)
-        (catch clojure.lang.ExceptionInfo e
-          (if (contains? #{"BucketAlreadyOwnedByYou" "BucketAlreadyExists"} (:code (ex-data e)))
-            {:exists? true :bucket bucket}
-            (throw e))))))
+  (loop [attempt 1]
+    (let [outcome
+          (try
+            {:ok (or (head-bucket! client bucket :zone-id zone-id)
+                     (try
+                       (create-directory-bucket! client bucket :zone-id zone-id)
+                       (catch clojure.lang.ExceptionInfo e
+                         (if (contains? #{"BucketAlreadyOwnedByYou" "BucketAlreadyExists"} (:code (ex-data e)))
+                           {:exists? true :bucket bucket}
+                           (throw e)))))}
+            (catch clojure.lang.ExceptionInfo e
+              (if (and (< attempt 30) (= 503 (long (or (:status (ex-data e)) 0))))
+                {:retry? true}
+                (throw e))))]
+      (if (:retry? outcome)
+        (do
+          (Thread/sleep 500)
+          (recur (inc attempt)))
+        (:ok outcome)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Zonal Data-Plane Operations (Put/Append, Rename, Get, Head, List, CondDelete)

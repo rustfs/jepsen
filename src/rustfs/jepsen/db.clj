@@ -209,6 +209,36 @@
   #{:express-append :express-rename :express-session-expiry
     :express-zone :express-rolling :express-mixed})
 
+(defn clamp-zones-to-active-pools
+  "Filter explicit `zone=p0,p1;...` pool bindings in `zones-spec` to pool
+  indices `< active-pools` so pre-expansion nodes never boot with pool indices
+  outside the current `RUSTFS_VOLUMES` topology (`RUSTFS_ZONES refers to a
+  pool outside the current topology`). Leaves bare zone names untouched."
+  [zones-spec active-pools]
+  (if (or (str/blank? zones-spec)
+          (not (str/includes? zones-spec "="))
+          (nil? active-pools)
+          (<= (long active-pools) 0))
+    zones-spec
+    (let [limit (long active-pools)
+          kept (keep (fn [clause]
+                       (let [trimmed (str/trim clause)]
+                         (when-not (str/blank? trimmed)
+                           (if-let [[_ zid pools-str] (re-matches #"([^=]+)=(.+)" trimmed)]
+                             (let [ps (keep (fn [tok]
+                                              (let [t (str/trim tok)]
+                                                (when (re-matches #"\d+" t)
+                                                  (let [idx (Long/parseLong t)]
+                                                    (when (< idx limit) t)))))
+                                            (str/split pools-str #","))]
+                               (when (seq ps)
+                                 (str (str/trim zid) "=" (str/join "," ps))))
+                             trimmed))))
+                     (str/split zones-spec #";"))]
+      (if (seq kept)
+        (str/join ";" kept)
+        (str/trim (first (str/split (first (str/split zones-spec #";")) #"=")))))))
+
 (defn build-node-env
   "Construct the complete environment map for `rustfs server` on `node`,
   layering in ascending precedence:
@@ -248,10 +278,14 @@
                    (assoc :RUSTFS_ACCOUNT_ID (:express-account-id test))
                    express-domains
                    (assoc :RUSTFS_SERVER_DOMAINS express-domains))
-        env (-> base-env
-                (apply-env-layer (:workload-db-env test))
-                (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
-                (apply-env-layer (:rustfs-env test)))]
+        pre-cli-env (-> base-env
+                        (apply-env-layer (:workload-db-env test))
+                        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a)))
+        clamped-env (if-let [z (:RUSTFS_ZONES pre-cli-env)]
+                      (assoc pre-cli-env :RUSTFS_ZONES
+                             (clamp-zones-to-active-pools z (active-pool-count test)))
+                      pre-cli-env)
+        env (apply-env-layer clamped-env (:rustfs-env test))]
     (cond-> env
       (not (:RUSTFS_CONSOLE_ADDRESS env))
       (assoc :RUSTFS_CONSOLE_ADDRESS (str "0.0.0.0:" (admin/management-port (:s3-port test 9000)))))))
@@ -450,16 +484,23 @@
 
 (defn expand-cluster-pools!
   "Cold-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
-  (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, restarting Pool 0
-  nodes alongside newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and
-  waiting for S3 readiness across every node."
+  (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, healing any active
+  nemesis iptables drops on `target-nodes`, restarting Pool 0 nodes alongside
+  newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and waiting for S3
+  readiness across every node."
   [test target-pools]
   (when-let [a (:active-pools-atom test)]
     (reset! a (long target-pools)))
   (let [target-nodes (active-cluster-nodes test)]
     (info "Expanding RustFS cluster to" target-pools "pools across nodes" target-nodes)
     (c/on-nodes test target-nodes
-                (fn [t n] (c/su (stop-node! t n))))
+                (fn [t n]
+                  (c/su
+                   (try
+                     (c/exec :bash :-c
+                             "iptables -D INPUT -j JEPSEN_ASYM 2>/dev/null || true; iptables -F JEPSEN_ASYM 2>/dev/null || true; iptables -X JEPSEN_ASYM 2>/dev/null || true; iptables -F 2>/dev/null || true")
+                     (catch Throwable _))
+                   (stop-node! t n))))
     (c/on-nodes test target-nodes
                 (fn [t n] (c/su (start-node! t n))))
     (c/on-nodes test target-nodes

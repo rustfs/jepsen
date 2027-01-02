@@ -91,11 +91,17 @@
 
       :else zone-a)))
 
+(def default-express-sse-master-key
+  "Default 32-byte base64 SSE-S3 master key for disposable Jepsen directory-bucket
+  clusters when KMS is not configured (`--rustfs-env RUSTFS_SSE_S3_MASTER_KEY=...`
+  still takes top precedence via `db/build-node-env`)."
+  "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+
 (defn express-db-env
   "Build the RustFS server environment map exported via `:db-env` by every S3
   Express workload so `setup!` aligns `RUSTFS_ZONE_ID`, `RUSTFS_ZONES`,
-  `RUSTFS_REGION`, `RUSTFS_ACCOUNT_ID`, and `RUSTFS_SERVER_DOMAINS` with CLI
-  options."
+  `RUSTFS_REGION`, `RUSTFS_ACCOUNT_ID`, `RUSTFS_SERVER_DOMAINS`, and
+  `RUSTFS_SSE_S3_MASTER_KEY` with CLI options."
   ([opts] (express-db-env opts {}))
   ([opts {:keys [zones-spec]}]
    (let [zone-id (express-zone-id opts)
@@ -107,7 +113,8 @@
       :RUSTFS_ZONES zones
       :RUSTFS_REGION region
       :RUSTFS_ACCOUNT_ID account-id
-      :RUSTFS_SERVER_DOMAINS domain})))
+      :RUSTFS_SERVER_DOMAINS domain
+      :RUSTFS_SSE_S3_MASTER_KEY default-express-sse-master-key})))
 
 (defn express-bucket-name
   "Resolve or derive a valid `<base>--<zone-id>--x-s3` directory bucket name."
@@ -1250,13 +1257,19 @@
 
 (defn express-user-deny-policy-json
   "Build an explicit Deny IAM canned policy scoped to the real directory bucket
-  ARN (never `000000000000`)."
+  ARN (never `000000000000`), keeping `s3express:*` and `s3:*` in separate
+  single-family statements as required by RustFS's IAM policy validator."
   [bucket-arn region bucket]
   (let [arn (or bucket-arn (ex/express-bucket-arn region ex/default-account-id bucket))
-        wildcard-arn (str "arn:aws:s3express:" (or region ex/default-region) ":*:bucket/" bucket)]
-    (str "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"DenyExpressSession\","
-         "\"Effect\":\"Deny\",\"Action\":[\"s3express:*\",\"s3:*\"],"
-         "\"Resource\":[\"" arn "\",\"" arn "/*\",\"" wildcard-arn "\",\"" wildcard-arn "/*\"]}]}")))
+        wildcard-arn (str "arn:aws:s3express:" (or region ex/default-region) ":*:bucket/" bucket)
+        s3-bucket-arn (str "arn:aws:s3:::" bucket)]
+    (str "{\"Version\":\"2012-10-17\",\"Statement\":["
+         "{\"Sid\":\"DenyExpressSession\","
+         "\"Effect\":\"Deny\",\"Action\":[\"s3express:*\"],"
+         "\"Resource\":[\"" arn "\",\"" wildcard-arn "\"]},"
+         "{\"Sid\":\"DenyExpressObjects\","
+         "\"Effect\":\"Deny\",\"Action\":[\"s3:*\"],"
+         "\"Resource\":[\"" s3-bucket-arn "\",\"" s3-bucket-arn "/*\"]}]}")))
 
 (defn- session-expiry-secret-literals
   [state]
@@ -1451,8 +1464,9 @@
             (when force?
               (ex/force-refresh! (:refresh-provider @state)
                                  (assoc refresh-conn :bucket bucket :zone-id zone-id)))
-            (let [resp (ex/put-object! refresh-conn bucket k (str "refresh-" invoke-ms))
-                  got (ex/get-object! refresh-conn bucket k)
+            (let [eff-k (if (= :recovery phase) (str k "-" node) k)
+                  resp (ex/put-object! refresh-conn bucket eff-k (str "refresh-" invoke-ms))
+                  got (ex/get-object! refresh-conn bucket eff-k)
                   ps (ex/provider-summary (:refresh-provider @state))]
               (assoc op :type :ok
                      :complete-ms (System/currentTimeMillis)
@@ -1482,10 +1496,12 @@
                                 {:write-accepted? true :write-denied? false :write-status (:status r)})
                               (catch Throwable e
                                 (let [cl (ex/classify-error e secrets)]
-                                  {:write-accepted? false
-                                   :write-denied? (contains? #{400 403} (:status cl))
-                                   :write-status (:status cl)
-                                   :write-code (:code cl)})))
+                                  (if (contains? #{400 403} (:status cl))
+                                    {:write-accepted? false
+                                     :write-denied? true
+                                     :write-status (:status cl)
+                                     :write-code (:code cl)}
+                                    (throw e)))))
                   list-res (ex/list-objects-v2! readonly-conn bucket :prefix "jep03-" :max-keys 20)
                   read-res (try
                              (let [g (ex/get-object! readonly-conn bucket k)]
@@ -2647,27 +2663,6 @@
                                           :sh (str (inc start)) rdb/log-file))))))
                    node))))
 
-(defn- attempt-downgrade [test node staged]
-  (let [attempt (try
-                  (let [old (rnem/swap-node-binary! test node :old staged)]
-                    {:old-node-accepted? (true? (:restarted? old))
-                     :old-binary-sha256 (:binary-sha256 old)
-                     :downgrade-refused? false})
-                  (catch Exception e
-                    (let [{:keys [swap-stage binary-sha256 log-start]} (ex-data e)
-                          refused? (and (= :readiness swap-stage) (seq binary-sha256)
-                                        (try (v7-checkpoint-refused? test node log-start)
-                                             (catch Exception _ false)))]
-                      {:old-node-accepted? false :downgrade-refused? (boolean refused?)
-                       :old-binary-sha256 binary-sha256
-                       :refusal-stage (when refused? :incompatible-checkpoint)
-                       :swap-stage swap-stage})))
-        restored (try (rnem/swap-node-binary! test node :new staged)
-                      (catch Exception _ nil))]
-    (assoc attempt :two-binary? true
-                   :restored-new? (and (true? (:swapped? restored)) (true? (:restarted? restored)))
-                   :new-binary-sha256 (:binary-sha256 restored))))
-
 (defn- two-binary-configured?
   [test]
   (boolean (and (string? (:upgrade-from-binary test))
@@ -2686,6 +2681,80 @@
     {:status (:status resp)
      :ok? (and (<= 200 (long (:status resp 0)) 299) (some? caps))
      :capabilities caps}))
+
+(defn- probe-live-express-refusal!
+  "When an `:old` release starts general-purpose S3 `:9000` (for example a
+  pre-Express `rustfs` release predating `crates/s3express`), verify via live
+  HTTP wire responses on `node` that the running binary lacks S3 Express
+  write capability (`directory_write_v1` not true) AND actively refuses an
+  S3 Express `CreateSession` request with an HTTP `>= 400` status. Never
+  infers refusal from transport timeouts, same-SHA binaries, or unconfigured
+  clients."
+  [test {:keys [http endpoint ex-conn dir-bucket zone-id]} old-sha]
+  (let [cand (:candidate-sha256 test)]
+    (when (and http (string? endpoint) (not (str/blank? endpoint))
+               ex-conn (string? dir-bucket)
+               (or (str/blank? cand) (and (seq old-sha) (not= cand old-sha))))
+      (let [cap-res (try (query-node-capabilities! http endpoint test)
+                         (catch Throwable _ nil))
+            cap-status (long (:status cap-res 0))
+            express-cap-absent? (and (pos? cap-status)
+                                     (not (true? (get-in cap-res [:capabilities :directory-write-v1]))))
+            sess-probe (when express-cap-absent?
+                         (try
+                           (ex/create-session! (assoc ex-conn
+                                                      :bucket dir-bucket
+                                                      :zone-id zone-id
+                                                      :session-mode :read-write))
+                           {:accepted? true}
+                           (catch clojure.lang.ExceptionInfo e
+                             (let [{:keys [status code]} (ex-data e)]
+                               (if (and (number? status) (>= (long status) 400))
+                                 {:accepted? false :refused-http? true :status (long status) :code code}
+                                 {:accepted? false :refused-http? false})))
+                           (catch Throwable _
+                             {:accepted? false :refused-http? false})))]
+        (when (and express-cap-absent? (true? (:refused-http? sess-probe)))
+          {:refused? true
+           :refusal-stage :express-capability-refused
+           :capabilities-status cap-status
+           :create-session-status (:status sess-probe)
+           :create-session-code (:code sess-probe)})))))
+
+(defn- attempt-downgrade
+  ([test node staged]
+   (attempt-downgrade test node staged nil))
+  ([test node staged probe-ctx]
+   (let [attempt (try
+                   (let [old (rnem/swap-node-binary! test node :old staged)
+                         old-sha (:binary-sha256 old)
+                         wire-refusal (when (:restarted? old)
+                                        (probe-live-express-refusal! test probe-ctx old-sha))]
+                     (if (:refused? wire-refusal)
+                       {:old-node-accepted? false
+                        :old-binary-sha256 old-sha
+                        :downgrade-refused? true
+                        :refusal-stage (:refusal-stage wire-refusal)
+                        :capabilities-status (:capabilities-status wire-refusal)
+                        :create-session-status (:create-session-status wire-refusal)
+                        :create-session-code (:create-session-code wire-refusal)}
+                       {:old-node-accepted? (true? (:restarted? old))
+                        :old-binary-sha256 old-sha
+                        :downgrade-refused? false}))
+                   (catch Exception e
+                     (let [{:keys [swap-stage binary-sha256 log-start]} (ex-data e)
+                           refused? (and (= :readiness swap-stage) (seq binary-sha256)
+                                         (try (v7-checkpoint-refused? test node log-start)
+                                              (catch Exception _ false)))]
+                       {:old-node-accepted? false :downgrade-refused? (boolean refused?)
+                        :old-binary-sha256 binary-sha256
+                        :refusal-stage (when refused? :incompatible-checkpoint)
+                        :swap-stage swap-stage})))
+         restored (try (rnem/swap-node-binary! test node :new staged)
+                       (catch Exception _ nil))]
+     (assoc attempt :two-binary? true
+                    :restored-new? (and (true? (:swapped? restored)) (true? (:restarted? restored)))
+                    :new-binary-sha256 (:binary-sha256 restored)))))
 
 (defrecord ExpressRollingClient [gp-conn ex-conn http gp-bucket dir-bucket zone-id node endpoint state]
   client/Client
@@ -2920,7 +2989,10 @@
                                  :downgrade-refused? false
                                  :old-node-accepted? false
                                  :reason :upgrade-from-binary-not-configured))
-            (let [result (attempt-downgrade test node (:staged-nodes @state))]
+            (let [result (attempt-downgrade test node (:staged-nodes @state)
+                                            {:http http :endpoint endpoint
+                                             :ex-conn ex-conn :dir-bucket dir-bucket
+                                             :zone-id zone-id})]
               (assoc op :type (cond (not (:restored-new? result)) :fail
                                     (:old-node-accepted? result) :ok
                                     (:downgrade-refused? result) :fail
@@ -3212,8 +3284,11 @@
                                (= :fail (:type dg)) (nodes (:node dv))
                                (true? (:two-binary? dv)) (true? (:downgrade-refused? dv))
                                (false? (:old-node-accepted? dv)) (true? (:restored-new? dv))
-                               (= :incompatible-checkpoint (:refusal-stage dv))
-                               (= :readiness (:swap-stage dv))
+                               (or (and (= :incompatible-checkpoint (:refusal-stage dv))
+                                        (= :readiness (:swap-stage dv)))
+                                   (and (= :express-capability-refused (:refusal-stage dv))
+                                        (number? (:create-session-status dv))
+                                        (>= (long (:create-session-status dv)) 400)))
                                (= old-sha (:old-binary-sha256 dv))
                                (= candidate (:new-binary-sha256 dv))
                                (every? covers? [ok-final-gp ok-final-dir ok-final-nodes])

@@ -1134,9 +1134,13 @@
         (is (= "express.local" (:RUSTFS_SERVER_DOMAINS node-env)))
         (if (= :express-zone w)
           (do
-            (is (= "usw2-az3=0,1" (:RUSTFS_ZONES node-env)))
+            (is (= "usw2-az3=0,1" (:RUSTFS_ZONES wl-env)))
+            (is (= "usw2-az3=0" (:RUSTFS_ZONES node-env)))
             (is (= 1 @(:active-pools-atom t)))
-            (is (>= (:pools t) 2)))
+            (is (>= (:pools t) 2))
+            (reset! (:active-pools-atom t) 2)
+            (is (= "usw2-az3=0,1"
+                   (:RUSTFS_ZONES (rdb/build-node-env t "n1" "http://n{1...8}:9000/data{1...4}" false)))))
           (is (= "usw2-az3" (:RUSTFS_ZONES node-env)))))))
 
   (testing "express-zone 3-pool RUSTFS_ZONES maps A1/A2 to zone-a and B1 to zone-b, and --rustfs-env retains top precedence"
@@ -1601,3 +1605,73 @@
                 [s3 "GET" "/rustfs/admin/v4/runtime/capabilities"]
                 [s3 "PUT" "/rustfs/admin/v3/add-user?accessKey=u1"]]
                @calls))))))
+
+(deftest express-deny-policy-and-pre-express-downgrade-probe-test
+  (testing "express-user-deny-policy-json separates s3express:* and s3:* into single-family statements"
+    (let [raw (exw/express-user-deny-policy-json
+               "arn:aws:s3express:us-east-1:123456789012:bucket/jepsen--use1-az4--x-s3"
+               "us-east-1"
+               "jepsen--use1-az4--x-s3")]
+      (is (str/includes? raw "\"Sid\":\"DenyExpressSession\""))
+      (is (str/includes? raw "\"Sid\":\"DenyExpressObjects\""))
+      (is (not (str/includes? raw "[\"s3express:*\",\"s3:*\"]")))))
+  (testing "post-activation-downgrade detects live pre-Express HTTP refusal and rejects same-SHA or accepting binaries"
+    (let [old-sha "6130025d04d79bc59c5aba8a574c27fea4338b5a473ea8ab260722e57c55a248"
+          new-sha "24e28e02228f792c9b04fcd62484ad7d01cde6fef45dacc45b705f631476dd37"
+          mode (atom :pre-express)]
+      (with-express-server
+        (fn [exchange {:keys [method path query]} _]
+          (cond
+            (= "/rustfs/admin/v4/runtime/capabilities" path)
+            (if (= :pre-express @mode)
+              (send-xml! exchange 200 "{}" {"Content-Type" "application/json"})
+              (send-xml! exchange 200 "{\"s3_express\":{\"directory_read_v1\":true,\"directory_write_v1\":true}}" {"Content-Type" "application/json"}))
+
+            (and (= "GET" method) (= "/" path) (= "session=" query))
+            (if (= :pre-express @mode)
+              (send-xml! exchange 403 "<Error><Code>AccessDenied</Code></Error>")
+              (send-xml! exchange 200 (str "<CreateSessionResult><Credentials><AccessKeyId>AK</AccessKeyId><SecretAccessKey>SK</SecretAccessKey><SessionToken>TK</SessionToken><Expiration>" (.plusSeconds (Instant/now) 300) "</Expiration></Credentials></CreateSessionResult>")))
+
+            :else
+            (send-xml! exchange 404 "<Error><Code>NoSuchKey</Code></Error>")))
+        (fn [endpoint _]
+          (let [port (.getPort (java.net.URI/create endpoint))
+                base-test {:nodes ["127.0.0.1"] :s3-port port
+                           :access-key "rustfsadmin" :secret-key "rustfsadmin"
+                           :express-zone-id "use1-az4" :express-region "us-east-1" :express-domain "amazonaws.com"
+                           :bucket "jepsen" :request-timeout-ms 2000
+                           :upgrade-from-binary "/tmp/old" :local-binary "/tmp/new"
+                           :candidate-sha256 new-sha}
+                w (exw/express-rolling-workload base-test)
+                cl (client/open! (:client w) base-test "127.0.0.1")]
+            (try
+              ;; 1. Distinct pre-Express binary without s3_express capability that refuses CreateSession -> downgrade refused
+              (with-redefs [rnem/swap-node-binary!
+                            (fn [_ _ target _]
+                              {:swapped? true :restarted? true
+                               :binary-sha256 (if (= :old target) old-sha new-sha)})]
+                (let [dg (client/invoke! cl base-test {:type :invoke :f :post-activation-downgrade})]
+                  (is (= :fail (:type dg)))
+                  (is (true? (get-in dg [:value :downgrade-refused?])))
+                  (is (false? (get-in dg [:value :old-node-accepted?])))
+                  (is (= :express-capability-refused (get-in dg [:value :refusal-stage])))))
+              ;; 2. Negative control: same SHA as candidate -> never counted as downgrade refusal
+              (with-redefs [rnem/swap-node-binary!
+                            (fn [_ _ _ _]
+                              {:swapped? true :restarted? true :binary-sha256 new-sha})]
+                (let [dg (client/invoke! cl base-test {:type :invoke :f :post-activation-downgrade})]
+                  (is (= :ok (:type dg)))
+                  (is (false? (get-in dg [:value :downgrade-refused?])))
+                  (is (true? (get-in dg [:value :old-node-accepted?])))))
+              ;; 3. Negative control: binary advertising directory_write_v1 -> accepted (and fails checker)
+              (reset! mode :accepting)
+              (with-redefs [rnem/swap-node-binary!
+                            (fn [_ _ target _]
+                              {:swapped? true :restarted? true
+                               :binary-sha256 (if (= :old target) old-sha new-sha)})]
+                (let [dg (client/invoke! cl base-test {:type :invoke :f :post-activation-downgrade})]
+                  (is (= :ok (:type dg)))
+                  (is (false? (get-in dg [:value :downgrade-refused?])))
+                  (is (true? (get-in dg [:value :old-node-accepted?])))))
+              (finally
+                (client/close! cl base-test)))))))))

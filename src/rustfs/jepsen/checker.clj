@@ -119,15 +119,37 @@
                  :keys results}
           (seq corrupt) (assoc :corrupt-payloads corrupt))))))
 
+(def ^:private negative-control-fs
+  "Workload operations whose contract is deterministic refusal (`:ok-count == 0`
+  and `:fail-count > 0`), so `jepsen.checker/stats` must not downgrade the run
+  for having zero `:ok` completions on them."
+  #{:rename-mismatch
+    :post-activation-downgrade
+    :foreign-zone-op
+    :zone-final-foreign-probe})
+
 (defn operation-stats-checker
-  "Report missing successful operations as inconclusive coverage."
+  "Report missing successful operations as inconclusive coverage, while treating
+  dedicated negative-control operations as valid when every definitive outcome
+  failed (`:ok-count == 0` and `:fail-count > 0`)."
   []
   (let [stats (checker/stats)]
     (reify checker/Checker
       (check [_ test history opts]
-        (let [result (checker/check stats test history opts)]
-          (cond-> result
-            (false? (:valid? result)) (assoc :valid? :unknown :cause :missing-successful-operations)))))))
+        (let [result (checker/check stats test history opts)
+              by-f (into (empty (:by-f result))
+                         (map (fn [[f m]]
+                                (if (contains? negative-control-fs f)
+                                  [f (assoc m :valid? (and (zero? (long (:ok-count m 0)))
+                                                           (pos? (long (:fail-count m 0)))))]
+                                  [f m]))
+                              (:by-f result)))
+              all-f-valid? (and (pos? (long (:ok-count result 0)))
+                                (seq by-f)
+                                (every? #(true? (:valid? %)) (vals by-f)))
+              adjusted (assoc result :by-f by-f :valid? (if all-f-valid? true (:valid? result)))]
+          (cond-> adjusted
+            (false? (:valid? adjusted)) (assoc :valid? :unknown :cause :missing-successful-operations)))))))
 
 (defn register-conditional-coverage-checker
   "Require successful If-None-Match and If-Match writes and an S3 conflict."
