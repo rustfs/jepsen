@@ -124,6 +124,7 @@
   and `:fail-count > 0`), so `jepsen.checker/stats` must not downgrade the run
   for having zero `:ok` completions on them."
   #{:rename-mismatch
+    :pre-activation-dir-probe
     :post-activation-downgrade
     :foreign-zone-op
     :zone-final-foreign-probe})

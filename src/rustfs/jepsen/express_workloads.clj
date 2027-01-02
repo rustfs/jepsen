@@ -834,6 +834,7 @@
                      (gen/each-node (gen/once {:type :invoke :f :express-final-head :value {:key k}}))))]
     {:client (ExpressAppendClient. nil bucket zone-id nil known-offsets)
      :db-env (express-db-env opts)
+     :warmup-generator (gen/time-limit 4 (gen/mix [append-gen append-gen get-gen head-gen]))
      :generator (gen/mix [append-gen append-gen append-gen get-gen head-gen])
      :final-generator (apply gen/phases final-gen)
      :checker (express-append-checker)}))
@@ -1534,7 +1535,7 @@
                         :revoke-start-ms invoke-ms
                         :node node}
               live-cluster? (boolean (seq (:nodes test)))
-              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 65000 0))
+              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 180000 0))
               candidate-eps (vec (distinct (cons endpoint
                                                  (map #(topo/endpoint-url % (:s3-port test 9000))
                                                       (:nodes test)))))]
@@ -1603,7 +1604,7 @@
 
         :restore-policy
         (let [live-cluster? (boolean (seq (:nodes test)))
-              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 65000 0))
+              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 180000 0))
               candidate-eps (vec (distinct (cons endpoint
                                                  (map #(topo/endpoint-url % (:s3-port test 9000))
                                                       (:nodes test)))))]
@@ -1700,14 +1701,17 @@
           require-ttl-expiry? true
           require-revocation? true}}]
    (reify checker/Checker
-     (check [_ _test history _opts]
+     (check [_ test history _opts]
        (let [hist (ensure-history history)
              leak-errs (secret-leak-errors hist)
              issues (paired-ops-by-f hist #{:issue-session})
              revokes (paired-ops-by-f hist #{:revoke-policy})
+             restores (paired-ops-by-f hist #{:restore-policy})
              stales (paired-ops-by-f hist #{:stale-op})
              refreshes (paired-ops-by-f hist #{:refresh-op})
              readonlys (paired-ops-by-f hist #{:readonly-op})
+             expected-nodes (when (seq (:nodes test))
+                              (set (map topo/node-name (:nodes test))))
 
              ;; 0. Reject root principal bypass
              root-bypass-errs
@@ -1898,21 +1902,56 @@
                                     (- (long (apply max all-timestamps)) (long (apply min all-timestamps)))
                                     0)
 
-             ;; 8. Recovery availability — FAIL CLOSED if ANY recovery probe fails or is indeterminate!
+             ;; 8. Restoration boundary & exact configured-node recovery availability —
+             ;;    FAIL CLOSED if restoration or ANY recovery probe fails/is indeterminate,
+             ;;    and return :unknown (inconclusive) if expected nodes, restoration boundary,
+             ;;    or 1-to-1 per-node recovery coverage is missing or duplicated!
+             ok-restores (filterv #(and (= :ok (:type %))
+                                        (not= false (get-in % [:value :restored?])))
+                                  restores)
+             bad-restores (filterv #(or (not= :ok (:type %))
+                                        (false? (get-in % [:value :restored?])))
+                                   restores)
+             restore-errs (when (seq bad-restores)
+                            [{:type :restore-policy-failed
+                              :failed-restore-ops (count bad-restores)
+                              :samples (mapv #(select-keys % [:index :complete-idx :type :status :node])
+                                             (take 5 bad-restores))}])
+             restore-idx (when (seq ok-restores)
+                           (apply max (map :complete-idx ok-restores)))
+             max-revoke-idx (when (seq ok-revokes)
+                              (apply max (map :complete-idx ok-revokes)))
+
              recovery-ops (filterv #(or (= :recovery (get-in % [:value :phase]))
                                         (and (seq ok-revokes)
-                                             (> (:start %) (apply max (map :complete-idx ok-revokes)))
+                                             (> (:start %) max-revoke-idx)
                                              (= :recovery (get-in % [:value :phase] :recovery))))
                                    refreshes)
              ok-recovery (filterv #(= :ok (:type %)) recovery-ops)
              bad-recovery (filterv #(not= :ok (:type %)) recovery-ops)
+             recovery-nodes (vec (keep #(some-> (or (get-in % [:value :node]) (:node %)) topo/node-name)
+                                       ok-recovery))
              recovery-errs (when (seq bad-recovery)
                              [{:type :recovery-availability-failed
                                :failed-recovery-ops (count bad-recovery)
                                :samples (mapv #(select-keys % [:index :complete-idx :type :error :node])
                                               (take 5 bad-recovery))}])
+             restoration-boundary-ok?
+             (if require-revocation?
+               (and (= 1 (count ok-restores))
+                    (some? restore-idx)
+                    (some? max-revoke-idx)
+                    (> restore-idx max-revoke-idx)
+                    (every? #(< restore-idx (:start %)) ok-recovery))
+               (or (empty? ok-restores)
+                   (every? #(< restore-idx (:start %)) ok-recovery)))
+             exact-node-recovery?
+             (and (seq expected-nodes)
+                  (= (count expected-nodes) (count ok-recovery))
+                  (= (count expected-nodes) (count recovery-nodes))
+                  (= expected-nodes (set recovery-nodes)))
 
-             any-activity? (boolean (or (seq issues) (seq revokes) (seq stales) (seq refreshes)))
+             any-activity? (boolean (or (seq issues) (seq revokes) (seq restores) (seq stales) (seq refreshes)))
              separate-proof-errs
              (cond-> []
                (and any-activity? require-revocation? (zero? @post-rev-rejections))
@@ -1934,9 +1973,10 @@
                       :observed-ms observed-duration-ms}))
 
              errors (vec (concat leak-errs root-bypass-errs issue-errs stale-errs
-                                 readonly-errs recovery-errs separate-proof-errs))
+                                 readonly-errs restore-errs recovery-errs separate-proof-errs))
              has-coverage? (and (pos? (count ok-issues))
-                                (pos? (count ok-recovery))
+                                restoration-boundary-ok?
+                                exact-node-recovery?
                                 (or (not require-revocation?) (pos? @post-rev-rejections))
                                 (or (not require-ttl-expiry?) (pos? @post-ttl-rejections))
                                 (>= observed-renewals (long min-renewals)))]
@@ -1946,11 +1986,13 @@
                     :else true)
           :sessions-issued (count ok-issues)
           :revocations-confirmed (count ok-revokes)
+          :restorations-confirmed (count ok-restores)
           :post-revocation-stale-rejections @post-rev-rejections
           :post-ttl-stale-rejections @post-ttl-rejections
           :auto-refresh-renewals observed-renewals
           :observed-duration-ms observed-duration-ms
           :ok-recovery-ops (count ok-recovery)
+          :recovery-nodes (vec (sort (set recovery-nodes)))
           :errors errors})))))
 
 (defn express-session-expiry-workload
@@ -2916,7 +2958,10 @@
                                 :parent-etag parent-etag :lineage lineage})
                   sha (s3/sha256-hex body)
                   base-val {:key key :seq next-seq :parent-seq cur-seq :parent-etag parent-etag
-                            :lineage lineage :sha256 sha}]
+                            :lineage lineage :sha256 sha
+                            :cluster-phase (cond (:activated? @state) :activated
+                                                 (:mixed-active? @state) :mixed
+                                                 :else :pre-mixed)}]
               (try
                 (let [resp (if (= :absent (:state obs))
                              (s3/put-object! gp-conn gp-bucket key body :if-none-match "*")
@@ -2929,19 +2974,127 @@
                          :complete-ns (System/nanoTime)))))))
 
         (:gp-cas-read :rolling-final-gp-read)
-        (let [key (get-in op [:value :key] rolling-gp-key)]
+        (let [key (get-in op [:value :key] rolling-gp-key)
+              cphase (cond (:activated? @state) :activated
+                           (:mixed-active? @state) :mixed
+                           :else :pre-mixed)]
           (try
             (let [{:keys [body etag sha256]} (s3/get-object! gp-conn gp-bucket key)
                   parsed (s3/parse-strict-edn body)]
               (if (and (:ok? parsed) (map? (:value parsed)))
                 (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value (assoc (:value parsed) :found? true :etag etag :sha256 sha256 :node node))
+                       :value (assoc (:value parsed) :found? true :etag etag :sha256 sha256
+                                     :node node :cluster-phase cphase))
                 (assoc op :type :ok :complete-ns (System/nanoTime)
-                       :value (assoc parsed :key key :sha256 sha256 :node node))))
+                       :value (assoc parsed :key key :sha256 sha256 :node node :cluster-phase cphase))))
             (catch Throwable e
               (if (= :not-found (:class (s3/classify-exception e)))
-                (assoc op :type :ok :complete-ns (System/nanoTime) :value {:key key :found? false :node node})
+                (assoc op :type :ok :complete-ns (System/nanoTime)
+                       :value {:key key :found? false :node node :cluster-phase cphase})
                 (assoc (handle-express-read-err op e) :complete-ns (System/nanoTime))))))
+
+        :enter-mixed-version
+        (if-not (two-binary-configured? test)
+          (assoc op :type :fail :complete-ns (System/nanoTime)
+                 :code "MissingUpgradeFromBinary"
+                 :value {:node node :two-binary? false :mixed-active? false
+                         :reason :upgrade-from-binary-not-configured})
+          (let [staged (:staged-nodes @state)
+                all-nodes (vec (or (seq (:nodes test)) [node]))
+                old-target (topo/node-name (first all-nodes))]
+            (try
+              (let [old-swap (rnem/swap-node-binary! test old-target :old staged)
+                    old-sha (:binary-sha256 old-swap)
+                    cand-sha (:candidate-sha256 test)
+                    node-binaries
+                    (into {}
+                          (for [n all-nodes
+                                :let [nm (topo/node-name n)
+                                      qsha (try (query-binary-sha test nm) (catch Throwable _ nil))]]
+                            [nm (or qsha (when (= nm old-target) old-sha))]))
+                    node-caps
+                    (into {}
+                          (for [n all-nodes
+                                :let [nm (topo/node-name n)
+                                      ep (topo/endpoint-url n (:s3-port test 9000))
+                                      cr (try (query-node-capabilities! http ep test)
+                                              (catch Throwable _ nil))]]
+                            [nm (select-keys (:capabilities cr)
+                                             [:directory-read-v1 :directory-write-v1])]))
+                    ok? (and (true? (:swapped? old-swap))
+                             (true? (:restarted? old-swap))
+                             (string? old-sha)
+                             (re-matches #"[0-9a-f]{64}" old-sha)
+                             (or (str/blank? cand-sha) (not= cand-sha old-sha)))]
+                (if ok?
+                  (do
+                    (swap! state assoc
+                           :mixed-active? true
+                           :mixed-old-node old-target
+                           :old-binary-sha256 old-sha)
+                    (assoc op :type :ok :complete-ns (System/nanoTime)
+                           :value {:node node
+                                   :old-node old-target
+                                   :two-binary? true
+                                   :mixed-active? true
+                                   :old-binary-sha256 old-sha
+                                   :candidate-sha256 cand-sha
+                                   :node-binaries node-binaries
+                                   :node-capabilities node-caps}))
+                  (do
+                    (try (rnem/swap-node-binary! test old-target :new staged) (catch Throwable _ nil))
+                    (assoc op :type :fail :complete-ns (System/nanoTime)
+                           :code "MixedVersionEntryFailed"
+                           :value {:node node :old-node old-target :two-binary? true
+                                   :mixed-active? false :old-binary-sha256 old-sha
+                                   :node-binaries node-binaries}))))
+              (catch Throwable e
+                (try (rnem/swap-node-binary! test old-target :new staged) (catch Throwable _ nil))
+                (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))))
+
+        :pre-activation-dir-probe
+        (let [target-old (or (:mixed-old-node @state) node)
+              target-ep (topo/endpoint-url target-old (:s3-port test 9000))
+              cphase (if (:mixed-active? @state) :mixed :pre-mixed)
+              old-bsha (or (try (query-binary-sha test target-old) (catch Throwable _ nil))
+                           (:old-binary-sha256 @state))
+              cap-res (try (query-node-capabilities! http target-ep test)
+                           (catch Throwable _ nil))
+              probe-conn (make-node-express-client test target-old :bucket dir-bucket :zone-id zone-id)]
+          (try
+            (try
+              (ex/create-session! (assoc probe-conn
+                                         :bucket dir-bucket
+                                         :zone-id zone-id
+                                         :session-mode :read-write))
+              (assoc op :type :ok :complete-ns (System/nanoTime)
+                     :value {:node target-old
+                             :target-binary-sha256 old-bsha
+                             :cluster-phase cphase
+                             :accepted? true
+                             :refused-http? false
+                             :capabilities-status (:status cap-res)
+                             :directory-write-v1 (get-in cap-res [:capabilities :directory-write-v1])})
+              (catch clojure.lang.ExceptionInfo e
+                (let [{:keys [status code]} (ex-data e)]
+                  (if (and (number? status) (>= (long status) 400))
+                    (assoc op :type :fail :complete-ns (System/nanoTime)
+                           :status (long status)
+                           :code (or code "PreActivationRefused")
+                           :value {:node target-old
+                                   :target-binary-sha256 old-bsha
+                                   :cluster-phase cphase
+                                   :accepted? false
+                                   :refused-http? true
+                                   :status (long status)
+                                   :code (or code "PreActivationRefused")
+                                   :capabilities-status (:status cap-res)
+                                   :directory-write-v1 (get-in cap-res [:capabilities :directory-write-v1])})
+                    (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime)))))
+              (catch Throwable e
+                (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))
+            (finally
+              (ex/close-client! probe-conn))))
 
         :pre-activation-rollback
         (if-not (two-binary-configured? test)
@@ -2951,10 +3104,15 @@
                  :value {:node node :two-binary? false :rolled-back? false
                          :gp-intact? false :reason :upgrade-from-binary-not-configured})
           (let [staged (:staged-nodes @state)
+                mixed-old (:mixed-old-node @state)
+                all-nodes (mapv topo/node-name (or (seq (:nodes test)) [node]))
+                rb-target (or (when (and (:mixed-active? @state) (> (count all-nodes) 1))
+                                (first (remove #(= mixed-old %) all-nodes)))
+                              node)
                 gp-key (or (first (:gp-keys @state)) rolling-gp-key)]
             (try
               (let [before (:sha256 (s3/get-object! gp-conn gp-bucket gp-key))
-                    old-swap (rnem/swap-node-binary! test node :old staged)
+                    old-swap (rnem/swap-node-binary! test rb-target :old staged)
                     gp-read (try
                               (let [r (s3/get-object! gp-conn gp-bucket gp-key)
                                     parsed (s3/parse-strict-edn (:body r))]
@@ -2963,22 +3121,34 @@
                                  :seq (get-in parsed [:value :seq])
                                  :sha256 (:sha256 r)})
                               (catch Throwable _ {:intact? false}))
-                    old-caps (try (:capabilities (query-node-capabilities! http endpoint test))
+                    old-caps (try (:capabilities (query-node-capabilities!
+                                                  http
+                                                  (topo/endpoint-url rb-target (:s3-port test 9000))
+                                                  test))
                                   (catch Throwable _ nil))]
-                (let [new-swap (rnem/swap-node-binary! test node :new staged)
+                (let [new-swap (rnem/swap-node-binary! test rb-target :new staged)
+                      mixed-restore (if (and mixed-old (not= mixed-old rb-target))
+                                      (rnem/swap-node-binary! test mixed-old :new staged)
+                                      new-swap)
+                      _ (swap! state assoc :mixed-active? false :mixed-old-node nil)
                       ok? (and (:swapped? old-swap) (:restarted? old-swap)
                                (:intact? gp-read)
-                               (:swapped? new-swap) (:restarted? new-swap))]
+                               (:swapped? new-swap) (:restarted? new-swap)
+                               (:swapped? mixed-restore) (:restarted? mixed-restore))]
                   (assoc op :type (if ok? :ok :fail) :complete-ns (System/nanoTime)
-                         :value {:node node :two-binary? true
+                         :value {:node rb-target :two-binary? true
                                  :rolled-back? (boolean (and (:swapped? old-swap) (:restarted? old-swap)))
-                                 :restored-new? (boolean (and (:swapped? new-swap) (:restarted? new-swap)))
+                                 :restored-new? (boolean (and (:swapped? new-swap) (:restarted? new-swap)
+                                                              (:swapped? mixed-restore) (:restarted? mixed-restore)))
                                  :gp-intact? (:intact? gp-read)
                                  :old-binary-sha256 (:binary-sha256 old-swap)
                                  :new-binary-sha256 (:binary-sha256 new-swap)
                                  :old-capabilities old-caps})))
               (catch Throwable e
-                (try (rnem/swap-node-binary! test node :new staged) (catch Throwable _ nil))
+                (try (rnem/swap-node-binary! test rb-target :new staged) (catch Throwable _ nil))
+                (when (and mixed-old (not= mixed-old rb-target))
+                  (try (rnem/swap-node-binary! test mixed-old :new staged) (catch Throwable _ nil)))
+                (swap! state assoc :mixed-active? false :mixed-old-node nil)
                 (assoc (handle-express-write-err op e) :complete-ns (System/nanoTime))))))
 
         :activate-express-capability
@@ -3156,7 +3326,10 @@
             leak-errs (secret-leak-errors hist)
             activations (filterv #(and (= :ok (:type %)) (= :activate-express-capability (:f %))) hist)
             act-idx (when (seq activations) (apply min (map :index activations)))
+            mixed-enters (paired-ops-by-f hist #{:enter-mixed-version})
+            pre-dir-probes (paired-ops-by-f hist #{:pre-activation-dir-probe})
             gp-commits (paired-ops-by-f hist #{:gp-cas-commit})
+            non-final-gp-reads (paired-ops-by-f hist #{:gp-cas-read})
             gp-reads (paired-ops-by-f hist #{:gp-cas-read :rolling-final-gp-read})
             dir-writes (paired-ops-by-f hist #{:dir-write :dir-put :dir-append})
             rollbacks (paired-ops-by-f hist #{:pre-activation-rollback})
@@ -3192,14 +3365,33 @@
                                (or (= 500 st) (= "InternalError" cd))))]
               {:type :mixed-version-http-500 :f (:f op) :index (:index op) :error (:error op)})
 
-            ;; 2. Premature new-format commits before activation
+            ;; 2. Premature new-format commits or CreateSession acceptance before activation
             ok-dir-writes (filterv #(= :ok (:type %)) dir-writes)
             premature-dir-errs
-            (for [dw ok-dir-writes
-                  :when (or (= :mixed (get-in dw [:value :cluster-phase]))
-                            (and act-idx (< (:complete-idx dw) act-idx)))]
-              {:type :premature-new-format-commit-before-activation
-               :key (get-in dw [:value :key]) :index (:complete-idx dw) :activation-index act-idx})
+            (concat
+             (for [dw ok-dir-writes
+                   :when (or (= :mixed (get-in dw [:value :cluster-phase]))
+                             (and act-idx (< (:complete-idx dw) act-idx)))]
+               {:type :premature-new-format-commit-before-activation
+                :key (get-in dw [:value :key]) :index (:complete-idx dw) :activation-index act-idx})
+             (for [dp pre-dir-probes
+                   :let [v (:value dp)]
+                   :when (or (= :ok (:type dp)) (true? (:accepted? v)))]
+               {:type :premature-new-format-commit-before-activation
+                :f :pre-activation-dir-probe :node (:node v) :index (:complete-idx dp) :activation-index act-idx}))
+
+            ;; 2b. Mixed-version interval entry errors
+            mixed-enter-errs
+            (for [me mixed-enters
+                  :let [v (:value me)]
+                  :when (or (not= :ok (:type me))
+                            (not (true? (:two-binary? v)))
+                            (not (true? (:mixed-active? v)))
+                            (= :upgrade-from-binary-not-configured (:reason v)))]
+              {:type (if (= :upgrade-from-binary-not-configured (:reason v))
+                       :missing-upgrade-from-binary
+                       :mixed-version-entry-failed)
+               :index (:complete-idx me) :value v})
 
             ;; 3. Pre-activation rollback safety (fails closed if binary swap missing or rollback failed)
             rollback-errs
@@ -3354,12 +3546,57 @@
                {:type :rolling-candidate-restore-failed :node (get-in dg [:value :node])}))
 
             errors (vec (concat leak-errs final-probe-errs http-500-errs premature-dir-errs
-                                rollback-errs downgrade-errs corrupt-errs gp-cas-errs
+                                mixed-enter-errs rollback-errs downgrade-errs corrupt-errs gp-cas-errs
                                 gp-read-errs dir-fence-errs final-durability-errs final-div-errs))
+            me (first mixed-enters)
+            mv (:value me)
+            rb (first rollbacks)
             dg (first downgrades)
             dv (:value dg)
+            mixed-start-idx (:complete-idx me)
+            mixed-end-idx (:start rb)
+            nb (:node-binaries mv)
+            nb-vals (when (map? nb) (set (vals nb)))
+            mixed-interval-valid?
+            (boolean
+             (and (= 1 (count mixed-enters))
+                  (= :ok (:type me))
+                  (some? mixed-start-idx) (some? mixed-end-idx)
+                  (< mixed-start-idx mixed-end-idx)
+                  (some? act-idx) (< (:complete-idx rb) act-idx)
+                  (string? old-sha) (re-matches #"[0-9a-f]{64}" old-sha)
+                  (not= candidate old-sha)
+                  (= old-sha (:old-binary-sha256 mv))
+                  (map? nb)
+                  (= nodes (set (keys nb)))
+                  (every? #{old-sha candidate} nb-vals)
+                  (contains? nb-vals old-sha)
+                  (contains? nb-vals candidate)))
+            in-mixed-window?
+            (fn [op]
+              (and mixed-interval-valid?
+                   (<= mixed-start-idx (:start op))
+                   (<= (:complete-idx op) mixed-end-idx)))
+            mixed-gp-commits (filterv in-mixed-window? ok-gp-commits)
+            mixed-gp-reads (filterv #(and (= :ok (:type %)) (in-mixed-window? %)) non-final-gp-reads)
+            mixed-dir-refusals
+            (filterv (fn [op]
+                       (let [v (:value op)
+                             st (:status v)]
+                         (and (in-mixed-window? op)
+                              (= :fail (:type op))
+                              (true? (:refused-http? v))
+                              (false? (:accepted? v))
+                              (number? st) (>= (long st) 400) (not= 500 (long st))
+                              (nodes (:node v))
+                              (= old-sha (:target-binary-sha256 v)))))
+                     pre-dir-probes)
             has-coverage? (and (>= (count nodes) 2) pinned?
-                               (= 1 (count activations) (count rollbacks) (count downgrades))
+                               (= 1 (count mixed-enters) (count activations) (count rollbacks) (count downgrades))
+                               mixed-interval-valid?
+                               (seq mixed-gp-commits)
+                               (seq mixed-gp-reads)
+                               (seq mixed-dir-refusals)
                                (every? true? ((juxt :activated? :all-nodes-upgraded?
                                                     :directory-read-v1 :directory-write-v1) activation))
                                (= nodes (set (:verified-nodes activation)))
@@ -3385,6 +3622,11 @@
                    (seq errors) false
                    (not has-coverage?) :unknown
                    :else true)
+         :mixed-interval-witnessed? mixed-interval-valid?
+         :mixed-node-binaries (when (map? nb) nb)
+         :mixed-gp-commits (count mixed-gp-commits)
+         :mixed-gp-reads (count mixed-gp-reads)
+         :pre-activation-dir-refusals (count mixed-dir-refusals)
          :ok-gp-commits (count ok-gp-commits)
          :ok-dir-writes (count ok-dir-writes)
          :downgrade-probes (count downgrades)
@@ -3395,14 +3637,16 @@
 
 (defn express-rolling-workload
   "JEP-05 (`:express-rolling`): rolling upgrade mixing general-purpose CAS and
-  offset-fenced directory bucket writes, real `GET /rustfs/admin/v4/runtime/capabilities`
-  gating, real `rnem/swap-node-binary!` pre-activation rollback & post-activation
-  downgrade refusal, and honest single-request per-key post-recovery verification."
+  offset-fenced directory bucket writes, witnessed pre-activation mixed-version
+  interval (per-node binary digests, live GP CAS traffic, and pre-activation
+  directory contract refusal), real `rnem/swap-node-binary!` rollback &
+  post-activation downgrade refusal, and honest single-request post-recovery reads."
   [opts]
   (let [zone-id (express-zone-id opts)
         gp-bucket (str (:bucket opts "jepsen") "-gp")
         dir-bucket (express-bucket-name opts zone-id)
-        state (atom {:activated? false :gp-keys #{rolling-gp-key} :dir-keys #{rolling-dir-key}
+        state (atom {:activated? false :mixed-active? false :mixed-old-node nil
+                     :gp-keys #{rolling-gp-key} :dir-keys #{rolling-dir-key}
                      :dir-live {} :dir-chunk-seq 0 :staged-nodes (atom #{})})
         gp-commit-gen (fn [_ _] {:type :invoke :f :gp-cas-commit :value {:key rolling-gp-key}})
         gp-read-gen (fn [_ _] {:type :invoke :f :gp-cas-read :value {:key rolling-gp-key}})
@@ -3413,8 +3657,12 @@
                         (gen/each-node (gen/once {:type :invoke :f :record-node-versions :value {:phase :pre-upgrade}}))
                         (gen/once {:type :invoke :f :gp-cas-commit :value {:key rolling-gp-key}}))
      :generator (gen/phases
+                 (gen/once {:type :invoke :f :enter-mixed-version})
                  (gen/time-limit (max 5 (quot (long (:time-limit opts 180)) 4))
                                  (gen/mix [gp-commit-gen gp-read-gen]))
+                 (gen/once {:type :invoke :f :gp-cas-commit :value {:key rolling-gp-key}})
+                 (gen/each-node (gen/once {:type :invoke :f :gp-cas-read :value {:key rolling-gp-key}}))
+                 (gen/once {:type :invoke :f :pre-activation-dir-probe})
                  (gen/once {:type :invoke :f :pre-activation-rollback})
                  (gen/once {:type :invoke :f :activate-express-capability})
                  (gen/mix [gp-commit-gen gp-read-gen dir-write-gen dir-write-gen]))

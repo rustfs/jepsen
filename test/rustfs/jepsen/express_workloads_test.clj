@@ -10,6 +10,7 @@
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.cert-verdict :as cv]
+            [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.express-workloads :as exw]
@@ -533,8 +534,9 @@
         t0 1700000000000
         exp (+ t0 300000)]
 
-    (testing "ACCEPTS valid lifecycle: non-root principals, separate post-revoke & post-TTL rejections, >=2 renewals, ReadOnly enforcement, recovery ok"
-      (let [hist (mk-history
+    (testing "ACCEPTS valid lifecycle: non-root principals, separate post-revoke & post-TTL rejections, >=2 renewals, ReadOnly enforcement, completed restoration boundary, and exact per-node recovery"
+      (let [opts {:nodes ["n1" "n2"]}
+            hist (mk-history
                   [{:process 0 :type :invoke :f :issue-session :invoke-ms t0}
                    {:process 0 :type :ok :f :issue-session
                     :value {:session-fingerprint "abc123def456" :has-all-4-fields? true
@@ -568,14 +570,31 @@
                    ;; Post-TTL expiry stale op on UNREVOKED refresh-user pinned token rejected (ExpiredToken)
                    {:process 1 :type :invoke :f :stale-op :invoke-ms (+ exp 5000) :value {:session-fingerprint "ttl111222333" :principal "jep03-refresh-user" :stale-kind :ttl}}
                    {:process 1 :type :fail :f :stale-op :status 400 :code "ExpiredToken" :value {:session-fingerprint "ttl111222333" :principal "jep03-refresh-user" :stale-kind :ttl}}
-                   ;; Auto-refresh renewal #2 in recovery succeeds on all nodes
+                   ;; Completed restoration boundary before final per-node recovery probes
+                   {:process 2 :type :invoke :f :restore-policy :invoke-ms (+ exp 8000)}
+                   {:process 2 :type :ok :f :restore-policy
+                    :value {:restored? true :target-principal "jep03-stale-user" :node "n1" :restore-confirmed-ms (+ exp 8500)}}
+                   ;; Auto-refresh renewal #2 in recovery succeeds on every configured node (n1 and n2)
                    {:process 3 :type :invoke :f :refresh-op :invoke-ms (+ exp 10000) :value {:phase :recovery}}
-                   {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :principal "jep03-refresh-user" :principal-is-root? false :refreshed? true :refresh-count 3 :session-fingerprint "rfp-3" :node "n1"}}])
-            res (checker/check chk {} hist {})]
+                   {:process 3 :type :ok :f :refresh-op :value {:phase :recovery :principal "jep03-refresh-user" :principal-is-root? false :refreshed? true :refresh-count 3 :session-fingerprint "rfp-3" :node "n1"}}
+                   {:process 4 :type :invoke :f :refresh-op :invoke-ms (+ exp 11000) :value {:phase :recovery}}
+                   {:process 4 :type :ok :f :refresh-op :value {:phase :recovery :principal "jep03-refresh-user" :principal-is-root? false :refreshed? true :refresh-count 3 :session-fingerprint "rfp-3" :node "n2"}}])
+            res (checker/check chk opts hist {})]
         (is (true? (:valid? res)) (pr-str res))
+        (is (= ["n1" "n2"] (:recovery-nodes res)))
+        (is (= 1 (:restorations-confirmed res)))
         (is (>= (:post-revocation-stale-rejections res) 1))
         (is (>= (:post-ttl-stale-rejections res) 1))
-        (is (>= (:auto-refresh-renewals res) 2))))
+        (is (>= (:auto-refresh-renewals res) 2))
+        ;; Negative controls: missing expected nodes, missing restoration boundary, missing node, or duplicate node -> :unknown
+        (is (= :unknown (:valid? (checker/check chk {} hist {}))))
+        (is (= :unknown (:valid? (checker/check chk opts (vec (remove #(= :restore-policy (:f %)) hist)) {}))))
+        (is (= :unknown (:valid? (checker/check chk opts (vec (remove #(and (= :refresh-op (:f %)) (= 4 (:process %))) hist)) {}))))
+        (let [dup-node-hist (mapv #(if (and (= :refresh-op (:f %)) (= 4 (:process %)) (= :ok (:type %)))
+                                     (assoc-in % [:value :node] "n1")
+                                     %)
+                                  hist)]
+          (is (= :unknown (:valid? (checker/check chk opts dup-node-hist {})))))))
 
     (testing "REJECTS stale credential succeeding after revocation confirmation"
       (let [hist (mk-history
@@ -731,16 +750,27 @@
         dl1 (count (.getBytes df1 StandardCharsets/UTF_8))
         dp1 (exw/parse-append-stream df1)]
 
-    (testing "ACCEPTS valid rolling upgrade: mixed GP CAS, real binary-swap rollback, capabilities activation, fenced dir writes, refused downgrade, single-request final reads"
+    (testing "ACCEPTS valid rolling upgrade: witnessed mixed-version interval (per-node binaries, GP CAS traffic, pre-activation dir refusal), real binary-swap rollback, capabilities activation, fenced dir writes, refused downgrade, single-request final reads"
       (let [hist (mk-history
-                  [{:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
-                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0]}}
-                   ;; Mixed-version dir-write rejected cleanly before activation
-                   {:process 1 :type :invoke :f :dir-write :value {:key "jep05-dir-0" :cluster-phase :mixed}}
-                   {:process 1 :type :fail :f :dir-write :status 403 :code "FeatureNotActivated" :value {:key "jep05-dir-0" :cluster-phase :mixed}}
-                   ;; Pre-activation real two-binary rollback succeeds cleanly
+                  [;; Open witnessed mixed-version interval: n1 on old-sha, n2 on candidate
+                   {:process 2 :type :invoke :f :enter-mixed-version}
+                   {:process 2 :type :ok :f :enter-mixed-version
+                    :value {:node "n1" :old-node "n1" :two-binary? true :mixed-active? true
+                            :old-binary-sha256 old-sha :candidate-sha256 candidate
+                            :node-binaries {"n1" old-sha "n2" candidate}}}
+                   ;; Successful GP CAS commit & read strictly inside the mixed-version interval
+                   {:process 0 :type :invoke :f :gp-cas-commit :value {:key "jep05-gp-cas-0"}}
+                   {:process 0 :type :ok :f :gp-cas-commit :value {:key "jep05-gp-cas-0" :seq 0 :parent-seq nil :sha256 "gp-sha-0" :lineage [0] :cluster-phase :mixed}}
+                   {:process 1 :type :invoke :f :gp-cas-read :value {:key "jep05-gp-cas-0"}}
+                   {:process 1 :type :ok :f :gp-cas-read :value {:key "jep05-gp-cas-0" :found? true :seq 0 :sha256 "gp-sha-0" :node "n1" :cluster-phase :mixed}}
+                   ;; Explicit pre-activation directory contract check refused on disposable old-binary node
+                   {:process 1 :type :invoke :f :pre-activation-dir-probe}
+                   {:process 1 :type :fail :f :pre-activation-dir-probe :status 403 :code "AccessDenied"
+                    :value {:node "n1" :target-binary-sha256 old-sha :cluster-phase :mixed
+                            :accepted? false :refused-http? true :status 403 :code "AccessDenied"}}
+                   ;; Pre-activation real two-binary rollback succeeds cleanly and restores all nodes to candidate
                    {:process 2 :type :invoke :f :pre-activation-rollback}
-                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n1" :two-binary? true :rolled-back? true :restored-new? true
+                   {:process 2 :type :ok :f :pre-activation-rollback :value {:node "n2" :two-binary? true :rolled-back? true :restored-new? true
                      :old-binary-sha256 old-sha :new-binary-sha256 candidate :gp-intact? true}}
                    ;; Activate Express capability via GET /rustfs/admin/v4/runtime/capabilities
                    {:process 2 :type :invoke :f :activate-express-capability}
@@ -771,11 +801,21 @@
             check #(checker/check chk opts (vec %) {})
             res (check hist)]
         (is (true? (:valid? res)) (pr-str res))
+        (is (true? (:valid? (checker/check (rcheck/operation-stats-checker) opts hist {}))))
+        (is (true? (:mixed-interval-witnessed? res)))
+        (is (= 1 (:mixed-gp-commits res)))
+        (is (= 1 (:mixed-gp-reads res)))
+        (is (= 1 (:pre-activation-dir-refusals res)))
         (doseq [f [:rolling-final-node-check :rolling-final-gp-read :rolling-final-dir-read]]
           (is (not= true (:valid? (check (remove #(and (= f (:f %)) (= 6 (:process %))) hist))))))
-        (doseq [f [:pre-activation-rollback :activate-express-capability :post-activation-downgrade]]
-          (is (not= true (:valid? (check (remove #(= f (:f %)) hist))))))
-        (doseq [[f change] [[:rolling-final-node-check {:binary-sha256 nil}]
+        ;; Missing mixed-version interval, mixed GP read, pre-activation dir probe, rollback, activation, or downgrade -> inconclusive (:unknown)
+        (doseq [f [:enter-mixed-version :gp-cas-read :pre-activation-dir-probe :pre-activation-rollback :activate-express-capability :post-activation-downgrade]]
+          (is (= :unknown (:valid? (check (remove #(= f (:f %)) hist)))) (str "missing " f)))
+        (doseq [[f change] [[:enter-mixed-version {:node-binaries {"n1" candidate "n2" candidate}}]
+                            [:enter-mixed-version {:node-binaries {"n1" old-sha}}]
+                            [:pre-activation-dir-probe {:target-binary-sha256 candidate}]
+                            [:pre-activation-dir-probe {:refused-http? false}]
+                            [:rolling-final-node-check {:binary-sha256 nil}]
                             [:rolling-final-node-check {:binary-sha256 old-sha}]
                             [:rolling-final-node-check {:node "n1"}]
                             [:rolling-final-node-check {:directory-read-v1 nil}]
