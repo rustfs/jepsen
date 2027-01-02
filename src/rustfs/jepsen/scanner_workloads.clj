@@ -9,6 +9,7 @@
             [jepsen.control :as c]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.checkpoint-retry :as retry]
             [rustfs.jepsen.db :as db]
             [rustfs.jepsen.metrics :as metrics]
             [rustfs.jepsen.mrf-observation :as mrf]
@@ -332,7 +333,11 @@
                                         (:scanner-status admin/paths))
                       metrics (get (admin/response-json resp) "metrics")
                       epoch (get-in metrics ["usage_publication" "scanner_epoch"])
-                      cycle (get metrics "current_cycle")]
+                      ;; current_cycle is zero between scans. Fence this retry
+                      ;; workload against the published generation instead.
+                      cycle (if (= :scanner-local-checkpoint-retry (:workload test))
+                              (get-in metrics ["usage_publication" "cycle"])
+                              (get metrics "current_cycle"))]
                   (when (and (true? (get metrics "leader_lock_held_by_this_process"))
                              (number? epoch) (number? cycle))
                     {:node member :epoch epoch :cycle cycle})))]
@@ -649,6 +654,19 @@
                                                        :scanner-deep-bitrot}
                                                      domain))
             (case domain
+              :scanner-local-checkpoint-retry
+              (let [n (max retry/minimum-seed (:key-count test 16))
+                    ;; Four bounded producers share the SDK's thread-safe S3 client.
+                    chunks (partition-all (quot (+ n 3) 4) (range n))]
+                (dorun
+                 (pmap (fn [indices]
+                         (doseq [i indices]
+                           (let [k (str "ckpt-retry/p-" (mod i 32) "/seed-" i)
+                                 body (str "ckpt-seed-payload-" i)
+                                 res (s3/put-object! c bucket k body)]
+                             (swap! state assoc-in [:written k]
+                                    {:key k :sha256 (:sha256 res) :size (count body)}))))
+                       chunks)))
               :scanner-hdd-convergence
               (do
                 (dotimes [i (max 4 (:key-count test 4))]
@@ -1032,6 +1050,45 @@
               leader (wait-for-usage-leader http test)]
           (swap! state assoc :usage-fence leader)
           (if leader (assoc op :type :ok :value leader) (assoc op :type :fail :error :scanner-leader-unobserved)))
+
+        (:checkpoint-open :checkpoint-close)
+        (try
+          (assoc op :type :ok :value (retry/read-events! test (:nodes test) bucket))
+          (catch Exception _ (assoc op :type :fail :error :checkpoint-logs-unavailable)))
+
+        :scanner-local-checkpoint-retry-verify
+        (let [target (:target-node op)
+              ep (topo/endpoint-url target (:s3-port test))
+              {:keys [usage-fence written]} @state
+              {:keys [doc measured]} (wait-for-certified-usage http (assoc test :snapshot-view? true)
+                                                             ep bucket usage-fence)
+              cert (get-in doc ["buckets_usage" bucket "usage_certification"])
+              scan (admin/response-json (probe-admin http test ep (:scanner-status admin/paths)))
+              dirty (get-in scan ["metrics" "usage_freshness" "dirty_pending_buckets"])
+              metrics (get scan "metrics")
+              saved (->> (get metrics "scan_checkpoints_persisted")
+                         (filter #(= bucket (get % "bucket")))
+                         (mapv #(select-keys % ["pool_index" "set_index" "saved_unix_secs" "checkpoint"])))
+              events (try (get (retry/read-events! test [target] bucket) target)
+                          (catch Exception _ nil))
+              listed (try (let [s (node-client test target)]
+                            (try (mapv :key (s3/list-objects! s bucket))
+                                 (finally (s3/close-client! s))))
+                          (catch Exception _ nil))]
+          (assoc op :type :ok :value {:node target :snapshot-fresh? (boolean measured)
+                                      :certificate (mapv #(safe-num (get cert %)) ["epoch" "cycle"])
+                                      :observed-objects (safe-num (:observed-objects measured))
+                                      :expected-objects (count written)
+                                      :inventory-matches? (when listed
+                                                            (and (= (count written) (count listed))
+                                                                 (= (set (keys written)) (set listed))))
+                                      :dirty-pending-buckets (safe-num dirty)
+                                      :events events :periodic-saves saved
+                                      :save-failures (safe-num (get metrics "scan_checkpoint_save_failures"))
+                                      :expected-bytes (reduce + (map :size (vals written)))
+                                      :observed-bytes (safe-num (:observed-bytes measured))
+                                      :publication (select-keys (get metrics "usage_freshness")
+                                                                ["last_deferred_reason" "last_usage_save_result"])}))
 
         :scanner-usage-verify
         (let [;; The scheduling thread may be attached to a different node.
@@ -1639,6 +1696,34 @@
    :generator gen-fn
    :final-generator (gen/once {:type :invoke :f final-f})
    :checker chk})
+
+(defn scanner-local-checkpoint-retry-workload [opts]
+  (when-not (and (= #{:slow-disk} (:faults opts)) (>= (count (:nodes opts)) 3)
+                 (not (topo/dual-site? (:topology opts))))
+    (throw (ex-info "Use a single site with >=3 nodes and --faults slow-disk" {})))
+  (let [put (map (fn [i] {:f :scanner-put :value {:key (str "ckpt-retry/p-" (mod i 32) "/write-" i)}})
+                 (range))
+        final (map (fn [n] {:f :scanner-local-checkpoint-retry-verify :target-node n}) (:nodes opts))]
+    (-> (mk-scanner-workload :scanner-local-checkpoint-retry opts put
+                             :scanner-local-checkpoint-retry-verify
+                             (scheck/scanner-local-checkpoint-retry-checker))
+        (assoc :phased-generator-fn
+               (fn [{:keys [rate time-limit]} _ recovery]
+                 (gen/phases
+                  (gen/nemesis (gen/once {:type :info :f :slow-disk}))
+                  (gen/clients (gen/once {:f :checkpoint-open}))
+                  (gen/clients (gen/time-limit time-limit (gen/stagger (/ 1.0 rate) put)))
+                  (gen/clients (gen/once {:f :checkpoint-close}))
+                  recovery
+                  (gen/clients (gen/once {:f :scanner-usage-fence}))
+                  (gen/clients final))))
+        ;; A nonzero raw-entry budget keeps the walk on the coordinator.
+        ;; The remote namespace RPC cannot account for this budget.
+        (update :db-env merge {:RUSTFS_SCANNER_START_DELAY_SECS "1" :RUSTFS_SCANNER_CYCLE "2"
+                               :RUSTFS_SCANNER_BUCKET_QUANTUM_ENTRIES "1000000"
+                               :RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS "300"
+                               :RUSTFS_SCANNER_SPEED "fastest"
+                               :RUST_LOG "info,rustfs::scanner::io=debug"}))))
 
 (defn scanner-checkpoint-failover-workload
   [opts]
