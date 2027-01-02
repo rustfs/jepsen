@@ -32,9 +32,9 @@
             [jepsen.control :as c]
             [jepsen.generator :as gen]
             [jepsen.history :as h]
-            [knossos.linear :as linear]
             [knossos.model :as model]
             [knossos.search :as search]
+            [knossos.wgl :as wgl]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
@@ -305,16 +305,16 @@
          vec)))
 
 (defn- analyze-knossos
-  "Run bounded Knossos linearizability search on `model` and `client-history`."
+  "Run bounded Knossos WGL linearizability search on `model` and `client-history`."
   [model-init client-history time-limit-ms]
   (let [normalized (normalize-knossos-history client-history)]
     (if (empty? normalized)
-      {:valid? :unknown :analyzer :linear}
+      {:valid? :unknown :analyzer :wgl}
       (let [hist (ensure-history normalized)
-            analysis (linear/start-analysis model-init hist)]
+            analysis (wgl/start-analysis model-init hist)]
         (try
           (-> (search/run analysis {:time-limit (long time-limit-ms)})
-              (assoc :analyzer :linear)
+              (assoc :analyzer :wgl)
               (update :final-paths #(vec (take 8 %)))
               (update :configs #(vec (take 8 %))))
           (finally
@@ -1145,7 +1145,7 @@
              time-limit-ms (long (or (:knossos-time-limit-ms test) 15000))
              knossos-res (if (and (seq knossos-hist) (empty? corrupt-errs))
                            (analyze-knossos (express-rename-model tracked) knossos-hist time-limit-ms)
-                           {:valid? (if (seq corrupt-errs) false :unknown) :analyzer :linear})
+                           {:valid? (if (seq corrupt-errs) false :unknown) :analyzer :wgl})
              knossos-errs (when (false? (:valid? knossos-res))
                             [{:type :rename-linearizability-violation
                               :op (:op knossos-res)
@@ -3740,7 +3740,7 @@
             time-limit-ms (long (or (:knossos-time-limit-ms test) 15000))
             knossos-res (if (and (seq knossos-hist) (empty? corrupt-errs))
                           (analyze-knossos (express-mixed-model) knossos-hist time-limit-ms)
-                          {:valid? (if (seq corrupt-errs) false :unknown) :analyzer :linear})
+                          {:valid? (if (seq corrupt-errs) false :unknown) :analyzer :wgl})
             knossos-errs (when (false? (:valid? knossos-res))
                            (let [failed-del? (some #(and (= :fail (:type %))
                                                          (= :mixed-cond-delete (:f %)))

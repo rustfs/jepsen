@@ -393,7 +393,7 @@
                 (:linearizable results))
         has-linear-analyzer? (and (map? lin)
                                   (map? (:keys lin))
-                                  (some #(= :linear (:analyzer %)) (vals (:keys lin))))
+                                  (some #(#{:linear :wgl} (:analyzer %)) (vals (:keys lin))))
         knossos-workload? (or (some? lin)
                               has-linear-analyzer?
                               (= "register" workload-name)
