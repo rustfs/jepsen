@@ -340,11 +340,40 @@
                         :actual (count names)
                         :nodes names}))))))
 
+(defn normalize-scheme
+  "Normalize an endpoint scheme (`:http`, `:https`, `\"http\"`, `\"https\"`) or
+  read the active scheme from a Jepsen `test` map (`:active-scheme-atom` ->
+  `:s3-scheme` -> `\"http\"`). Throws `ex-info` for any unsupported scheme."
+  [scheme-or-test]
+  (let [raw (cond
+              (nil? scheme-or-test) "http"
+              (map? scheme-or-test)
+              (or (when-let [a (:active-scheme-atom scheme-or-test)] @a)
+                  (:s3-scheme scheme-or-test)
+                  "http")
+              (keyword? scheme-or-test) (name scheme-or-test)
+              :else (str scheme-or-test))
+        s (str/lower-case (str/trim (str raw)))]
+    (if (#{"http" "https"} s)
+      s
+      (throw (ex-info "Unsupported RustFS endpoint scheme; expected http or https."
+                      {:scheme scheme-or-test})))))
+
+(defn flip-scheme
+  "Toggle between `\"http\"` and `\"https\"`."
+  [scheme-or-test]
+  (if (= "https" (normalize-scheme scheme-or-test))
+    "http"
+    "https"))
+
 (defn- single-pool-ellipsis
   ([pool-nodes spec port]
-   (single-pool-ellipsis pool-nodes spec port "/var/lib/rustfs/data"))
+   (single-pool-ellipsis pool-nodes spec port "/var/lib/rustfs/data" "http"))
   ([pool-nodes spec port drive-prefix]
-   (let [expected-nodes (:nodes-per-site spec (:nodes spec))
+   (single-pool-ellipsis pool-nodes spec port drive-prefix "http"))
+  ([pool-nodes spec port drive-prefix scheme]
+   (let [scheme (normalize-scheme scheme)
+         expected-nodes (:nodes-per-site spec (:nodes spec))
          parsed (sort-by :number (map parse-numbered-host pool-nodes))
          first-h (first parsed)
          last-h (last parsed)
@@ -367,9 +396,10 @@
            pad-width (when (some :zero-padded? parsed)
                        (apply max (map :width parsed)))]
        (if (= 1 expected-nodes)
-         (format "http://%s:%d%s"
-                 (:host first-h) port drive-path)
-         (format "http://%s{%s...%s}%s:%d%s"
+         (format "%s://%s:%d%s"
+                 scheme (:host first-h) port drive-path)
+         (format "%s://%s{%s...%s}%s:%d%s"
+                 scheme
                  (:prefix first-h)
                  (format-host-index (:number first-h) pad-width)
                  (format-host-index (:number last-h) pad-width)
@@ -382,21 +412,24 @@
   - 1 pool (4x4): `http://n{1...4}:9000/var/lib/rustfs/data{1...4}`
   - 2 pools (3x2): `http://n{1...3}:9000/var/lib/rustfs/data{1...2} http://n{4...6}:9000/var/lib/rustfs/data{1...2}`"
   ([nodes topology port]
-   (volumes-arg nodes topology port 1))
+   (volumes-arg nodes topology port 1 "/var/lib/rustfs/data" "http"))
   ([nodes topology port pools]
-   (volumes-arg nodes topology port pools "/var/lib/rustfs/data"))
+   (volumes-arg nodes topology port pools "/var/lib/rustfs/data" "http"))
   ([nodes topology port pools drive-prefix]
+   (volumes-arg nodes topology port pools drive-prefix "http"))
+  ([nodes topology port pools drive-prefix scheme]
    (let [spec (get topologies topology)
          pools (max 1 (long (or pools 1)))
          per-pool (:nodes-per-site spec (:nodes spec 0))
-         expected (* per-pool pools)]
+         expected (* per-pool pools)
+         scheme (normalize-scheme scheme)]
      (when-not spec
        (throw (ex-info "Unknown RustFS topology." {:topology topology})))
      (when-not (= (count nodes) expected)
        (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
                        {:topology topology :pools pools :expected expected :actual (count nodes)})))
      (->> (partition per-pool nodes)
-          (map #(single-pool-ellipsis % spec port drive-prefix))
+          (map #(single-pool-ellipsis % spec port drive-prefix scheme))
           (str/join " ")))))
 
 (defn site-volumes-arg
@@ -405,8 +438,10 @@
   `RUSTFS_VOLUMES` and Site B nodes receive only Site B's `RUSTFS_VOLUMES`.
   For single-site topologies, delegates directly to `volumes-arg`."
   ([nodes topology port node-or-site]
-   (site-volumes-arg nodes topology port node-or-site 1))
+   (site-volumes-arg nodes topology port node-or-site 1 "http"))
   ([nodes topology port node-or-site pools]
+   (site-volumes-arg nodes topology port node-or-site pools "http"))
+  ([nodes topology port node-or-site pools scheme]
    (if (dual-site? topology)
      (let [site (cond
                   (#{:site-a :site-b} node-or-site) node-or-site
@@ -416,8 +451,8 @@
            site-nodes (if (= site :site-b)
                         (site-b-nodes {:topology topology :nodes nodes})
                         (site-a-nodes {:topology topology :nodes nodes}))]
-       (volumes-arg site-nodes topology port pools))
-     (volumes-arg nodes topology port pools))))
+       (volumes-arg site-nodes topology port pools "/var/lib/rustfs/data" scheme))
+     (volumes-arg nodes topology port pools "/var/lib/rustfs/data" scheme))))
 
 (defn pool-geometry-tuple
   "Return the canonical `[set-count set-size parity]` erasure geometry tuple for
@@ -562,15 +597,31 @@
      :uniform-geometry? uniform?
      :geometry-tuples tuples}))
 
+(defn validate-uniform-multi-pool!
+  "Validate that every pool in `pool-topologies` (e.g. `\"3x2 + 3x2\"`,
+  `\"4x4 + 4x8\"`, `\"8x8 + 8x8\"`) shares uniform stripe width `W` and parity `M`.
+  Returns the aggregate multi-pool spec map or throws `ex-info` on mismatch."
+  [pool-topologies]
+  (let [spec (heterogeneous-multi-pool-spec pool-topologies)]
+    (when-not (:uniform-geometry? spec)
+      (throw (ex-info "Multi-pool topology violates uniform erasure stripe-width W / parity M contract."
+                      {:reason :mismatched-stripe-width-or-parity
+                       :pool-topologies (:pool-topologies spec)
+                       :geometry-tuples (:geometry-tuples spec)})))
+    spec))
+
 (defn heterogeneous-volumes-arg
   "Build space-separated RustFS ellipsis volume arguments across heterogeneous
   pools (e.g. `[:4x4 :8x8 :12x4]` across `n1..n24` ->
   `http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...12}:9000/var/lib/rustfs/data{1...8} http://n{13...24}:9000/var/lib/rustfs/data{1...4}`)."
   ([nodes pool-topologies port]
-   (heterogeneous-volumes-arg nodes pool-topologies port "/var/lib/rustfs/data"))
+   (heterogeneous-volumes-arg nodes pool-topologies port "/var/lib/rustfs/data" "http"))
   ([nodes pool-topologies port drive-prefix]
+   (heterogeneous-volumes-arg nodes pool-topologies port drive-prefix "http"))
+  ([nodes pool-topologies port drive-prefix scheme]
    (let [specs (heterogeneous-pool-geometry pool-topologies)
-         expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))]
+         expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))
+         scheme (normalize-scheme scheme)]
      (when-not (= (count nodes) expected)
        (throw (ex-info "Node count mismatch when building heterogeneous RUSTFS_VOLUMES."
                        {:pool-topologies pool-topologies :expected expected :actual (count nodes)})))
@@ -583,7 +634,7 @@
                pool-nodes (subvec remaining 0 n)]
            (recur (subvec remaining n)
                   more
-                  (conj segments (single-pool-ellipsis pool-nodes spec port drive-prefix)))))))))
+                  (conj segments (single-pool-ellipsis pool-nodes spec port drive-prefix scheme)))))))))
 
 (defn multipool-256-expand-volumes
   "Build the 3-pool `64x2 + 64x2 + 128x2` `RUSTFS_VOLUMES` expression across 256
@@ -612,5 +663,52 @@
                     specs))))
 
 (defn endpoint-url
-  [node port]
-  (str "http://" (node-name node) ":" port))
+  "Build a node endpoint URL using `http` by default or `scheme-or-test`
+  (`:http`, `:https`, or a test map carrying `:s3-scheme` / `:active-scheme-atom`)."
+  ([node port]
+   (endpoint-url node port "http"))
+  ([node port scheme-or-test]
+   (str (normalize-scheme scheme-or-test) "://" (node-name node) ":" port)))
+
+(defn retarget-endpoint-url
+  "Rewrite the scheme (`http` <-> `https`) of an existing endpoint or volume URL
+  while preserving host, port, and path."
+  [url target-scheme]
+  (let [scheme (normalize-scheme target-scheme)
+        s (str/trim (str url))]
+    (if-let [[_ _ rest] (re-matches #"^(?i)(https?)://(.+)$" s)]
+      (str scheme "://" rest)
+      (throw (ex-info "Cannot retarget non-HTTP/HTTPS endpoint URL."
+                      {:url url :target-scheme target-scheme})))))
+
+(defn retarget-volumes-arg
+  "Rewrite every segment in a space-separated `RUSTFS_VOLUMES` string to
+  `target-scheme` (`http` or `https`), validating ellipsis syntax."
+  [volumes-str target-scheme]
+  (let [scheme (normalize-scheme target-scheme)
+        segments (->> (str/split (str/trim (str volumes-str)) #"\s+")
+                      (remove str/blank?))]
+    (when (empty? segments)
+      (throw (ex-info "Empty RUSTFS_VOLUMES string cannot be retargeted." {:volumes volumes-str})))
+    (->> segments
+         (map (fn [seg]
+                (expand-ellipsis-segment seg)
+                (retarget-endpoint-url seg scheme)))
+         (str/join " "))))
+
+(defn wildcard-hostname-matches?
+  "RFC 6125 single-label wildcard DNS hostname match (e.g. `*.rustfs.com.cn`
+  matches `p0-n1.rustfs.com.cn` but not `rustfs.com.cn` or `a.b.rustfs.com.cn`)."
+  [pattern host]
+  (let [pat (str/lower-case (str/trim (str pattern)))
+        h (str/lower-case (str/trim (str host)))]
+    (cond
+      (or (str/blank? pat) (str/blank? h)) false
+      (= pat h) true
+      (str/starts-with? pat "*.")
+      (let [suffix (subs pat 1)
+            dot-idx (str/index-of h ".")]
+        (and (some? dot-idx)
+             (pos? dot-idx)
+             (= suffix (subs h dot-idx))))
+      :else false)))

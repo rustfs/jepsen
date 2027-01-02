@@ -224,7 +224,11 @@
                           :RUSTFS_ADMIN_LEGACY_ON_S3 "true"
                           :RUSTFS_REGION "us-east-1"
                           :RUST_LOG (:rust-log test "info")}
-                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true")
+                   (and (= "https" (topo/normalize-scheme test))
+                        (string? (:tls-path test))
+                        (not (str/blank? (:tls-path test))))
+                   (assoc :RUSTFS_TLS_PATH (:tls-path test)))
         env (-> base-env
                 (apply-env-layer (:workload-db-env test))
                 (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
@@ -325,7 +329,8 @@
                   :make-pidfile? true}
                  bin
                  args)))
-      (let [volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
+      (let [scheme (topo/normalize-scheme test)
+            volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools scheme)
             final-env (build-node-env test node volumes bypass?)]
         (info node "starting rustfs server with pools=" pools
               (when (topo/dual-site? (:topology test))
@@ -363,11 +368,9 @@
 
 (defn wait-ready!
   [test node]
-  (let [endpoint (topo/endpoint-url node (:s3-port test))
-        client (s3/make-client {:endpoint endpoint
-                                :access-key (:access-key test)
-                                :secret-key (:secret-key test)
-                                :timeout-ms 2000})
+  (let [opts (assoc (s3/client-opts-from-test test node) :timeout-ms 2000)
+        endpoint (:endpoint opts)
+        client (s3/make-client opts)
         deadline (+ (System/currentTimeMillis) (* 1000 (:ready-timeout-sec test 60)))]
     (try
       (loop []
@@ -422,6 +425,49 @@
                  (fn [t n]
                    (wait-ready! t n)))
      {:reconfigured? true
+      :nodes target-nodes
+      :env @env-atom})))
+
+(defn switch-protocol-and-restart!
+  "Switch the cluster's active endpoint scheme (`\"http\"` <-> `\"https\"`) by
+  updating `:active-scheme-atom` and `:dynamic-env-atom`, restarting active
+  nodes (simultaneously or rolling node-by-node when `:rolling? true`), and
+  verifying S3 readiness over the new protocol."
+  ([test target-scheme]
+   (switch-protocol-and-restart! test target-scheme {}))
+  ([test target-scheme {:keys [rolling? tls-path env-updates nodes]}]
+   (let [next-scheme (topo/normalize-scheme target-scheme)
+         prev-scheme (topo/normalize-scheme test)
+         scheme-atom (or (:active-scheme-atom test) (atom prev-scheme))
+         _ (reset! scheme-atom next-scheme)
+         tls-dir (or tls-path (:tls-path test))
+         tls-env (cond
+                   (and (= "https" next-scheme) (string? tls-dir) (not (str/blank? tls-dir)))
+                   {:RUSTFS_TLS_PATH tls-dir}
+                   (= "http" next-scheme)
+                   {:RUSTFS_TLS_PATH nil}
+                   :else {})
+         env-atom (or (:dynamic-env-atom test) (atom {}))
+         _ (swap! env-atom merge tls-env (or (normalize-env-map env-updates) {}))
+         test' (assoc test
+                      :active-scheme-atom scheme-atom
+                      :s3-scheme next-scheme
+                      :dynamic-env-atom env-atom)
+         target-nodes (vec (or (seq nodes) (active-cluster-nodes test')))]
+     (info "Switching RustFS cluster protocol" prev-scheme "->" next-scheme
+           "rolling?" (boolean rolling?) "nodes" target-nodes)
+     (if rolling?
+       (doseq [n target-nodes]
+         (c/on-nodes test' [n] (fn [t node] (c/su (stop-node! t node))))
+         (c/on-nodes test' [n] (fn [t node] (c/su (start-node! t node))))
+         (c/on-nodes test' [n] (fn [t node] (wait-ready! t node))))
+       (do
+         (c/on-nodes test' target-nodes (fn [t node] (c/su (stop-node! t node))))
+         (c/on-nodes test' target-nodes (fn [t node] (c/su (start-node! t node))))
+         (c/on-nodes test' target-nodes (fn [t node] (wait-ready! t node)))))
+     {:from prev-scheme
+      :to next-scheme
+      :rolling? (boolean rolling?)
       :nodes target-nodes
       :env @env-atom})))
 

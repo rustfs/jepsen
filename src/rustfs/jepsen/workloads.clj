@@ -45,10 +45,13 @@
 
 (defn- make-node-client
   [test node]
-  (s3/make-client {:endpoint (topo/endpoint-url node (:s3-port test))
-                   :access-key (:access-key test)
-                   :secret-key (:secret-key test)
-                   :timeout-ms (:request-timeout-ms test 5000)}))
+  (s3/make-client (s3/client-opts-from-test test node)))
+
+(defn- active-register-conn
+  [client-rec test]
+  (if (and (:conn-state client-rec) (:active-scheme-atom test) (:coordinator client-rec))
+    (s3/retarget-client! (:conn-state client-rec) test (:coordinator client-rec))
+    (:conn client-rec)))
 
 (defn- handle-write-err
   [op ^Throwable e]
@@ -68,8 +71,8 @@
 
 (defn- await-mrf-drain
   [test coordinator]
-  (let [http (admin/make-http-client 2000)
-        endpoint (topo/endpoint-url coordinator (:s3-port test))
+  (let [http (admin/make-http-client-for-test test 2000)
+        endpoint (topo/endpoint-url coordinator (:s3-port test) test)
         deadline (+ (System/nanoTime) (* 120 1000000000))]
     (try
       (loop []
@@ -97,7 +100,11 @@
 (defrecord RegisterClient [conn bucket key]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node) :coordinator node))
+    (let [client (make-node-client test node)
+          state (atom {:scheme (topo/normalize-scheme test)
+                       :endpoint (topo/endpoint-url node (:s3-port test 9000) test)
+                       :client client})]
+      (assoc this :conn client :conn-state state :coordinator node)))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -107,6 +114,7 @@
 
   (invoke! [this test op]
     (let [key (get op :register-key key)
+          active-conn (active-register-conn this test)
           op (cond-> (assoc op :coordinator (:coordinator this))
                (:cold-probe op) (assoc :node (:coordinator this)))]
       (case (:f op)
@@ -122,7 +130,7 @@
         ;; sentinel (which Knossos immediately rejects) instead of being
         ;; swallowed into a `:fail` read or misread as 404 `nil`.
         (let [fetched (try
-                        {:ok? true :resp (s3/get-object! conn bucket key)}
+                        {:ok? true :resp (s3/get-object! active-conn bucket key)}
                         (catch Throwable e
                           {:ok? false :error e}))]
           (if (:ok? fetched)
@@ -140,14 +148,14 @@
 
         :write
         (try
-          (s3/put-object! conn bucket key (pr-str (:value op)))
+          (s3/put-object! active-conn bucket key (pr-str (:value op)))
           (assoc op :type :ok)
           (catch Throwable e
             (handle-write-err op e)))
 
         :delete
         (try
-          (s3/delete-object! conn bucket key)
+          (s3/delete-object! active-conn bucket key)
           (assoc op :type :ok)
           (catch Throwable e
             (handle-write-err op e)))
@@ -159,12 +167,12 @@
           ;; :info lets Knossos explain an illegal later read as "the CAS landed".
           (if (nil? expected)
             (try
-              (s3/put-object! conn bucket key (pr-str replacement) :if-none-match "*")
+              (s3/put-object! active-conn bucket key (pr-str replacement) :if-none-match "*")
               (assoc op :type :ok)
               (catch Throwable e
                 (handle-write-err op e)))
             (let [observed (try
-                             (let [{:keys [body etag sha256]} (s3/get-object! conn bucket key)
+                             (let [{:keys [body etag sha256]} (s3/get-object! active-conn bucket key)
                                    parsed (s3/parse-strict-edn body)]
                                (if (:ok? parsed)
                                  {:value (:value parsed) :etag etag}
@@ -191,7 +199,7 @@
 
                 :else
                 (try
-                  (let [written (s3/put-object! conn bucket key (pr-str replacement)
+                  (let [written (s3/put-object! active-conn bucket key (pr-str replacement)
                                                 :if-match (str "\"" (:etag observed) "\""))]
                     (cond-> (assoc op :type :ok)
                       (:cold-probe op) (assoc :sha256 (:sha256 written))))
@@ -199,7 +207,10 @@
                     (handle-write-err op e))))))))))
 
   (teardown! [_ _test])
-  (close! [_ _test] (s3/close-client! conn)))
+  (close! [this _test]
+    (if-let [state (:conn-state this)]
+      (s3/close-retargetable-client! state)
+      (s3/close-client! conn))))
 
 (defrecord RegisterGenerator [gen next-value observed]
   gen/Generator

@@ -239,10 +239,10 @@
         "\",\"volumesSpec\":\"" (json-escape volumes-spec) "\"}")))
 
 (defn- node-endpoint [test node]
-  (topo/endpoint-url node (:s3-port test)))
+  (topo/endpoint-url node (:s3-port test) test))
 
 (defn- admin-options [test http node]
-  (merge (select-keys test [:access-key :secret-key])
+  (merge (select-keys test [:access-key :secret-key :tls-ca-cert :ca-cert-pem :trust-system-cas?])
          {:http http :endpoint (node-endpoint test node)
           :pool-endpoints (mapv #(node-endpoint test %) (:nodes test))
           :observation-route (admin/observation-route test) :timeout-ms 20000}))
@@ -2381,7 +2381,7 @@
    "RustFS did not complete a zero-downtime fleet cutover."))
 
 (defn- start-client [test node]
-  (s3/make-client (merge (select-keys test [:access-key :secret-key])
+  (s3/make-client (merge (select-keys test [:access-key :secret-key :tls-ca-cert :ca-cert-pem :trust-system-cas?])
                          {:endpoint (node-endpoint test node)
                           :timeout-ms (:request-timeout-ms test 5000)})))
 
@@ -4016,7 +4016,7 @@
 (defrecord ExpansionClient [conn http node state]
   client/Client
   (open! [this test node]
-    (assoc this :node node :conn (start-client test (first (:nodes test))) :http (admin/make-http-client 5000)))
+    (assoc this :node node :conn (start-client test (first (:nodes test))) :http (admin/make-http-client-for-test test 5000)))
   (setup! [_ test]
     (locking state
       (when-not (or (:seeds @state) (startup-scenarios (:expansion-scenario test)))

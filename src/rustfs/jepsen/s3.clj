@@ -10,7 +10,8 @@
                         commits accurately)."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
-            [rustfs.jepsen.admin :as admin])
+            [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.topology :as topo])
   (:import [java.io BufferedInputStream ByteArrayOutputStream EOFException InputStream OutputStream]
            [java.net ConnectException InetSocketAddress Socket SocketTimeoutException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
@@ -27,7 +28,8 @@
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
            [software.amazon.awssdk.core.exception SdkClientException]
            [software.amazon.awssdk.core.sync RequestBody]
-           [software.amazon.awssdk.http.apache ApacheHttpClient]
+           [software.amazon.awssdk.http TlsTrustManagersProvider]
+           [software.amazon.awssdk.http.apache ApacheHttpClient ApacheHttpClient$Builder]
            [software.amazon.awssdk.regions Region]
            [software.amazon.awssdk.retries StandardRetryStrategy]
            [software.amazon.awssdk.retries.api RetryStrategy]
@@ -285,16 +287,25 @@
      :message (.getMessage e)}))
 
 (defn make-client
-  "Build a path-style S3 client that records the outcome of one request attempt."
-  [{:keys [endpoint access-key secret-key region timeout-ms]
-    :or {region "us-east-1" timeout-ms 5000}}]
+  "Build a path-style S3 client that records the outcome of one request attempt.
+  Supports custom CA and system trust store options (`:tls-ca-cert`,
+  `:ca-cert-pem`, `:trust-system-cas?`) for HTTPS endpoints."
+  [{:keys [endpoint access-key secret-key region timeout-ms tls-ca-cert ca-cert-pem trust-system-cas?]
+    :or {region "us-east-1" timeout-ms 5000 trust-system-cas? true}}]
   (let [timeout (Duration/ofMillis timeout-ms)
+        tms (admin/build-trust-managers {:tls-ca-cert tls-ca-cert
+                                         :ca-cert-pem ca-cert-pem
+                                         :trust-system-cas? trust-system-cas?})
         ;; The Apache transport also disables HTTP-level retries. HttpURLConnection
         ;; can replay a request when the connection closes before response headers.
-        http-client (-> (ApacheHttpClient/builder)
-                        (.connectionTimeout timeout)
-                        (.socketTimeout timeout)
-                        (.connectionAcquisitionTimeout timeout))
+        ^ApacheHttpClient$Builder http-client
+        (cond-> (-> (ApacheHttpClient/builder)
+                    (.connectionTimeout timeout)
+                    (.socketTimeout timeout)
+                    (.connectionAcquisitionTimeout timeout))
+          tms (.tlsTrustManagersProvider
+               (reify TlsTrustManagersProvider
+                 (trustManagers [_] tms))))
         ;; A successful mutation followed by a lost response must stay indeterminate
         ;; even when retrying it would result in a definite rejection.
         retry-strategy (-> (StandardRetryStrategy/builder) (.maxAttempts 1) (.build))
@@ -321,6 +332,45 @@
   [^S3Client client]
   (when client
     (try (.close client) (catch Throwable _))))
+
+(defn client-opts-from-test
+  "Construct `make-client` options for `node` from `test`, respecting the active
+  scheme (`:active-scheme-atom` / `:s3-scheme`) and any TLS trust options
+  (`:tls-ca-cert`, `:ca-cert-pem`, `:trust-system-cas?`)."
+  [test node]
+  (merge (select-keys test [:access-key :secret-key :tls-ca-cert :ca-cert-pem :trust-system-cas?])
+         {:endpoint (topo/endpoint-url node (:s3-port test 9000) test)
+          :timeout-ms (:request-timeout-ms test 5000)}))
+
+(defn retarget-client!
+  "Ensure `state-atom` holds an S3 client targeting the active scheme/endpoint
+  for `test` and `node`. When the cluster switches between `http://` and
+  `https://`, closes the stale client and creates a fresh client targeting the
+  new endpoint."
+  [state-atom test node]
+  (let [target-scheme (topo/normalize-scheme test)
+        target-endpoint (topo/endpoint-url node (:s3-port test 9000) target-scheme)]
+    (locking state-atom
+      (let [{:keys [endpoint client]} @state-atom]
+        (if (and client (= endpoint target-endpoint))
+          client
+          (let [new-client (make-client (assoc (client-opts-from-test test node)
+                                               :endpoint target-endpoint))]
+            (when client
+              (close-client! client))
+            (reset! state-atom {:scheme target-scheme
+                                :endpoint target-endpoint
+                                :client new-client})
+            new-client))))))
+
+(defn close-retargetable-client!
+  "Close and clear the S3 client held in `state-atom`."
+  [state-atom]
+  (when state-atom
+    (locking state-atom
+      (when-let [client (:client @state-atom)]
+        (close-client! client))
+      (reset! state-atom nil))))
 
 (def ^:private bucket-setup-request
   (-> (AwsRequestOverrideConfiguration/builder)
