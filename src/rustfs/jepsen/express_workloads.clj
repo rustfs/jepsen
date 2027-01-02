@@ -1532,84 +1532,119 @@
                         :policy-epoch (:policy-epoch epoch)
                         :revocation-method :iam-user-disable-and-policy-deny
                         :revoke-start-ms invoke-ms
-                        :node node}]
+                        :node node}
+              candidate-eps (vec (distinct (cons endpoint
+                                                 (map #(topo/endpoint-url % (:s3-port test 9000))
+                                                      (:nodes test)))))]
           (try
-            (let [disable-resp (admin/set-user-status! {:http http
-                                                        :endpoint endpoint
-                                                        :admin-endpoint (:admin-endpoint test)
-                                                        :observation-route (admin/observation-route test)
-                                                        :user-access-key stale-ak
-                                                        :status "disabled"
-                                                        :access-key (:access-key test)
-                                                        :secret-key (:secret-key test)
-                                                        :timeout-ms (:request-timeout-ms test 10000)})
-                  deny-resp (admin/set-user-policy! {:http http
-                                                     :endpoint endpoint
-                                                     :admin-endpoint (:admin-endpoint test)
-                                                     :observation-route (admin/observation-route test)
-                                                     :policy-name stale-deny-pol
-                                                     :user-access-key stale-ak
-                                                     :access-key (:access-key test)
-                                                     :secret-key (:secret-key test)
-                                                     :timeout-ms (:request-timeout-ms test 10000)})]
-              (when-not (and (<= 200 (long (:status disable-resp 0)) 299)
-                             (<= 200 (long (:status deny-resp 0)) 299))
-                (throw (ex-info "IAM principal revocation failed"
-                                {:type :s3-express-error
-                                 :class :definite-fail
-                                 :status (if (<= 200 (long (:status disable-resp 0)) 299)
-                                           (:status deny-resp)
-                                           (:status disable-resp))
-                                 :code "RevocationFailed"})))
-              (let [done-ms (System/currentTimeMillis)]
-                (assoc op :type :ok
-                       :complete-ms done-ms
-                       :complete-ns (System/nanoTime)
-                       :value (assoc base-val
-                                     :disable-status (:status disable-resp)
-                                     :deny-policy-status (:status deny-resp)
-                                     :revoke-confirmed-ms done-ms))))
+            (let [{:keys [disable-resp deny-resp]}
+                  (loop [eps (take (* 3 (max 1 (count candidate-eps))) (cycle candidate-eps))
+                         last-err nil]
+                    (if-let [ep (first eps)]
+                      (let [attempt (try
+                                      (let [dr (admin/set-user-status! {:http http
+                                                                        :endpoint ep
+                                                                        :admin-endpoint (:admin-endpoint test)
+                                                                        :observation-route (admin/observation-route test)
+                                                                        :user-access-key stale-ak
+                                                                        :status "disabled"
+                                                                        :access-key (:access-key test)
+                                                                        :secret-key (:secret-key test)
+                                                                        :timeout-ms (:request-timeout-ms test 10000)})
+                                            pr (when (<= 200 (long (:status dr 0)) 299)
+                                                 (admin/set-user-policy! {:http http
+                                                                          :endpoint ep
+                                                                          :admin-endpoint (:admin-endpoint test)
+                                                                          :observation-route (admin/observation-route test)
+                                                                          :policy-name stale-deny-pol
+                                                                          :user-access-key stale-ak
+                                                                          :access-key (:access-key test)
+                                                                          :secret-key (:secret-key test)
+                                                                          :timeout-ms (:request-timeout-ms test 10000)}))]
+                                        (if (and (<= 200 (long (:status dr 0)) 299)
+                                                 (<= 200 (long (:status pr 0)) 299))
+                                          {:ok? true :disable-resp dr :deny-resp pr}
+                                          {:ok? false :status (or (:status pr) (:status dr))}))
+                                      (catch Throwable e {:ok? false :err e}))]
+                        (if (:ok? attempt)
+                          attempt
+                          (do
+                            (when (seq (rest eps)) (Thread/sleep 300))
+                            (recur (rest eps) attempt))))
+                      (if-let [e (:err last-err)]
+                        (throw e)
+                        (throw (ex-info "IAM principal revocation failed"
+                                        {:type :s3-express-error
+                                         :class :definite-fail
+                                         :status (or (:status last-err) 500)
+                                         :code "RevocationFailed"})))))
+                  done-ms (System/currentTimeMillis)]
+              (assoc op :type :ok
+                     :complete-ms done-ms
+                     :complete-ns (System/nanoTime)
+                     :value (assoc base-val
+                                   :disable-status (:status disable-resp)
+                                   :deny-policy-status (:status deny-resp)
+                                   :revoke-confirmed-ms done-ms)))
             (catch Throwable e
               (assoc (handle-express-write-err (assoc op :value base-val) e secrets)
                      :complete-ms (System/currentTimeMillis)
                      :complete-ns (System/nanoTime)))))
 
         :restore-policy
-        (try
-          (let [enable-resp (admin/set-user-status! {:http http
-                                                     :endpoint endpoint
-                                                     :admin-endpoint (:admin-endpoint test)
-                                                     :observation-route (admin/observation-route test)
-                                                     :user-access-key stale-ak
-                                                     :status "enabled"
-                                                     :access-key (:access-key test)
-                                                     :secret-key (:secret-key test)
-                                                     :timeout-ms (:request-timeout-ms test 10000)})
-                allow-resp (admin/set-user-policy! {:http http
-                                                    :endpoint endpoint
-                                                    :admin-endpoint (:admin-endpoint test)
-                                                    :observation-route (admin/observation-route test)
-                                                    :policy-name stale-allow-pol
-                                                    :user-access-key stale-ak
-                                                    :access-key (:access-key test)
-                                                    :secret-key (:secret-key test)
-                                                    :timeout-ms (:request-timeout-ms test 10000)})]
-            (if (and (<= 200 (long (:status enable-resp 0)) 299)
-                     (<= 200 (long (:status allow-resp 0)) 299))
-              (assoc op :type :ok
+        (let [candidate-eps (vec (distinct (cons endpoint
+                                                 (map #(topo/endpoint-url % (:s3-port test 9000))
+                                                      (:nodes test)))))]
+          (try
+            (let [res (loop [eps (take (* 3 (max 1 (count candidate-eps))) (cycle candidate-eps))
+                             last-status 500]
+                        (if-let [ep (first eps)]
+                          (let [attempt (try
+                                          (let [er (admin/set-user-status! {:http http
+                                                                            :endpoint ep
+                                                                            :admin-endpoint (:admin-endpoint test)
+                                                                            :observation-route (admin/observation-route test)
+                                                                            :user-access-key stale-ak
+                                                                            :status "enabled"
+                                                                            :access-key (:access-key test)
+                                                                            :secret-key (:secret-key test)
+                                                                            :timeout-ms (:request-timeout-ms test 10000)})
+                                                ar (when (<= 200 (long (:status er 0)) 299)
+                                                     (admin/set-user-policy! {:http http
+                                                                              :endpoint ep
+                                                                              :admin-endpoint (:admin-endpoint test)
+                                                                              :observation-route (admin/observation-route test)
+                                                                              :policy-name stale-allow-pol
+                                                                              :user-access-key stale-ak
+                                                                              :access-key (:access-key test)
+                                                                              :secret-key (:secret-key test)
+                                                                              :timeout-ms (:request-timeout-ms test 10000)}))]
+                                            (if (and (<= 200 (long (:status er 0)) 299)
+                                                     (<= 200 (long (:status ar 0)) 299))
+                                              {:ok? true}
+                                              {:ok? false :status (or (:status ar) (:status er) 500)}))
+                                          (catch Throwable _ {:ok? false :status 500}))]
+                            (if (:ok? attempt)
+                              attempt
+                              (do
+                                (when (seq (rest eps)) (Thread/sleep 300))
+                                (recur (rest eps) (:status attempt)))))
+                          {:ok? false :status last-status}))]
+              (if (:ok? res)
+                (assoc op :type :ok
+                       :complete-ms (System/currentTimeMillis)
+                       :complete-ns (System/nanoTime)
+                       :value {:restored? true :target-principal stale-ak :node node
+                               :restore-confirmed-ms (System/currentTimeMillis)})
+                (assoc op :type :fail
+                       :complete-ms (System/currentTimeMillis)
+                       :complete-ns (System/nanoTime)
+                       :status (:status res)
+                       :value {:restored? false :target-principal stale-ak :node node})))
+            (catch Throwable e
+              (assoc (handle-express-write-err op e secrets)
                      :complete-ms (System/currentTimeMillis)
-                     :complete-ns (System/nanoTime)
-                     :value {:restored? true :target-principal stale-ak :node node
-                             :restore-confirmed-ms (System/currentTimeMillis)})
-              (assoc op :type :fail
-                     :complete-ms (System/currentTimeMillis)
-                     :complete-ns (System/nanoTime)
-                     :status (:status enable-resp)
-                     :value {:restored? false :target-principal stale-ak :node node})))
-          (catch Throwable e
-            (assoc (handle-express-write-err op e secrets)
-                   :complete-ms (System/currentTimeMillis)
-                   :complete-ns (System/nanoTime)))))))
+                     :complete-ns (System/nanoTime))))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -3618,12 +3653,16 @@
               (try
                 (let [resp (ex/append-object! conn bucket key off fbytes
                                               :if-match (:raw-etag hint))
-                      res-val (assoc base-val :raw-etag (:raw-etag resp) :status (:status resp))]
+                      hd (try (ex/head-object! conn bucket key) (catch Throwable _ nil))
+                      fresh-lm (or (:last-modified resp) (:last-modified hd))
+                      fresh-etag (or (:raw-etag resp) (:raw-etag hd))
+                      res-val (assoc base-val :raw-etag fresh-etag :last-modified fresh-lm :status (:status resp))]
                   (swap! state update-in [:live key]
                          (fn [cur]
                            (if (= oid (:object-id cur))
                              (assoc cur :next-seq (inc (long cseq)) :length (+ (long off) flen)
-                                    :raw-etag (or (:raw-etag resp) (:raw-etag cur)))
+                                    :raw-etag (or fresh-etag (:raw-etag cur))
+                                    :last-modified fresh-lm)
                              cur)))
                   (assoc op :type :ok :complete-ns (System/nanoTime) :value res-val))
                 (catch Throwable e
