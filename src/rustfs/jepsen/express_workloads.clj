@@ -1533,51 +1533,61 @@
                         :revocation-method :iam-user-disable-and-policy-deny
                         :revoke-start-ms invoke-ms
                         :node node}
+              live-cluster? (boolean (seq (:nodes test)))
+              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 65000 0))
               candidate-eps (vec (distinct (cons endpoint
                                                  (map #(topo/endpoint-url % (:s3-port test 9000))
                                                       (:nodes test)))))]
           (try
             (let [{:keys [disable-resp deny-resp]}
-                  (loop [eps (take (* 3 (max 1 (count candidate-eps))) (cycle candidate-eps))
+                  (loop [eps (cycle candidate-eps)
+                         attempts 0
                          last-err nil]
-                    (if-let [ep (first eps)]
-                      (let [attempt (try
-                                      (let [dr (admin/set-user-status! {:http http
+                    (let [ep (first eps)
+                          attempt (try
+                                    (let [dr (admin/set-user-status! {:http http
+                                                                      :endpoint ep
+                                                                      :admin-endpoint (:admin-endpoint test)
+                                                                      :observation-route (admin/observation-route test)
+                                                                      :user-access-key stale-ak
+                                                                      :status "disabled"
+                                                                      :access-key (:access-key test)
+                                                                      :secret-key (:secret-key test)
+                                                                      :timeout-ms (:request-timeout-ms test 10000)})
+                                          pr (when (<= 200 (long (:status dr 0)) 299)
+                                               (admin/set-user-policy! {:http http
                                                                         :endpoint ep
                                                                         :admin-endpoint (:admin-endpoint test)
                                                                         :observation-route (admin/observation-route test)
+                                                                        :policy-name stale-deny-pol
                                                                         :user-access-key stale-ak
-                                                                        :status "disabled"
                                                                         :access-key (:access-key test)
                                                                         :secret-key (:secret-key test)
-                                                                        :timeout-ms (:request-timeout-ms test 10000)})
-                                            pr (when (<= 200 (long (:status dr 0)) 299)
-                                                 (admin/set-user-policy! {:http http
-                                                                          :endpoint ep
-                                                                          :admin-endpoint (:admin-endpoint test)
-                                                                          :observation-route (admin/observation-route test)
-                                                                          :policy-name stale-deny-pol
-                                                                          :user-access-key stale-ak
-                                                                          :access-key (:access-key test)
-                                                                          :secret-key (:secret-key test)
-                                                                          :timeout-ms (:request-timeout-ms test 10000)}))]
-                                        (if (and (<= 200 (long (:status dr 0)) 299)
-                                                 (<= 200 (long (:status pr 0)) 299))
-                                          {:ok? true :disable-resp dr :deny-resp pr}
-                                          {:ok? false :status (or (:status pr) (:status dr))}))
-                                      (catch Throwable e {:ok? false :err e}))]
-                        (if (:ok? attempt)
-                          attempt
-                          (do
-                            (when (seq (rest eps)) (Thread/sleep 300))
-                            (recur (rest eps) attempt))))
-                      (if-let [e (:err last-err)]
-                        (throw e)
-                        (throw (ex-info "IAM principal revocation failed"
-                                        {:type :s3-express-error
-                                         :class :definite-fail
-                                         :status (or (:status last-err) 500)
-                                         :code "RevocationFailed"})))))
+                                                                        :timeout-ms (:request-timeout-ms test 10000)}))]
+                                      (if (and (<= 200 (long (:status dr 0)) 299)
+                                               (<= 200 (long (:status pr 0)) 299))
+                                        {:ok? true :disable-resp dr :deny-resp pr}
+                                        {:ok? false :status (or (:status pr) (:status dr))}))
+                                    (catch Throwable e {:ok? false :err e}))
+                          next-attempts (inc attempts)]
+                      (cond
+                        (:ok? attempt)
+                        attempt
+
+                        (or (< (System/currentTimeMillis) deadline-ms)
+                            (< next-attempts (count candidate-eps)))
+                        (do
+                          (when live-cluster? (Thread/sleep 1000))
+                          (recur (rest eps) next-attempts attempt))
+
+                        :else
+                        (if-let [e (:err attempt (:err last-err))]
+                          (throw e)
+                          (throw (ex-info "IAM principal revocation failed"
+                                          {:type :s3-express-error
+                                           :class :definite-fail
+                                           :status (or (:status attempt) (:status last-err) 500)
+                                           :code "RevocationFailed"}))))))
                   done-ms (System/currentTimeMillis)]
               (assoc op :type :ok
                      :complete-ms done-ms
@@ -1592,44 +1602,54 @@
                      :complete-ns (System/nanoTime)))))
 
         :restore-policy
-        (let [candidate-eps (vec (distinct (cons endpoint
+        (let [live-cluster? (boolean (seq (:nodes test)))
+              deadline-ms (+ (System/currentTimeMillis) (if live-cluster? 65000 0))
+              candidate-eps (vec (distinct (cons endpoint
                                                  (map #(topo/endpoint-url % (:s3-port test 9000))
                                                       (:nodes test)))))]
           (try
-            (let [res (loop [eps (take (* 3 (max 1 (count candidate-eps))) (cycle candidate-eps))
+            (let [res (loop [eps (cycle candidate-eps)
+                             attempts 0
                              last-status 500]
-                        (if-let [ep (first eps)]
-                          (let [attempt (try
-                                          (let [er (admin/set-user-status! {:http http
+                        (let [ep (first eps)
+                              attempt (try
+                                        (let [er (admin/set-user-status! {:http http
+                                                                          :endpoint ep
+                                                                          :admin-endpoint (:admin-endpoint test)
+                                                                          :observation-route (admin/observation-route test)
+                                                                          :user-access-key stale-ak
+                                                                          :status "enabled"
+                                                                          :access-key (:access-key test)
+                                                                          :secret-key (:secret-key test)
+                                                                          :timeout-ms (:request-timeout-ms test 10000)})
+                                              ar (when (<= 200 (long (:status er 0)) 299)
+                                                   (admin/set-user-policy! {:http http
                                                                             :endpoint ep
                                                                             :admin-endpoint (:admin-endpoint test)
                                                                             :observation-route (admin/observation-route test)
+                                                                            :policy-name stale-allow-pol
                                                                             :user-access-key stale-ak
-                                                                            :status "enabled"
                                                                             :access-key (:access-key test)
                                                                             :secret-key (:secret-key test)
-                                                                            :timeout-ms (:request-timeout-ms test 10000)})
-                                                ar (when (<= 200 (long (:status er 0)) 299)
-                                                     (admin/set-user-policy! {:http http
-                                                                              :endpoint ep
-                                                                              :admin-endpoint (:admin-endpoint test)
-                                                                              :observation-route (admin/observation-route test)
-                                                                              :policy-name stale-allow-pol
-                                                                              :user-access-key stale-ak
-                                                                              :access-key (:access-key test)
-                                                                              :secret-key (:secret-key test)
-                                                                              :timeout-ms (:request-timeout-ms test 10000)}))]
-                                            (if (and (<= 200 (long (:status er 0)) 299)
-                                                     (<= 200 (long (:status ar 0)) 299))
-                                              {:ok? true}
-                                              {:ok? false :status (or (:status ar) (:status er) 500)}))
-                                          (catch Throwable _ {:ok? false :status 500}))]
-                            (if (:ok? attempt)
-                              attempt
-                              (do
-                                (when (seq (rest eps)) (Thread/sleep 300))
-                                (recur (rest eps) (:status attempt)))))
-                          {:ok? false :status last-status}))]
+                                                                            :timeout-ms (:request-timeout-ms test 10000)}))]
+                                          (if (and (<= 200 (long (:status er 0)) 299)
+                                                   (<= 200 (long (:status ar 0)) 299))
+                                            {:ok? true}
+                                            {:ok? false :status (or (:status ar) (:status er) 500)}))
+                                        (catch Throwable _ {:ok? false :status 500}))
+                              next-attempts (inc attempts)]
+                          (cond
+                            (:ok? attempt)
+                            attempt
+
+                            (or (< (System/currentTimeMillis) deadline-ms)
+                                (< next-attempts (count candidate-eps)))
+                            (do
+                              (when live-cluster? (Thread/sleep 1000))
+                              (recur (rest eps) next-attempts (:status attempt)))
+
+                            :else
+                            {:ok? false :status (or (:status attempt) last-status 500)})))]
               (if (:ok? res)
                 (assoc op :type :ok
                        :complete-ms (System/currentTimeMillis)
@@ -1752,7 +1772,34 @@
              earliest-revoke-start (when (seq revokes)
                                      (apply min (map :start revokes)))
 
-             ;; Track active partition windows from nemesis events
+             ;; Track active partition windows and nemesis-measured per-node clock offsets
+             has-nemesis-clock-offsets? (boolean (some #(and (= :nemesis (:process %))
+                                                             (map? (:clock-offsets %)))
+                                                       hist))
+             clock-timeline
+             (when has-nemesis-clock-offsets?
+               (first
+                (reduce (fn [[snaps cur] {:keys [process index clock-offsets]}]
+                          (if (and (= :nemesis process) (map? clock-offsets))
+                            (let [merged (reduce-kv (fn [m k v]
+                                                      (if (number? v)
+                                                        (assoc m (name k) (long (Math/round (* 1000.0 (double v)))))
+                                                        m))
+                                                    cur
+                                                    clock-offsets)]
+                              [(conj snaps [index merged]) merged])
+                            [snaps cur]))
+                        [[] {}]
+                        hist)))
+             node-clock-offset-ms
+             (fn [idx node-name]
+               (if (and (seq clock-timeline) node-name)
+                 (let [nk (name node-name)
+                       snap (last (take-while #(<= (first %) idx) clock-timeline))]
+                   (long (get (second snap) nk 0)))
+                 0))
+             clock-jitter-grace-ms (if has-nemesis-clock-offsets? 2500 0)
+
              partition-windows
              (let [[wins open-start]
                    (reduce (fn [[wins open-s] {:keys [process f index]}]
@@ -1791,10 +1838,13 @@
                                                (and (number? inv-ms) (number? (:ms rev-bound))
                                                     (> (long inv-ms) (long (:ms rev-bound)))))))
                        exp-ms (or (:expiration-ms v) (get exp-by-fp fp))
+                       node-off-ms (node-clock-offset-ms inv-idx (:node v))
+                       eff-node-ms (when (number? inv-ms)
+                                     (+ (long inv-ms) (min 0 (long node-off-ms))))
                        after-expiry? (boolean
                                       (or (true? (:after-expiry? v))
-                                          (and (number? inv-ms) (number? exp-ms)
-                                               (> (long inv-ms) (long exp-ms)))))
+                                          (and (number? eff-node-ms) (number? exp-ms)
+                                               (> (long eff-node-ms) (+ (long exp-ms) (long clock-jitter-grace-ms))))))
                        partitioned-stale? (boolean
                                            (or (true? (:node-partitioned? v))
                                                (and (in-partition? inv-idx)
