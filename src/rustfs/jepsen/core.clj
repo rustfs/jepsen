@@ -282,9 +282,22 @@
    [nil "--host-template FMT" "Hostname template for auto-populated topology nodes."
     :default "n%d"]
 
-   [nil "--s3-port PORT" "RustFS S3 HTTP port."
+   [nil "--s3-port PORT" "RustFS S3 HTTP/HTTPS port."
     :default 9000
     :parse-fn #(Long/parseLong %)]
+
+   [nil "--s3-scheme SCHEME" "Initial S3/Admin endpoint URL scheme (http or https)."
+    :default "http"
+    :parse-fn topo/normalize-scheme
+    :validate [#{"http" "https"} "Must be http or https."]]
+
+   [nil "--tls-ca-cert PATH" "Path to custom PEM CA certificate for HTTPS S3/Admin client verification."
+    :default nil
+    :validate [(complement str/blank?) "Provide a non-empty PEM CA certificate file path."]]
+
+   [nil "--tls-path DIR" "On-node RustFS TLS certificate directory (RUSTFS_TLS_PATH) for HTTPS and :protocol-switch."
+    :default nil
+    :validate [(complement str/blank?) "Provide a non-empty TLS certificate directory path."]]
 
    [nil "--ssh-port PORT" "SSH port for Jepsen control connections."
     :default 22
@@ -427,6 +440,7 @@
                                  expand-single? 1
                                  :else pools))
         dynamic-env-atom (atom {})
+        active-scheme-atom (atom (topo/normalize-scheme opts))
         nodes (if expansion?
                 (topo/resolve-node-count (:nodes opts)
                                          (expansion/required-nodes (:topology opts) (:expansion-scenario opts))
@@ -437,6 +451,7 @@
                              :pools pools
                              :active-pools-atom active-pools-atom
                              :dynamic-env-atom dynamic-env-atom
+                             :active-scheme-atom active-scheme-atom
                              :historical-admin-nodes (atom #{})
                              :nodes nodes
                              :db db-impl

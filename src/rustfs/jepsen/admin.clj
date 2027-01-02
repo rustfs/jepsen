@@ -3,16 +3,20 @@
   helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
   signing."
   (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str])
-  (:import [java.net URI URLEncoder]
+  (:import [java.io ByteArrayInputStream File InputStream]
+           [java.net URI URLEncoder]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
-           [java.security MessageDigest]
+           [java.security KeyStore MessageDigest]
+           [java.security.cert CertificateFactory X509Certificate]
            [java.time Duration Instant ZoneOffset ZonedDateTime]
            [java.time.format DateTimeFormatter]
            [javax.crypto Mac]
            [javax.crypto.spec SecretKeySpec]
+           [javax.net.ssl SSLContext TrustManagerFactory X509TrustManager]
            [software.amazon.awssdk.protocols.jsoncore JsonNode JsonNodeParser]))
 
 (def ^:private amz-date-fmt
@@ -162,11 +166,91 @@
      "x-amz-content-sha256" payload-hash
      "Authorization" auth-header}))
 
+(defn parse-x509-certificates
+  "Parse one or more X.509 certificates from a file path, `java.io.File`,
+  `InputStream`, or PEM string."
+  [source]
+  (let [cf (CertificateFactory/getInstance "X.509")
+        ^InputStream stream
+        (cond
+          (instance? InputStream source) source
+          (and (string? source) (str/includes? source "-----BEGIN CERTIFICATE-----"))
+          (ByteArrayInputStream. (.getBytes ^String source StandardCharsets/UTF_8))
+          (or (and (string? source) (not (str/blank? source))) (instance? File source))
+          (io/input-stream source)
+          :else
+          (throw (ex-info "Unsupported X.509 certificate source." {:source-type (type source)})))]
+    (with-open [in stream]
+      (let [certs (vec (.generateCertificates cf in))]
+        (when (empty? certs)
+          (throw (ex-info "No X.509 certificates found in CA bundle." {:source source})))
+        certs))))
+
+(defn ^X509TrustManager system-x509-trust-manager
+  "Return the JVM default `X509TrustManager` from the system trust store."
+  []
+  (let [tmf (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm))
+        ^KeyStore ks nil]
+    (.init tmf ks)
+    (some #(when (instance? X509TrustManager %) %) (.getTrustManagers tmf))))
+
+(defn build-trust-managers
+  "Build `TrustManager[]` combining optional custom CA certificates (`:tls-ca-cert`
+  file path or `:ca-cert-pem` PEM text) with the JVM system trust store
+  (`:trust-system-cas?`, default true). Returns `nil` when pure JVM defaults apply."
+  [{:keys [tls-ca-cert ca-cert-pem trust-system-cas?]
+    :or {trust-system-cas? true}}]
+  (let [has-file? (or (instance? File tls-ca-cert)
+                      (and (string? tls-ca-cert) (not (str/blank? tls-ca-cert))))
+        has-pem? (and (string? ca-cert-pem) (not (str/blank? ca-cert-pem)))]
+    (when (or has-file? has-pem? (false? trust-system-cas?))
+      (let [ks (doto (KeyStore/getInstance (KeyStore/getDefaultType))
+                 (.load nil nil))
+            custom-certs (concat (when has-file? (parse-x509-certificates tls-ca-cert))
+                                 (when has-pem? (parse-x509-certificates ca-cert-pem)))]
+        (when (and (empty? custom-certs) (false? trust-system-cas?))
+          (throw (ex-info "Cannot disable system CAs without providing :tls-ca-cert or :ca-cert-pem."
+                          {:trust-system-cas? trust-system-cas?})))
+        (when trust-system-cas?
+          (when-let [^X509TrustManager sys-tm (system-x509-trust-manager)]
+            (doseq [[idx ^X509Certificate cert] (map-indexed vector (.getAcceptedIssuers sys-tm))]
+              (.setCertificateEntry ks (str "system-ca-" idx) cert))))
+        (doseq [[idx ^X509Certificate cert] (map-indexed vector custom-certs)]
+          (.setCertificateEntry ks (str "custom-ca-" idx) cert))
+        (let [tmf (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm))]
+          (.init tmf ks)
+          (.getTrustManagers tmf))))))
+
+(defn ^SSLContext build-ssl-context
+  "Build a `javax.net.ssl.SSLContext` from `tls-opts`, or `nil` when default JVM
+  trust settings apply."
+  [tls-opts]
+  (when-let [tms (build-trust-managers tls-opts)]
+    (doto (SSLContext/getInstance "TLS")
+      (.init nil tms nil))))
+
 (defn make-http-client
-  [timeout-ms]
-  (-> (HttpClient/newBuilder)
-      (.connectTimeout (Duration/ofMillis (or timeout-ms 5000)))
-      (.build)))
+  "Build a `java.net.http.HttpClient` with optional custom CA / system trust
+  store configuration (`:tls-ca-cert`, `:ca-cert-pem`, `:trust-system-cas?`)."
+  ([timeout-ms-or-opts]
+   (if (map? timeout-ms-or-opts)
+     (make-http-client (:timeout-ms timeout-ms-or-opts 5000) timeout-ms-or-opts)
+     (make-http-client timeout-ms-or-opts nil)))
+  ([timeout-ms tls-opts]
+   (let [builder (-> (HttpClient/newBuilder)
+                     (.connectTimeout (Duration/ofMillis (or timeout-ms 5000))))]
+     (when-let [ssl-ctx (build-ssl-context tls-opts)]
+       (.sslContext builder ssl-ctx))
+     (.build builder))))
+
+(defn make-http-client-for-test
+  "Build a `java.net.http.HttpClient` for `test`, preserving 1-arity calls to
+  `make-http-client` when no custom TLS trust options are configured."
+  [test timeout-ms]
+  (let [tls-opts (select-keys test [:tls-ca-cert :ca-cert-pem :trust-system-cas?])]
+    (if (seq tls-opts)
+      (make-http-client timeout-ms tls-opts)
+      (make-http-client timeout-ms))))
 
 (defn close-http-client!
   "Close a `java.net.http.HttpClient` when running on JDK 21+ (`AutoCloseable`),

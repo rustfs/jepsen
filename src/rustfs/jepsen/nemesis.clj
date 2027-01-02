@@ -58,7 +58,8 @@
     :rolling-upgrade
     :donor-shard-swap
     :slow-lock-peer
-    :stale-disk-rejoin})
+    :stale-disk-rejoin
+    :protocol-switch})
 
 (def ^:private asym-chain "JEPSEN_ASYM")
 (def ^:private site-wan-chain "JEPSEN_SITE_WAN")
@@ -677,11 +678,10 @@
 
 (defn- probe-restarted-node!
   [test node http started-at]
-  (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
-        client (s3/make-client {:endpoint endpoint
-                                :access-key (:access-key test)
-                                :secret-key (:secret-key test)
-                                :timeout-ms 2000})
+  (let [endpoint (topo/endpoint-url node (:s3-port test 9000) test)
+        client (s3/make-client (merge (select-keys test [:access-key :secret-key :tls-ca-cert :ca-cert-pem :trust-system-cas?])
+                                      {:endpoint endpoint
+                                       :timeout-ms 2000}))
         budget-ms (* 1000 (:ready-timeout-sec test 60))
         elapsed-ms #(quot (- (System/nanoTime) started-at) 1000000)]
     (try
@@ -738,7 +738,7 @@
                      (= #{:crash-all} (set (:faults test)))
                      (every? #{:started} (vals res)))
               (let [started-at (System/nanoTime)
-                    http (admin/make-http-client 2000)]
+                  http (admin/make-http-client-for-test test 2000)]
                 (try
                   (assoc restarted :node-readiness
                          (c/on-nodes test nodes (fn [t n] (probe-restarted-node! t n http started-at))))
@@ -1712,6 +1712,84 @@
               :color "#9333EA"}}}))
 
 ;; ---------------------------------------------------------------------------
+;; 14. Bidirectional HTTP <-> HTTPS Protocol-Switch Restart Nemesis
+;; ---------------------------------------------------------------------------
+
+(defn protocol-switch-nemesis
+  "Switches cluster endpoints and daemon TLS configuration bidirectionally
+  between HTTP (`http://...`) and HTTPS (`https://...`), restarting active
+  nodes and waiting for S3 readiness over the target protocol."
+  []
+  (let [initial-scheme (atom nil)
+        history (atom [])]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:switch-to-https :switch-to-http :switch-protocol :restore-protocol})
+
+      nemesis/Nemesis
+      (setup! [this test]
+        (reset! initial-scheme (topo/normalize-scheme test))
+        this)
+
+      (invoke! [_ test op]
+        (let [base-scheme (or @initial-scheme
+                                (let [s (topo/normalize-scheme test)]
+                                  (reset! initial-scheme s)
+                                  s))
+              current-scheme (topo/normalize-scheme test)
+              target-scheme (case (:f op)
+                              :switch-to-https "https"
+                              :switch-to-http "http"
+                              :switch-protocol (or (some-> (get-in op [:value :scheme]) topo/normalize-scheme)
+                                                   (topo/flip-scheme current-scheme))
+                              :restore-protocol base-scheme)
+              rolling? (boolean (or (get-in op [:value :rolling?])
+                                    (:protocol-switch-rolling? test)))
+              ;; Client-facing network partitions or process pauses can mask S3
+              ;; readiness until the single nemesis worker heals them; rely on the
+              ;; post-heal readiness barrier whenever overlapping faults are active.
+              wait-ready? (if (contains? (:value op) :wait-ready?)
+                            (boolean (get-in op [:value :wait-ready?]))
+                            (let [fs (set (:faults test))]
+                              (or (empty? fs) (= #{:protocol-switch} fs))))
+              res (rdb/switch-protocol-and-restart! test target-scheme
+                                                    {:rolling? rolling?
+                                                     :wait-ready? wait-ready?})
+              record (assoc res
+                            :op (:f op)
+                            :initial-scheme base-scheme
+                            :step (inc (count @history)))]
+          (swap! history conj record)
+          (info "Protocol switch completed" (:from record) "->" (:to record)
+                "rolling?" rolling? "waited-ready?" wait-ready?)
+          (assoc op :value (assoc record :transitions (mapv (juxt :from :to) @history)))))
+
+      (teardown! [_ test]
+        (try
+          (when-let [base @initial-scheme]
+            (let [cur (topo/normalize-scheme test)
+                  fs (set (:faults test))
+                  wait-ready? (or (empty? fs) (= #{:protocol-switch} fs))]
+              (when (not= cur base)
+                (rdb/switch-protocol-and-restart! test base {:wait-ready? wait-ready?}))))
+          (catch Throwable e
+            (warn e "Best-effort protocol restore during protocol-switch teardown failed")))))))
+
+(defn protocol-switch-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :protocol-switch)
+    {:nemesis (protocol-switch-nemesis)
+     :generator (->> (cycle [{:type :info :f :switch-to-https}
+                             {:type :info :f :switch-to-http}
+                             {:type :info :f :switch-to-https}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restore-protocol})
+     :perf #{{:name "protocol-switch"
+              :start #{:switch-to-https :switch-protocol}
+              :stop #{:switch-to-http :restore-protocol}
+              :color "#0284C7"}}}))
+
+;; ---------------------------------------------------------------------------
 ;; Post-Heal Readiness Barrier & Package Composition
 ;; ---------------------------------------------------------------------------
 
@@ -1773,4 +1851,5 @@
        (:donor-shard-swap faults) (conj (donor-shard-swap-package config))
        (:slow-lock-peer faults) (conj (slow-lock-peer-package config))
        (:stale-disk-rejoin faults) (conj (stale-disk-rejoin-package config))
+       (:protocol-switch faults) (conj (protocol-switch-package config))
        (some faults [:kill :pause]) (conj (nc/db-package config))))))

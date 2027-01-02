@@ -205,10 +205,11 @@
         (is (contains? options [:--startas "/bin/sh"]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
-  (testing "supported-faults includes all 20 fault injectors"
+  (testing "supported-faults includes all 21 fault injectors"
     (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
              :disk-full :crash-all :asymmetric-partition :site-wan-partition :site-wan-clog
-             :clock :clock-jump :rolling-upgrade :donor-shard-swap :slow-lock-peer :stale-disk-rejoin}
+             :clock :clock-jump :rolling-upgrade :donor-shard-swap :slow-lock-peer :stale-disk-rejoin
+             :protocol-switch}
            rnem/supported-faults)))
 
   (testing "readonly-drive nemesis sets chmod 0555, verifies read-only, and restores original mode"
