@@ -1732,21 +1732,33 @@
                               :restore-protocol base-scheme)
               rolling? (boolean (or (get-in op [:value :rolling?])
                                     (:protocol-switch-rolling? test)))
-              res (rdb/switch-protocol-and-restart! test target-scheme {:rolling? rolling?})
+              ;; Client-facing network partitions or process pauses can mask S3
+              ;; readiness until the single nemesis worker heals them; rely on the
+              ;; post-heal readiness barrier whenever overlapping faults are active.
+              wait-ready? (if (contains? (:value op) :wait-ready?)
+                            (boolean (get-in op [:value :wait-ready?]))
+                            (let [fs (set (:faults test))]
+                              (or (empty? fs) (= #{:protocol-switch} fs))))
+              res (rdb/switch-protocol-and-restart! test target-scheme
+                                                    {:rolling? rolling?
+                                                     :wait-ready? wait-ready?})
               record (assoc res
                             :op (:f op)
                             :initial-scheme base-scheme
                             :step (inc (count @history)))]
           (swap! history conj record)
-          (info "Protocol switch completed" (:from record) "->" (:to record) "rolling?" rolling?)
+          (info "Protocol switch completed" (:from record) "->" (:to record)
+                "rolling?" rolling? "waited-ready?" wait-ready?)
           (assoc op :value (assoc record :transitions (mapv (juxt :from :to) @history)))))
 
       (teardown! [_ test]
         (try
           (when-let [base @initial-scheme]
-            (let [cur (topo/normalize-scheme test)]
+            (let [cur (topo/normalize-scheme test)
+                  fs (set (:faults test))
+                  wait-ready? (or (empty? fs) (= #{:protocol-switch} fs))]
               (when (not= cur base)
-                (rdb/switch-protocol-and-restart! test base {}))))
+                (rdb/switch-protocol-and-restart! test base {:wait-ready? wait-ready?}))))
           (catch Throwable e
             (warn e "Best-effort protocol restore during protocol-switch teardown failed")))))))
 

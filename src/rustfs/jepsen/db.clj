@@ -432,10 +432,14 @@
   "Switch the cluster's active endpoint scheme (`\"http\"` <-> `\"https\"`) by
   updating `:active-scheme-atom` and `:dynamic-env-atom`, restarting active
   nodes (simultaneously or rolling node-by-node when `:rolling? true`), and
-  verifying S3 readiness over the new protocol."
+  optionally verifying S3 readiness over the new protocol (`:wait-ready?`,
+  default `true`). When composed with overlapping network partitions or pause
+  nemeses, pass `:wait-ready? false` so the single nemesis worker thread stays
+  free to heal active partitions before the post-heal readiness barrier runs."
   ([test target-scheme]
    (switch-protocol-and-restart! test target-scheme {}))
-  ([test target-scheme {:keys [rolling? tls-path env-updates nodes]}]
+  ([test target-scheme {:keys [rolling? tls-path env-updates nodes wait-ready?]
+                        :or {wait-ready? true}}]
    (let [next-scheme (topo/normalize-scheme target-scheme)
          prev-scheme (topo/normalize-scheme test)
          scheme-atom (or (:active-scheme-atom test) (atom prev-scheme))
@@ -455,19 +459,22 @@
                       :dynamic-env-atom env-atom)
          target-nodes (vec (or (seq nodes) (active-cluster-nodes test')))]
      (info "Switching RustFS cluster protocol" prev-scheme "->" next-scheme
-           "rolling?" (boolean rolling?) "nodes" target-nodes)
+           "rolling?" (boolean rolling?) "wait-ready?" (boolean wait-ready?) "nodes" target-nodes)
      (if rolling?
        (doseq [n target-nodes]
          (c/on-nodes test' [n] (fn [t node] (c/su (stop-node! t node))))
          (c/on-nodes test' [n] (fn [t node] (c/su (start-node! t node))))
-         (c/on-nodes test' [n] (fn [t node] (wait-ready! t node))))
+         (when wait-ready?
+           (c/on-nodes test' [n] (fn [t node] (wait-ready! t node)))))
        (do
          (c/on-nodes test' target-nodes (fn [t node] (c/su (stop-node! t node))))
          (c/on-nodes test' target-nodes (fn [t node] (c/su (start-node! t node))))
-         (c/on-nodes test' target-nodes (fn [t node] (wait-ready! t node)))))
+         (when wait-ready?
+           (c/on-nodes test' target-nodes (fn [t node] (wait-ready! t node))))))
      {:from prev-scheme
       :to next-scheme
       :rolling? (boolean rolling?)
+      :waited-ready? (boolean wait-ready?)
       :nodes target-nodes
       :env @env-atom})))
 

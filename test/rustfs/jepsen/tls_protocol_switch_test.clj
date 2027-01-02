@@ -609,3 +609,39 @@
     (is (= :indeterminate (:class (s3/classify-exception (ex-info "tls reset" {})))))
     (is (= :indeterminate (s3/classify-http-status 503 "SlowDown")))
     (is (= :definite-fail (s3/classify-http-status 403 "AccessDenied")))))
+
+(deftest protocol-switch-nemesis-overlapping-partition-nonblocking-test
+  (testing "protocol-switch-nemesis waits for readiness alone, but stays non-blocking when composed with partition/kill faults"
+    (let [events (atom [])
+          mk-test (fn [faults]
+                    {:topology :4x4
+                     :pools 1
+                     :nodes ["n1.rustfs.com.cn" "n2.rustfs.com.cn" "n3.rustfs.com.cn" "n4.rustfs.com.cn"]
+                     :s3-port 9000
+                     :s3-scheme "http"
+                     :tls-path "/etc/rustfs/tls"
+                     :faults faults
+                     :active-scheme-atom (atom "http")
+                     :dynamic-env-atom (atom {})})]
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                    rdb/stop-node! (fn [_ n] (swap! events conj [:stop n]))
+                    rdb/start-node! (fn [_ n] (swap! events conj [:start n]))
+                    rdb/wait-ready! (fn [_ n] (swap! events conj [:ready n]))]
+        ;; 1. Standalone `:protocol-switch` waits for S3 readiness synchronously
+        (let [t-alone (mk-test #{:protocol-switch})
+              nem (nemesis/setup! (rnem/protocol-switch-nemesis) t-alone)
+              op-res (nemesis/invoke! nem t-alone {:type :info :f :switch-to-https})]
+          (is (true? (get-in op-res [:value :waited-ready?])))
+          (is (= 4 (count (filter #(= :ready (first %)) @events)))))
+
+        ;; 2. Composed `#{:partition :kill :protocol-switch}` skips inline wait-ready!
+        ;;    so the single nemesis worker thread never deadlocks on an unhealed 2-2 split
+        (reset! events [])
+        (let [t-composed (mk-test #{:partition :kill :protocol-switch})
+              nem (nemesis/setup! (rnem/protocol-switch-nemesis) t-composed)
+              op-res (nemesis/invoke! nem t-composed {:type :info :f :switch-to-https})]
+          (is (false? (get-in op-res [:value :waited-ready?])))
+          (is (= "https" @(:active-scheme-atom t-composed)))
+          (is (= 4 (count (filter #(= :stop (first %)) @events))))
+          (is (= 4 (count (filter #(= :start (first %)) @events))))
+          (is (zero? (count (filter #(= :ready (first %)) @events)))))))))
